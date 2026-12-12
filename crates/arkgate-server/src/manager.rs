@@ -1,0 +1,533 @@
+use std::sync::Arc;
+
+use arkgate_core::{
+    ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, DecisionId,
+    DecisionOutcome, Destination, DiscoveredVtxo, ExitFloorPolicy, PolicyAction, PolicyDecision,
+    PolicyError, PolicyLock, PolicySigner, RecoverySweepSubmission, Session, SessionId,
+    SessionStatus, SignArkoorSpendRequest, SignRecoverySweepRequest, VtxoId, VtxoRecord, VtxoStatus,
+};
+use arkgate_store::{ReserveOutcome, SessionStore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone)]
+pub struct CreateSessionCommand {
+    pub policy_lock: PolicyLock,
+    pub treasury_destination: Destination,
+    pub cap_sats: u64,
+    pub allowlisted_destinations: Vec<Destination>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthorizeSpendCommand {
+    pub session_id: SessionId,
+    pub idempotency_key: String,
+    pub destination: Destination,
+    pub amount_sats: u64,
+    pub fee_sats: u64,
+    /// Optional explicit output list (used when callers/agents supply an arkoor tx layout;
+    /// `PolicySigner` always enforces that change stays under the session's 2-of-2 + CSV lock).
+    pub explicit_outputs: Option<Vec<ArkOutputSpec>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendAuthorization {
+    pub decision_id: DecisionId,
+    pub session_id: SessionId,
+    pub idempotency_key: String,
+    pub input_vtxo_id: VtxoId,
+    pub arkoor_txid: String,
+    pub requested_sats: u64,
+    pub fee_sats: u64,
+    pub change_sats: u64,
+    pub change_vtxo_id: Option<VtxoId>,
+    pub policy_signature_hex: String,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverySweepAuthorization {
+    pub decision_id: DecisionId,
+    pub session_id: SessionId,
+    pub vtxo_id: VtxoId,
+    pub sweep_txid: String,
+    pub sweep_amount_sats: u64,
+    pub recovery_signature_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionDetails {
+    pub session: Session,
+    pub vtxos: Vec<VtxoRecord>,
+}
+
+/// Control-plane orchestrator coordinating [`SessionStore`], [`PolicySigner`], and [`ArkBackend`].
+pub struct SessionManager {
+    store: Arc<dyn SessionStore>,
+    signer: Arc<dyn PolicySigner>,
+    backend: Arc<dyn ArkBackend>,
+    exit_floor_policy: ExitFloorPolicy,
+}
+
+impl SessionManager {
+    pub fn new(
+        store: Arc<dyn SessionStore>,
+        signer: Arc<dyn PolicySigner>,
+        backend: Arc<dyn ArkBackend>,
+    ) -> Self {
+        Self {
+            store,
+            signer,
+            backend,
+            exit_floor_policy: ExitFloorPolicy::default(),
+        }
+    }
+
+    pub fn with_exit_floor_policy(mut self, policy: ExitFloorPolicy) -> Self {
+        self.exit_floor_policy = policy;
+        self
+    }
+
+    pub async fn create_session(&self, cmd: CreateSessionCommand) -> Result<Session, ArkgateError> {
+        if cmd.policy_lock.csv_delay_blocks == 0 {
+            return Err(ArkgateError::InvalidRequest(
+                "csv_delay_blocks must be greater than zero".to_string(),
+            ));
+        }
+
+        let tip = self.backend.chain_tip().await?;
+        if cmd.expires_at <= tip.unix_time {
+            return Err(ArkgateError::InvalidRequest(
+                "expires_at must be in the future".to_string(),
+            ));
+        }
+
+        let session = Session {
+            session_id: SessionId::new(),
+            status: SessionStatus::PendingFunding,
+            policy_lock: cmd.policy_lock,
+            treasury_destination: cmd.treasury_destination,
+            cap_sats: cmd.cap_sats,
+            spent_sats: 0,
+            reserved_sats: 0,
+            allowlisted_destinations: cmd.allowlisted_destinations,
+            expires_at: cmd.expires_at,
+            created_at: tip.unix_time,
+            updated_at: tip.unix_time,
+        };
+
+        self.store.create_session(session).await
+    }
+
+    /// Registers a discovered funding vTXO for the session and transitions `PENDING_FUNDING -> ACTIVE`.
+    pub async fn fund_and_activate_session(
+        &self,
+        session_id: &SessionId,
+        discovered: DiscoveredVtxo,
+    ) -> Result<SessionDetails, ArkgateError> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+
+        let expected_lock = session.policy_lock.canonical_lock_hex();
+        if discovered.policy_lock_hex != expected_lock {
+            return Err(PolicyError::InvalidChangePolicyLock {
+                expected: expected_lock,
+                actual: discovered.policy_lock_hex,
+            }
+            .into());
+        }
+
+        let tip = self.backend.chain_tip().await?;
+        let vtxo = VtxoRecord {
+            vtxo_id: VtxoId::new(),
+            session_id: session_id.clone(),
+            outpoint: discovered.outpoint,
+            amount_sats: discovered.amount_sats,
+            status: VtxoStatus::Available,
+            policy_lock_hex: discovered.policy_lock_hex,
+            anchor_height: discovered.anchor_height,
+            expiry_height: discovered.expiry_height,
+            reserved_by_decision_id: None,
+            spent_by_txid: None,
+            created_at: tip.unix_time,
+            updated_at: tip.unix_time,
+        };
+        self.store.insert_vtxo(vtxo).await?;
+
+        let updated_session = if session.status == SessionStatus::PendingFunding {
+            self.store
+                .update_session_status(
+                    session_id,
+                    SessionStatus::PendingFunding,
+                    SessionStatus::Active,
+                    tip.unix_time,
+                )
+                .await?
+        } else {
+            session
+        };
+
+        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
+        Ok(SessionDetails {
+            session: updated_session,
+            vtxos,
+        })
+    }
+
+    pub async fn get_session(&self, session_id: &SessionId) -> Result<SessionDetails, ArkgateError> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
+        Ok(SessionDetails { session, vtxos })
+    }
+
+    pub async fn close_session(&self, session_id: &SessionId) -> Result<Session, ArkgateError> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        let tip = self.backend.chain_tip().await?;
+
+        let target = match session.status {
+            SessionStatus::PendingFunding => SessionStatus::Closed,
+            SessionStatus::Active | SessionStatus::Paused => SessionStatus::Closing,
+            SessionStatus::Closing => SessionStatus::Closed,
+            SessionStatus::ExpiredRecovery => SessionStatus::Closed,
+            SessionStatus::Closed => return Ok(session),
+        };
+
+        self.store
+            .update_session_status(session_id, session.status, target, tip.unix_time)
+            .await
+    }
+
+    pub async fn authorize_spend(
+        &self,
+        cmd: AuthorizeSpendCommand,
+    ) -> Result<SpendAuthorization, ArkgateError> {
+        if cmd.idempotency_key.trim().is_empty() {
+            return Err(ArkgateError::InvalidRequest(
+                "idempotency_key must not be empty".to_string(),
+            ));
+        }
+
+        let request_hash = compute_spend_request_hash(&cmd);
+        let tip = self.backend.chain_tip().await?;
+        let l1_fee_rate_sat_vb = self.backend.estimate_l1_fee_rate().await?;
+
+        let reservation = match self
+            .store
+            .reserve_spend_or_replay(
+                &cmd.session_id,
+                &cmd.idempotency_key,
+                &request_hash,
+                cmd.amount_sats,
+                cmd.fee_sats,
+                tip.unix_time,
+            )
+            .await?
+        {
+            ReserveOutcome::Replayed(decision) => {
+                return match decision.outcome {
+                    DecisionOutcome::Approved => {
+                        let json = decision.decision_payload_json.ok_or_else(|| {
+                            ArkgateError::Storage(
+                                "missing cached payload on approved decision".to_string(),
+                            )
+                        })?;
+                        let mut auth: SpendAuthorization = serde_json::from_str(&json)
+                            .map_err(|e| ArkgateError::Storage(e.to_string()))?;
+                        auth.replayed = true;
+                        Ok(auth)
+                    }
+                    DecisionOutcome::Rejected => Err(ArkgateError::Policy(
+                        PolicyError::InvalidInput(
+                            decision
+                                .rejection_reason
+                                .unwrap_or_else(|| "spend previously rejected".to_string()),
+                        ),
+                    )),
+                };
+            }
+            ReserveOutcome::Reserved(res) => res,
+        };
+
+        let policy_lock_hex = reservation.session.policy_lock.canonical_lock_hex();
+        let required_sats = cmd.amount_sats.saturating_add(cmd.fee_sats);
+        let expected_change_sats = reservation.vtxo.amount_sats.saturating_sub(required_sats);
+
+        let outputs = match cmd.explicit_outputs {
+            Some(custom) => custom,
+            None => {
+                let mut outs = vec![ArkOutputSpec {
+                    amount_sats: cmd.amount_sats,
+                    lock: ArkOutputLock::ExternalDestination {
+                        destination: cmd.destination.clone(),
+                    },
+                }];
+                if expected_change_sats > 0 {
+                    outs.push(ArkOutputSpec {
+                        amount_sats: expected_change_sats,
+                        lock: ArkOutputLock::SessionPolicy {
+                            policy_lock_hex: policy_lock_hex.clone(),
+                        },
+                    });
+                }
+                outs
+            }
+        };
+
+        let sign_req = SignArkoorSpendRequest {
+            session: reservation.session.clone(),
+            vtxo: reservation.vtxo.clone(),
+            idempotency_key: cmd.idempotency_key.clone(),
+            destination: cmd.destination.clone(),
+            requested_sats: cmd.amount_sats,
+            fee_sats: cmd.fee_sats,
+            outputs,
+            exit_floor_policy: self.exit_floor_policy,
+            l1_fee_rate_sat_vb,
+            current_time: tip.unix_time,
+        };
+
+        let signature = match self.signer.sign_arkoor_spend(&sign_req).await {
+            Ok(sig) => sig,
+            Err(policy_err) => {
+                let rejected_decision = PolicyDecision {
+                    decision_id: reservation.decision_id.clone(),
+                    session_id: cmd.session_id.clone(),
+                    idempotency_key: cmd.idempotency_key,
+                    action: PolicyAction::ArkoorSpend,
+                    outcome: DecisionOutcome::Rejected,
+                    requested_sats: cmd.amount_sats,
+                    fee_sats: cmd.fee_sats,
+                    destination: Some(cmd.destination),
+                    vtxo_id: Some(reservation.vtxo.vtxo_id.clone()),
+                    request_hash,
+                    rejection_reason: Some(policy_err.to_string()),
+                    decision_payload_json: None,
+                    created_at: tip.unix_time,
+                };
+                self.store
+                    .abort_spend_reservation(
+                        &cmd.session_id,
+                        &reservation.vtxo.vtxo_id,
+                        &reservation.decision_id,
+                        cmd.amount_sats,
+                        Some(rejected_decision),
+                        tip.unix_time,
+                    )
+                    .await?;
+                return Err(ArkgateError::Policy(policy_err));
+            }
+        };
+
+        let receipt = match self
+            .backend
+            .submit_arkoor_tx(ArkoorSubmission {
+                session_id: cmd.session_id.clone(),
+                input_outpoint: reservation.vtxo.outpoint,
+                destination: cmd.destination.clone(),
+                requested_sats: cmd.amount_sats,
+                fee_sats: cmd.fee_sats,
+                change_sats: signature.change_output_sats,
+                policy_lock_hex: policy_lock_hex.clone(),
+                tx_digest_hex: signature.tx_digest_hex,
+                policy_signature_hex: signature.policy_signature_hex.clone(),
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(backend_err) => {
+                // Release reservation without caching a permanent policy rejection so transient
+                // backend errors do not corrupt spent_sats or lock the vTXO.
+                self.store
+                    .abort_spend_reservation(
+                        &cmd.session_id,
+                        &reservation.vtxo.vtxo_id,
+                        &reservation.decision_id,
+                        cmd.amount_sats,
+                        None,
+                        tip.unix_time,
+                    )
+                    .await?;
+                return Err(ArkgateError::Backend(backend_err));
+            }
+        };
+
+        let change_vtxo = receipt.change_vtxo.map(|dv| VtxoRecord {
+            vtxo_id: VtxoId::new(),
+            session_id: cmd.session_id.clone(),
+            outpoint: dv.outpoint,
+            amount_sats: dv.amount_sats,
+            status: VtxoStatus::Available,
+            policy_lock_hex: dv.policy_lock_hex,
+            anchor_height: dv.anchor_height,
+            expiry_height: dv.expiry_height,
+            reserved_by_decision_id: None,
+            spent_by_txid: None,
+            created_at: tip.unix_time,
+            updated_at: tip.unix_time,
+        });
+
+        let auth = SpendAuthorization {
+            decision_id: reservation.decision_id.clone(),
+            session_id: cmd.session_id.clone(),
+            idempotency_key: cmd.idempotency_key.clone(),
+            input_vtxo_id: reservation.vtxo.vtxo_id.clone(),
+            arkoor_txid: receipt.arkoor_txid.clone(),
+            requested_sats: cmd.amount_sats,
+            fee_sats: cmd.fee_sats,
+            change_sats: signature.change_output_sats,
+            change_vtxo_id: change_vtxo.as_ref().map(|v| v.vtxo_id.clone()),
+            policy_signature_hex: signature.policy_signature_hex,
+            replayed: false,
+        };
+
+        let payload_json =
+            serde_json::to_string(&auth).map_err(|e| ArkgateError::Storage(e.to_string()))?;
+
+        let approved_decision = PolicyDecision {
+            decision_id: reservation.decision_id,
+            session_id: cmd.session_id.clone(),
+            idempotency_key: cmd.idempotency_key,
+            action: PolicyAction::ArkoorSpend,
+            outcome: DecisionOutcome::Approved,
+            requested_sats: cmd.amount_sats,
+            fee_sats: cmd.fee_sats,
+            destination: Some(cmd.destination),
+            vtxo_id: Some(reservation.vtxo.vtxo_id.clone()),
+            request_hash,
+            rejection_reason: None,
+            decision_payload_json: Some(payload_json),
+            created_at: tip.unix_time,
+        };
+
+        self.store
+            .commit_spend_decision(
+                &cmd.session_id,
+                &reservation.vtxo.vtxo_id,
+                cmd.amount_sats,
+                &receipt.arkoor_txid,
+                change_vtxo,
+                approved_decision,
+                tip.unix_time,
+            )
+            .await?;
+
+        Ok(auth)
+    }
+
+    pub async fn recover_expired_vtxo(
+        &self,
+        session_id: &SessionId,
+        vtxo_id: &VtxoId,
+        sweep_destination: Destination,
+        sweep_fee_sats: u64,
+        idempotency_key: String,
+    ) -> Result<RecoverySweepAuthorization, ArkgateError> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
+        let vtxo = vtxos
+            .into_iter()
+            .find(|v| &v.vtxo_id == vtxo_id)
+            .ok_or_else(|| ArkgateError::InvalidRequest(format!("vtxo {vtxo_id} not found")))?;
+
+        let tip = self.backend.chain_tip().await?;
+        let sign_req = SignRecoverySweepRequest {
+            session: session.clone(),
+            vtxo: vtxo.clone(),
+            sweep_destination: sweep_destination.clone(),
+            sweep_fee_sats,
+            current_block_height: tip.height,
+            current_time: tip.unix_time,
+        };
+
+        let sig = self.signer.sign_recovery_sweep(&sign_req).await?;
+        let receipt = self
+            .backend
+            .broadcast_recovery_sweep(RecoverySweepSubmission {
+                session_id: session_id.clone(),
+                input_outpoint: vtxo.outpoint,
+                destination: sweep_destination.clone(),
+                sweep_amount_sats: sig.sweep_amount_sats,
+                fee_sats: sweep_fee_sats,
+                sweep_digest_hex: sig.sweep_digest_hex,
+                recovery_signature_hex: sig.recovery_signature_hex.clone(),
+            })
+            .await?;
+
+        let decision_id = DecisionId::new();
+        let req_hash = format!(
+            "sweep:{}:{}:{}",
+            session_id, vtxo_id, sweep_destination.0
+        );
+        let auth = RecoverySweepAuthorization {
+            decision_id: decision_id.clone(),
+            session_id: session_id.clone(),
+            vtxo_id: vtxo_id.clone(),
+            sweep_txid: receipt.sweep_txid.clone(),
+            sweep_amount_sats: sig.sweep_amount_sats,
+            recovery_signature_hex: sig.recovery_signature_hex,
+        };
+
+        let decision = PolicyDecision {
+            decision_id,
+            session_id: session_id.clone(),
+            idempotency_key,
+            action: PolicyAction::RecoverySweep,
+            outcome: DecisionOutcome::Approved,
+            requested_sats: sig.sweep_amount_sats,
+            fee_sats: sweep_fee_sats,
+            destination: Some(sweep_destination),
+            vtxo_id: Some(vtxo_id.clone()),
+            request_hash: req_hash,
+            rejection_reason: None,
+            decision_payload_json: Some(
+                serde_json::to_string(&auth).map_err(|e| ArkgateError::Storage(e.to_string()))?,
+            ),
+            created_at: tip.unix_time,
+        };
+
+        self.store
+            .commit_recovery_sweep(session_id, vtxo_id, &receipt.sweep_txid, decision, tip.unix_time)
+            .await?;
+
+        Ok(auth)
+    }
+}
+
+fn compute_spend_request_hash(cmd: &AuthorizeSpendCommand) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"arkgate:spend_req:v1:");
+    hasher.update(cmd.session_id.0.as_bytes());
+    hasher.update(b":");
+    hasher.update(cmd.destination.0.as_bytes());
+    hasher.update(cmd.amount_sats.to_be_bytes());
+    hasher.update(cmd.fee_sats.to_be_bytes());
+    if let Some(outputs) = &cmd.explicit_outputs {
+        if let Ok(json) = serde_json::to_vec(outputs) {
+            hasher.update(&json);
+        }
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut out = String::with_capacity(64);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

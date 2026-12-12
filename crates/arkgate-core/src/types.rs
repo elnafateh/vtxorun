@@ -1,0 +1,451 @@
+use std::fmt;
+use std::str::FromStr;
+
+use bitcoin::OutPoint;
+use secp256k1::PublicKey;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::error::StateTransitionError;
+
+/// Unique identifier for an agent payment session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionId(pub String);
+
+impl SessionId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+}
+
+impl Default for SessionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Unique identifier for a vTXO record tracked by Arkgate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VtxoId(pub String);
+
+impl VtxoId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+}
+
+impl Default for VtxoId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for VtxoId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Unique identifier for an audited policy decision.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DecisionId(pub String);
+
+impl DecisionId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+}
+
+impl Default for DecisionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for DecisionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Unique identifier for an Ark round.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RoundId(pub String);
+
+impl fmt::Display for RoundId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Destination identifier (e.g., Ark address, Bitcoin address, or payee identifier).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Destination(pub String);
+
+impl fmt::Display for Destination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Canonical `2-of-2 (Agent_PubKey + Policy_PubKey) + CSV recovery` vTXO locking policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyLock {
+    pub agent_pubkey: PublicKey,
+    pub policy_pubkey: PublicKey,
+    pub recovery_pubkey: PublicKey,
+    pub csv_delay_blocks: u32,
+}
+
+impl PolicyLock {
+    /// Deterministic commitment digest representing the `2-of-2 + CSV recovery` script policy.
+    pub fn canonical_lock_hex(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"arkgate:policy_lock:v1");
+        hasher.update(self.agent_pubkey.serialize());
+        hasher.update(self.policy_pubkey.serialize());
+        hasher.update(self.recovery_pubkey.serialize());
+        hasher.update(self.csv_delay_blocks.to_be_bytes());
+        let digest = hasher.finalize();
+        bytes_to_hex(&digest)
+    }
+}
+
+/// Session lifecycle states:
+/// `PENDING_FUNDING -> ACTIVE -> PAUSED/CLOSING -> CLOSED/EXPIRED_RECOVERY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SessionStatus {
+    PendingFunding,
+    Active,
+    Paused,
+    Closing,
+    Closed,
+    ExpiredRecovery,
+}
+
+impl SessionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PendingFunding => "PENDING_FUNDING",
+            Self::Active => "ACTIVE",
+            Self::Paused => "PAUSED",
+            Self::Closing => "CLOSING",
+            Self::Closed => "CLOSED",
+            Self::ExpiredRecovery => "EXPIRED_RECOVERY",
+        }
+    }
+
+    pub fn can_transition_to(&self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::PendingFunding, Self::Active)
+                | (Self::PendingFunding, Self::Closing)
+                | (Self::PendingFunding, Self::ExpiredRecovery)
+                | (Self::PendingFunding, Self::Closed)
+                | (Self::Active, Self::Paused)
+                | (Self::Active, Self::Closing)
+                | (Self::Active, Self::ExpiredRecovery)
+                | (Self::Paused, Self::Active)
+                | (Self::Paused, Self::Closing)
+                | (Self::Paused, Self::ExpiredRecovery)
+                | (Self::Closing, Self::Closed)
+                | (Self::Closing, Self::ExpiredRecovery)
+                | (Self::ExpiredRecovery, Self::Closed)
+        )
+    }
+
+    pub fn transition_to(&self, next: Self) -> Result<Self, StateTransitionError> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(StateTransitionError::InvalidSessionTransition {
+                from: self.as_str().to_string(),
+                to: next.as_str().to_string(),
+            })
+        }
+    }
+}
+
+impl fmt::Display for SessionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SessionStatus {
+    type Err = StateTransitionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "PENDING_FUNDING" => Ok(Self::PendingFunding),
+            "ACTIVE" => Ok(Self::Active),
+            "PAUSED" => Ok(Self::Paused),
+            "CLOSING" => Ok(Self::Closing),
+            "CLOSED" => Ok(Self::Closed),
+            "EXPIRED_RECOVERY" => Ok(Self::ExpiredRecovery),
+            other => Err(StateTransitionError::UnknownState(other.to_string())),
+        }
+    }
+}
+
+/// Agent payment session with cumulative spending bounds, TTL, allowlist, and policy keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub session_id: SessionId,
+    pub status: SessionStatus,
+    pub policy_lock: PolicyLock,
+    pub treasury_destination: Destination,
+    pub cap_sats: u64,
+    pub spent_sats: u64,
+    pub reserved_sats: u64,
+    pub allowlisted_destinations: Vec<Destination>,
+    pub expires_at: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Session {
+    pub fn remaining_cap_sats(&self) -> u64 {
+        self.cap_sats
+            .saturating_sub(self.spent_sats.saturating_add(self.reserved_sats))
+    }
+
+    pub fn is_expired_at(&self, unix_time: i64) -> bool {
+        unix_time >= self.expires_at
+    }
+
+    pub fn is_destination_allowlisted(&self, dest: &Destination) -> bool {
+        self.allowlisted_destinations.iter().any(|d| d == dest)
+    }
+}
+
+/// vTXO inventory lifecycle states:
+/// `AVAILABLE -> RESERVED -> IN_ROUND/SPENT_OFFCHAIN/SWEEPING/RECOVERING -> SETTLED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum VtxoStatus {
+    Available,
+    Reserved,
+    InRound,
+    SpentOffchain,
+    Sweeping,
+    Recovering,
+    Settled,
+}
+
+impl VtxoStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Available => "AVAILABLE",
+            Self::Reserved => "RESERVED",
+            Self::InRound => "IN_ROUND",
+            Self::SpentOffchain => "SPENT_OFFCHAIN",
+            Self::Sweeping => "SWEEPING",
+            Self::Recovering => "RECOVERING",
+            Self::Settled => "SETTLED",
+        }
+    }
+
+    pub fn can_transition_to(&self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Available, Self::Reserved)
+                | (Self::Available, Self::Recovering)
+                | (Self::Available, Self::Sweeping)
+                | (Self::Reserved, Self::Available)
+                | (Self::Reserved, Self::InRound)
+                | (Self::Reserved, Self::SpentOffchain)
+                | (Self::Reserved, Self::Sweeping)
+                | (Self::Reserved, Self::Recovering)
+                | (Self::InRound, Self::Settled)
+                | (Self::InRound, Self::Recovering)
+                | (Self::SpentOffchain, Self::Settled)
+                | (Self::Sweeping, Self::Settled)
+                | (Self::Recovering, Self::Settled)
+        )
+    }
+
+    pub fn transition_to(&self, next: Self) -> Result<Self, StateTransitionError> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(StateTransitionError::InvalidVtxoTransition {
+                from: self.as_str().to_string(),
+                to: next.as_str().to_string(),
+            })
+        }
+    }
+}
+
+impl fmt::Display for VtxoStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for VtxoStatus {
+    type Err = StateTransitionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "AVAILABLE" => Ok(Self::Available),
+            "RESERVED" => Ok(Self::Reserved),
+            "IN_ROUND" => Ok(Self::InRound),
+            "SPENT_OFFCHAIN" => Ok(Self::SpentOffchain),
+            "SWEEPING" => Ok(Self::Sweeping),
+            "RECOVERING" => Ok(Self::Recovering),
+            "SETTLED" => Ok(Self::Settled),
+            other => Err(StateTransitionError::UnknownState(other.to_string())),
+        }
+    }
+}
+
+/// Tracked vTXO inventory entry bound to a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VtxoRecord {
+    pub vtxo_id: VtxoId,
+    pub session_id: SessionId,
+    pub outpoint: OutPoint,
+    pub amount_sats: u64,
+    pub status: VtxoStatus,
+    pub policy_lock_hex: String,
+    pub anchor_height: u32,
+    pub expiry_height: u32,
+    pub reserved_by_decision_id: Option<DecisionId>,
+    pub spent_by_txid: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Kind of signing or authorization action evaluated by the policy engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicyAction {
+    ArkoorSpend,
+    RoundTreeCosign,
+    ForfeitSign,
+    RecoverySweep,
+}
+
+impl PolicyAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ArkoorSpend => "ARKOOR_SPEND",
+            Self::RoundTreeCosign => "ROUND_TREE_COSIGN",
+            Self::ForfeitSign => "FORFEIT_SIGN",
+            Self::RecoverySweep => "RECOVERY_SWEEP",
+        }
+    }
+}
+
+impl FromStr for PolicyAction {
+    type Err = StateTransitionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ARKOOR_SPEND" => Ok(Self::ArkoorSpend),
+            "ROUND_TREE_COSIGN" => Ok(Self::RoundTreeCosign),
+            "FORFEIT_SIGN" => Ok(Self::ForfeitSign),
+            "RECOVERY_SWEEP" => Ok(Self::RecoverySweep),
+            other => Err(StateTransitionError::UnknownState(other.to_string())),
+        }
+    }
+}
+
+/// Outcome of a policy decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DecisionOutcome {
+    Approved,
+    Rejected,
+}
+
+impl DecisionOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Approved => "APPROVED",
+            Self::Rejected => "REJECTED",
+        }
+    }
+}
+
+impl FromStr for DecisionOutcome {
+    type Err = StateTransitionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "APPROVED" => Ok(Self::Approved),
+            "REJECTED" => Ok(Self::Rejected),
+            other => Err(StateTransitionError::UnknownState(other.to_string())),
+        }
+    }
+}
+
+/// Persisted, idempotent policy decision log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyDecision {
+    pub decision_id: DecisionId,
+    pub session_id: SessionId,
+    pub idempotency_key: String,
+    pub action: PolicyAction,
+    pub outcome: DecisionOutcome,
+    pub requested_sats: u64,
+    pub fee_sats: u64,
+    pub destination: Option<Destination>,
+    pub vtxo_id: Option<VtxoId>,
+    pub request_hash: String,
+    pub rejection_reason: Option<String>,
+    pub decision_payload_json: Option<String>,
+    pub created_at: i64,
+}
+
+/// Parameters used to compute the dynamic L1 unilateral-exit floor minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitFloorPolicy {
+    /// Estimated weight in vbytes required to broadcast a unilateral L1 exit tx.
+    pub exit_tx_vbytes: u64,
+    /// Safety buffer multiplier in basis points (10_000 = 1.0x, 15_000 = 1.5x).
+    pub safety_multiplier_bps: u64,
+    /// Minimum L1 economic dust floor in satoshis.
+    pub dust_limit_sats: u64,
+}
+
+impl Default for ExitFloorPolicy {
+    fn default() -> Self {
+        Self {
+            exit_tx_vbytes: 250,
+            safety_multiplier_bps: 15_000,
+            dust_limit_sats: 546,
+        }
+    }
+}
+
+impl ExitFloorPolicy {
+    /// Computes the minimum viable vTXO / change output value in satoshis for a given L1 feerate.
+    pub fn minimum_exit_floor_sats(&self, l1_fee_rate_sat_vb: u64) -> u64 {
+        let exit_cost = self
+            .exit_tx_vbytes
+            .saturating_mul(l1_fee_rate_sat_vb)
+            .saturating_mul(self.safety_multiplier_bps)
+            / 10_000;
+        exit_cost.max(self.dust_limit_sats)
+    }
+}
+
+pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

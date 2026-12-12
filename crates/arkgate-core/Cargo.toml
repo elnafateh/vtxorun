@@ -1,0 +1,14 @@
+[package]
+name = "arkgate-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bitcoin.workspace = true
+secp256k1.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
