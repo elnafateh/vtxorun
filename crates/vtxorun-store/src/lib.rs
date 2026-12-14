@@ -1,7 +1,7 @@
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use arkgate_core::{
+use vtxorun_core::{
     ArkgateError, DecisionId, DecisionOutcome, Destination, PolicyAction, PolicyDecision,
     PolicyError, PolicyLock, Session, SessionId, SessionStatus, VtxoId, VtxoRecord, VtxoStatus,
 };

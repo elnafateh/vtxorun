@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
-use arkgate_core::{
+use vtxorun_core::{
     ArkOutputLock, ArkOutputSpec, ArkgateError, CosignRoundTreeRequest, Destination,
     ForfeitTxSpec, InProcessPolicySigner, MockArkBackend, PolicyError, PolicyLock, PolicySigner,
     ReplacementRoundProof, RoundId, RoundTreeLeaf, SessionStatus, SignForfeitTxRequest,
     VtxoStatus,
 };
-use arkgate_server::{
+use vtxorun_server::{
     router, AuthorizeSpendCommand, CreateSessionCommand, SessionManager,
 };
-use arkgate_store::{SessionStore, SqliteStore};
+use vtxorun_store::{SessionStore, SqliteStore};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use bitcoin::OutPoint;
@@ -70,7 +70,7 @@ async fn create_funded_session(
     vtxo_amounts: &[u64],
     csv_delay_blocks: u32,
     expires_at: i64,
-) -> arkgate_core::Session {
+) -> vtxorun_core::Session {
     let policy_lock = PolicyLock {
         agent_pubkey: h.agent_pk,
         policy_pubkey: h.policy_pk,
@@ -706,7 +706,7 @@ async fn http_api_create_get_spend_and_close_session() {
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let created: arkgate_core::Session = serde_json::from_slice(&bytes).unwrap();
+    let created: vtxorun_core::Session = serde_json::from_slice(&bytes).unwrap();
 
     // Fund the session via backend + manager, then spend over HTTP.
     let discovered = h.backend.fund_session_vtxo(
@@ -768,6 +768,6 @@ async fn http_api_create_get_spend_and_close_session() {
     let close_bytes = axum::body::to_bytes(close_resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let closed: arkgate_core::Session = serde_json::from_slice(&close_bytes).unwrap();
+    let closed: vtxorun_core::Session = serde_json::from_slice(&close_bytes).unwrap();
     assert_eq!(closed.status, SessionStatus::Closing);
 }

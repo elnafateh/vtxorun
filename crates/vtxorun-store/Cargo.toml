@@ -1,11 +1,11 @@
 [package]
-name = "arkgate-store"
+name = "vtxorun-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-arkgate-core = { path = "../arkgate-core" }
+vtxorun-core = { path = "../vtxorun-core" }
 async-trait.workspace = true
 bitcoin.workspace = true
 rusqlite.workspace = true

@@ -3,7 +3,7 @@ pub mod manager;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use arkgate_core::{
+use vtxorun_core::{
     ArkOutputSpec, ArkgateError, Destination, PolicyError, PolicyLock, SessionId,
 };
 use axum::{
@@ -99,7 +99,7 @@ async fn health() -> Json<HealthResponse> {
 async fn create_session(
     State(mgr): State<Arc<SessionManager>>,
     Json(req): Json<CreateSessionRequest>,
-) -> Result<(StatusCode, Json<arkgate_core::Session>), ApiError> {
+) -> Result<(StatusCode, Json<vtxorun_core::Session>), ApiError> {
     let agent_pubkey = PublicKey::from_str(&req.agent_pubkey_hex)
         .map_err(|e| ArkgateError::InvalidRequest(format!("invalid agent_pubkey_hex: {e}")))?;
     let policy_pubkey = PublicKey::from_str(&req.policy_pubkey_hex)
@@ -159,7 +159,7 @@ async fn close_session(
     State(mgr): State<Arc<SessionManager>>,
     Path(session_id): Path<String>,
     Json(_req): Json<CloseSessionRequest>,
-) -> Result<Json<arkgate_core::Session>, ApiError> {
+) -> Result<Json<vtxorun_core::Session>, ApiError> {
     let session = mgr.close_session(&SessionId(session_id)).await?;
     Ok(Json(session))
 }

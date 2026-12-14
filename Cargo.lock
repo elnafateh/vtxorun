@@ -16,52 +16,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkgate-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bitcoin",
- "secp256k1",
- "serde",
- "sha2",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "arkgate-server"
-version = "0.1.0"
-dependencies = [
- "arkgate-core",
- "arkgate-store",
- "axum",
- "bitcoin",
- "secp256k1",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tower",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "arkgate-store"
-version = "0.1.0"
-dependencies = [
- "arkgate-core",
- "async-trait",
- "bitcoin",
- "rusqlite",
- "secp256k1",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1039,6 +993,52 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vtxorun-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bitcoin",
+ "secp256k1",
+ "serde",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "vtxorun-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bitcoin",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+ "vtxorun-core",
+ "vtxorun-store",
+]
+
+[[package]]
+name = "vtxorun-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bitcoin",
+ "rusqlite",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "vtxorun-core",
+]
 
 [[package]]
 name = "wasi"

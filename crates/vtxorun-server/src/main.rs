@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use arkgate_core::{InProcessPolicySigner, MockArkBackend};
-use arkgate_server::{router, SessionManager};
-use arkgate_store::{SessionStore, SqliteStore};
+use vtxorun_core::{InProcessPolicySigner, MockArkBackend};
+use vtxorun_server::{router, SessionManager};
+use vtxorun_store::{SessionStore, SqliteStore};
 use secp256k1::SecretKey;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let store = Arc::new(SqliteStore::open("arkgate.db")?);
+    let store = Arc::new(SqliteStore::open("vtxorun.db")?);
     store.migrate().await?;
 
     // Ephemeral dev keys for local daemon startup; production loads keys from KMS/HSM.
@@ -20,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = router(manager);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
-    println!("arkgate-server listening on http://127.0.0.1:8080");
+    println!("vtxorun-server listening on http://127.0.0.1:8080");
     axum::serve(listener, app).await?;
     Ok(())
 }

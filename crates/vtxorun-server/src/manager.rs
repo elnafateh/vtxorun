@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use arkgate_core::{
+use vtxorun_core::{
     ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, DecisionId,
     DecisionOutcome, Destination, DiscoveredVtxo, ExitFloorPolicy, PolicyAction, PolicyDecision,
     PolicyError, PolicyLock, PolicySigner, RecoverySweepSubmission, Session, SessionId,
     SessionStatus, SignArkoorSpendRequest, SignRecoverySweepRequest, VtxoId, VtxoRecord, VtxoStatus,
 };
-use arkgate_store::{ReserveOutcome, SessionStore};
+use vtxorun_store::{ReserveOutcome, SessionStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

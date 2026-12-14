@@ -1,8 +1,8 @@
 [workspace]
 members = [
-    "crates/arkgate-core",
-    "crates/arkgate-store",
-    "crates/arkgate-server",
+    "crates/vtxorun-core",
+    "crates/vtxorun-store",
+    "crates/vtxorun-server",
 ]
 resolver = "2"
 
