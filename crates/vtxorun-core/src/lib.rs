@@ -12,7 +12,7 @@ pub use backend::{
     RecoverySweepSubmission,
 };
 #[cfg(feature = "bark")]
-pub use bark_backend::BarkBackend;
+pub use bark_backend::{BarkBackend, BarkRecoverySweepDriver};
 pub use error::{ArkgateError, BackendError, PolicyError, StateTransitionError};
 pub use in_process_signer::InProcessPolicySigner;
 pub use mock_backend::MockArkBackend;
