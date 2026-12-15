@@ -4,11 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+bark = ["dep:bark-wallet", "dep:ark-lib"]
+
 [dependencies]
+ark-lib = { version = "0.9.1", optional = true }
 async-trait.workspace = true
+bark-wallet = { version = "0.9.1", optional = true }
 bitcoin.workspace = true
 secp256k1.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

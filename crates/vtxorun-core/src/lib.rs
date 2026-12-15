@@ -1,4 +1,6 @@
 pub mod backend;
+#[cfg(feature = "bark")]
+pub mod bark_backend;
 pub mod error;
 pub mod in_process_signer;
 pub mod mock_backend;
@@ -9,6 +11,8 @@ pub use backend::{
     ArkBackend, ArkoorReceipt, ArkoorSubmission, ChainTip, DiscoveredVtxo, RecoverySweepReceipt,
     RecoverySweepSubmission,
 };
+#[cfg(feature = "bark")]
+pub use bark_backend::BarkBackend;
 pub use error::{ArkgateError, BackendError, PolicyError, StateTransitionError};
 pub use in_process_signer::InProcessPolicySigner;
 pub use mock_backend::MockArkBackend;
