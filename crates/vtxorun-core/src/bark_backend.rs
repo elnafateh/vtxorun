@@ -632,6 +632,26 @@ pub struct BarkBackend {
     recovery_sweep_driver: Option<Arc<dyn BarkRecoverySweepDriver>>,
 }
 
+/// Options controlling how [`BarkBackend`] opens its underlying [`Wallet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarkOpenOptions {
+    pub run_daemon: bool,
+    pub create_if_not_exists: bool,
+    pub create_without_server: bool,
+    pub skip_recovery: bool,
+}
+
+impl Default for BarkOpenOptions {
+    fn default() -> Self {
+        Self {
+            run_daemon: false,
+            create_if_not_exists: true,
+            create_without_server: false,
+            skip_recovery: false,
+        }
+    }
+}
+
 impl BarkBackend {
     /// Opens (or creates) a Bark wallet in `data_dir`.
     ///
@@ -641,8 +661,29 @@ impl BarkBackend {
         data_dir: impl Into<PathBuf>,
         network: Network,
         seed: WalletSeed,
-        mut config: Config,
+        config: Config,
         run_daemon: bool,
+    ) -> Result<Self, BackendError> {
+        Self::open_with_options(
+            data_dir,
+            network,
+            seed,
+            config,
+            BarkOpenOptions {
+                run_daemon,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Opens (or creates) a Bark wallet with explicit [`OpenWalletArgs`] behavior.
+    pub async fn open_with_options(
+        data_dir: impl Into<PathBuf>,
+        network: Network,
+        seed: WalletSeed,
+        mut config: Config,
+        options: BarkOpenOptions,
     ) -> Result<Self, BackendError> {
         let data_dir = data_dir.into();
         std::fs::create_dir_all(&data_dir).map_err(|e| {
@@ -659,7 +700,10 @@ impl BarkBackend {
             config,
             OpenWalletArgs {
                 datadir: Some(data_dir.clone()),
-                run_daemon,
+                run_daemon: options.run_daemon,
+                create_if_not_exists: options.create_if_not_exists,
+                create_without_server: options.create_without_server,
+                skip_recovery: options.skip_recovery,
                 ..Default::default()
             },
         )

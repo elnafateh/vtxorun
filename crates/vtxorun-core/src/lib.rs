@@ -12,7 +12,11 @@ pub use backend::{
     RecoverySweepSubmission,
 };
 #[cfg(feature = "bark")]
-pub use bark_backend::{BarkBackend, BarkRecoverySweepDriver, DefaultBarkRecoverySweepDriver};
+pub use bark::{Config as BarkConfig, ImportVtxoArgs as BarkImportVtxoArgs, WalletSeed as BarkWalletSeed};
+#[cfg(feature = "bark")]
+pub use bark_backend::{
+    BarkBackend, BarkOpenOptions, BarkRecoverySweepDriver, DefaultBarkRecoverySweepDriver,
+};
 pub use error::{ArkgateError, BackendError, PolicyError, StateTransitionError};
 pub use in_process_signer::InProcessPolicySigner;
 pub use mock_backend::MockArkBackend;

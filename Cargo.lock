@@ -81,6 +81,7 @@ dependencies = [
  "rand 0.9.5",
  "secp256k1 0.33.1",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -3806,6 +3807,7 @@ dependencies = [
 name = "vtxorun-server"
 version = "0.1.0"
 dependencies = [
+ "ark-lib",
  "axum",
  "bitcoin",
  "secp256k1 0.29.100",

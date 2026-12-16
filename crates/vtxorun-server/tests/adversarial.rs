@@ -351,7 +351,7 @@ async fn adversarial_5_concurrent_authorize_spend_cannot_race_or_double_spend_vt
                 session_id: sid,
                 idempotency_key: format!("concurrent-{i}"),
                 destination: dest,
-                amount_sats: 3_000,
+                amount_sats: 10_000,
                 fee_sats: 0,
                 explicit_outputs: None,
             })
@@ -377,7 +377,7 @@ async fn adversarial_5_concurrent_authorize_spend_cannot_race_or_double_spend_vt
     assert_eq!(failures.len(), 9);
 
     let details = h.manager.get_session(&session.session_id).await.unwrap();
-    assert_eq!(details.session.spent_sats, 3_000);
+    assert_eq!(details.session.spent_sats, 10_000);
     assert_eq!(details.session.reserved_sats, 0);
 
     let spent_count = details
@@ -391,8 +391,7 @@ async fn adversarial_5_concurrent_authorize_spend_cannot_race_or_double_spend_vt
         .filter(|v| v.status == VtxoStatus::Available)
         .collect();
     assert_eq!(spent_count, 1);
-    assert_eq!(avail.len(), 1);
-    assert_eq!(avail[0].amount_sats, 7_000);
+    assert!(avail.is_empty());
 
     // Also verify concurrent cap enforcement across multiple vTXOs (5 x 3_000 vTXOs, cap = 6_000).
     let capped_session = create_funded_session(

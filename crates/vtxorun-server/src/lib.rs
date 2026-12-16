@@ -1,3 +1,4 @@
+pub mod backend;
 pub mod manager;
 
 use std::str::FromStr;
@@ -16,6 +17,9 @@ use axum::{
 use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 
+pub use backend::{BackendConfig, MockBackendConfig};
+#[cfg(feature = "bark")]
+pub use backend::BarkBackendConfig;
 pub use manager::{
     AuthorizeSpendCommand, CreateSessionCommand, RecoverySweepAuthorization, SessionDetails,
     SessionManager, SpendAuthorization,
