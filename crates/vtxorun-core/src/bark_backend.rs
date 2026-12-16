@@ -3,25 +3,32 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ark::vtxo::policy::signing::VtxoSigner;
 use ark::Address as ArkAddress;
 use async_trait::async_trait;
 use bark::vtxo::VtxoStateKind;
 use bark::{Config, OpenWalletArgs, Wallet, WalletSeed};
-use bitcoin::Address as BitcoinAddress;
-use bitcoin::{Amount, Network};
+use bitcoin::absolute::LockTime;
+use bitcoin::sighash::{self, SighashCache};
+use bitcoin::{
+    Address as BitcoinAddress, Amount, Network, Sequence, Transaction, TxIn, TxOut, Witness,
+};
+use secp256k1::schnorr::Signature as SchnorrSignature;
+use secp256k1::{Message, Secp256k1};
 
 use crate::backend::{
     ArkBackend, ArkoorReceipt, ArkoorSubmission, ChainTip, DiscoveredVtxo, RecoverySweepReceipt,
     RecoverySweepSubmission,
 };
 use crate::error::BackendError;
-use crate::types::SessionId;
+use crate::signer::compute_recovery_sweep_digest;
+use crate::types::{bytes_to_hex, SessionId};
 
 /// Hook for driving a Bark unilateral exit and final sweep to the session treasury.
 ///
-/// [`BarkBackend`] returns [`BackendError::Unavailable`] for recovery sweeps unless this
-/// driver is installed with [`BarkBackend::with_recovery_sweep_driver`]. Bark 0.9.1 does not
-/// expose one synchronous "broadcast signed sweep" call; the hook is expected to compose:
+/// [`BarkBackend`] installs [`DefaultBarkRecoverySweepDriver`] by default; callers can override
+/// it with [`BarkBackend::with_recovery_sweep_driver`]. Bark 0.9.1 does not expose one
+/// synchronous "broadcast signed sweep" call, so the driver composes:
 ///
 /// 1. `Wallet::get_full_vtxo` and `ark::Vtxo::transactions()` for the pre-signed exit chain.
 /// 2. `Wallet::exit_mgr().start_exit_for_vtxos(...)` plus `Exit::progress_exits(&wallet)`
@@ -44,6 +51,574 @@ pub trait BarkRecoverySweepDriver: Send + Sync {
         submission: &RecoverySweepSubmission,
         destination: &BitcoinAddress,
     ) -> Result<RecoverySweepReceipt, BackendError>;
+}
+
+/// Default live [`BarkRecoverySweepDriver`] implementing a policy-authorized unilateral exit.
+///
+/// The driver verifies the recovery signature and digest produced by [`crate::PolicySigner`],
+/// drives the Bark exit state machine (`start_exit_for_vtxos`, `progress_exits`,
+/// `list_claimable`), validates the exact sweep output before signing, signs the claim input via
+/// [`ark::vtxo::policy::signing::VtxoSigner::sign_input`], and broadcasts the claim transaction
+/// through Bark's chain source.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultBarkRecoverySweepDriver;
+
+impl DefaultBarkRecoverySweepDriver {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl BarkRecoverySweepDriver for DefaultBarkRecoverySweepDriver {
+    async fn broadcast_recovery_sweep(
+        &self,
+        wallet: &Wallet,
+        submission: &RecoverySweepSubmission,
+        destination: &BitcoinAddress,
+    ) -> Result<RecoverySweepReceipt, BackendError> {
+        let ops = WalletSweepOps { wallet };
+        execute_bark_recovery_sweep(&ops, submission, destination).await
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SweepVtxoInfo {
+    amount_sats: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SweepExitStatus {
+    claimable: bool,
+    state: String,
+    claimable_height: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct SweepInput {
+    outpoint: bitcoin::OutPoint,
+    amount_sats: u64,
+    sweep_amount_sats: u64,
+    fee_sats: u64,
+}
+
+#[async_trait]
+trait BarkSweepOps: Send + Sync {
+    async fn sweep_vtxo(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<SweepVtxoInfo, BackendError>;
+
+    async fn start_exit(&self, outpoint: bitcoin::OutPoint) -> Result<(), BackendError>;
+
+    async fn progress_exits(&self, outpoint: bitcoin::OutPoint) -> Result<(), BackendError>;
+
+    async fn exit_status(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<SweepExitStatus, BackendError>;
+
+    async fn build_unsigned_sweep_tx(
+        &self,
+        input: &SweepInput,
+        destination: &BitcoinAddress,
+    ) -> Result<Transaction, BackendError>;
+
+    async fn sign_sweep_tx(
+        &self,
+        tx: &mut Transaction,
+        input: &SweepInput,
+    ) -> Result<(), BackendError>;
+
+    async fn broadcast_sweep_tx(
+        &self,
+        tx: &Transaction,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<u32, BackendError>;
+}
+
+struct WalletSweepOps<'a> {
+    wallet: &'a Wallet,
+}
+
+#[async_trait]
+impl<'a> BarkSweepOps for WalletSweepOps<'a> {
+    async fn sweep_vtxo(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<SweepVtxoInfo, BackendError> {
+        let vtxo_id: ark::VtxoId = outpoint.into();
+        let vtxo = self
+            .wallet
+            .get_vtxo_by_id(vtxo_id)
+            .await
+            .map_err(|e| {
+                BackendError::VtxoNotFound(format!("bark recovery sweep vtxo {outpoint}: {e:#}"))
+            })?;
+        ensure_recovery_exit_wallet_vtxo(&vtxo)?;
+        if vtxo.point() != outpoint {
+            return Err(BackendError::TxRejected(format!(
+                "bark recovery sweep vtxo id {outpoint} resolved to outpoint {}",
+                vtxo.point()
+            )));
+        }
+        Ok(SweepVtxoInfo {
+            amount_sats: vtxo.amount().to_sat(),
+        })
+    }
+
+    async fn start_exit(&self, outpoint: bitcoin::OutPoint) -> Result<(), BackendError> {
+        let vtxo_id: ark::VtxoId = outpoint.into();
+        let full = self
+            .wallet
+            .get_full_vtxo(vtxo_id)
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "failed to load full bark vtxo {outpoint} for recovery exit: {e:#}"
+                ))
+            })?;
+        if full.point() != outpoint {
+            return Err(BackendError::TxRejected(format!(
+                "bark vtxo id {outpoint} resolved to outpoint {} while starting recovery exit",
+                full.point()
+            )));
+        }
+        let bare = full.to_bare();
+        self.wallet
+            .exit_mgr()
+            .start_exit_for_vtxos(std::slice::from_ref(&bare))
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "failed to start bark unilateral exit for vtxo {outpoint}: {e:#}"
+                ))
+            })
+    }
+
+    async fn progress_exits(&self, outpoint: bitcoin::OutPoint) -> Result<(), BackendError> {
+        let vtxo_id: ark::VtxoId = outpoint.into();
+        let statuses = self
+            .wallet
+            .exit_mgr()
+            .progress_exits(self.wallet)
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "failed to progress bark unilateral exit for vtxo {outpoint}: {e:#}"
+                ))
+            })?;
+
+        if let Some(statuses) = statuses {
+            if let Some(status) = statuses.iter().find(|s| s.vtxo_id == vtxo_id) {
+                if let Some(error) = &status.error {
+                    return Err(BackendError::Unavailable(format!(
+                        "bark unilateral exit for vtxo {outpoint} failed in state {}: {error}",
+                        status.state.kind()
+                    )));
+                }
+            }
+        }
+
+        if !self.wallet.exit_mgr().exits_needing_cpfp().await.is_empty() {
+            self.wallet
+                .exit_mgr()
+                .progress_exits_with_cpfp(self.wallet, None)
+                .await
+                .map_err(|e| {
+                    BackendError::Unavailable(format!(
+                        "bark unilateral exit fee-bumping for vtxo {outpoint} failed: {e:#}"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn exit_status(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<SweepExitStatus, BackendError> {
+        let vtxo_id: ark::VtxoId = outpoint.into();
+        let listed_claimable = self
+            .wallet
+            .exit_mgr()
+            .list_claimable()
+            .await
+            .iter()
+            .any(|exit| exit.id() == vtxo_id);
+        let status = self
+            .wallet
+            .exit_mgr()
+            .get_exit_status(vtxo_id, false, false)
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "failed to read bark unilateral exit status for vtxo {outpoint}: {e:#}"
+                ))
+            })?;
+        match status {
+            Some(status) => Ok(SweepExitStatus {
+                claimable: listed_claimable && status.state.is_claimable(),
+                state: status.state.kind().to_string(),
+                claimable_height: status.state.claimable_height().map(|h| h.to_u32()),
+            }),
+            None => Ok(SweepExitStatus {
+                claimable: listed_claimable,
+                state: if listed_claimable {
+                    "claimable".to_string()
+                } else {
+                    "not-started".to_string()
+                },
+                claimable_height: None,
+            }),
+        }
+    }
+
+    async fn build_unsigned_sweep_tx(
+        &self,
+        input: &SweepInput,
+        destination: &BitcoinAddress,
+    ) -> Result<Transaction, BackendError> {
+        let vtxo_id: ark::VtxoId = input.outpoint.into();
+        let full = self
+            .wallet
+            .get_full_vtxo(vtxo_id)
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "failed to load full bark vtxo {} while building recovery sweep: {e:#}",
+                    input.outpoint
+                ))
+            })?;
+        if full.point() != input.outpoint || full.amount().to_sat() != input.amount_sats {
+            return Err(BackendError::TxRejected(format!(
+                "bark vtxo {} changed during recovery sweep construction (outpoint {}, amount {} sats)",
+                input.outpoint,
+                full.point(),
+                full.amount().to_sat()
+            )));
+        }
+        let clause = VtxoSigner::find_signable_clause(self.wallet, &full)
+            .await
+            .ok_or_else(|| {
+                BackendError::TxRejected(format!(
+                    "bark vtxo {} has no clause signable by this wallet for recovery sweep",
+                    input.outpoint
+                ))
+            })?;
+        let tip = self.wallet.chain().tip().await.map_err(|e| {
+            BackendError::Unavailable(format!(
+                "bark chain tip lookup failed while building recovery sweep for vtxo {}: {e:#}",
+                input.outpoint
+            ))
+        })?;
+        let lock_time = LockTime::from_height(tip.to_u32()).map_err(|e| {
+            BackendError::Internal(format!(
+                "bark tip height {} cannot be used as recovery sweep locktime: {e}",
+                tip.to_u32()
+            ))
+        })?;
+
+        Ok(Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time,
+            input: vec![TxIn {
+                previous_output: full.point(),
+                script_sig: Default::default(),
+                sequence: clause.sequence().unwrap_or(Sequence::ZERO),
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(input.sweep_amount_sats),
+                script_pubkey: destination.script_pubkey(),
+            }],
+        })
+    }
+
+    async fn sign_sweep_tx(
+        &self,
+        tx: &mut Transaction,
+        input: &SweepInput,
+    ) -> Result<(), BackendError> {
+        let vtxo_id: ark::VtxoId = input.outpoint.into();
+        let full = self
+            .wallet
+            .get_full_vtxo(vtxo_id)
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "failed to load full bark vtxo {} while signing recovery sweep: {e:#}",
+                    input.outpoint
+                ))
+            })?;
+        if full.point() != input.outpoint || full.amount().to_sat() != input.amount_sats {
+            return Err(BackendError::TxRejected(format!(
+                "bark vtxo {} changed before recovery sweep signing",
+                input.outpoint
+            )));
+        }
+        if tx.input.len() != 1 || tx.input[0].previous_output != input.outpoint {
+            return Err(BackendError::TxRejected(format!(
+                "recovery sweep tx inputs do not match vtxo {}",
+                input.outpoint
+            )));
+        }
+
+        let prevouts_vec = vec![full.txout()];
+        let prevouts = sighash::Prevouts::All(&prevouts_vec);
+        let witness = {
+            let mut sighash_cache = SighashCache::new(&*tx);
+            VtxoSigner::sign_input(self.wallet, &full, 0, &mut sighash_cache, &prevouts)
+                .await
+                .map_err(|e| {
+                    BackendError::TxRejected(format!(
+                        "bark recovery sweep signing failed for vtxo {}: {e}",
+                        input.outpoint
+                    ))
+                })?
+        };
+        tx.input[0].witness = witness;
+        Ok(())
+    }
+
+    async fn broadcast_sweep_tx(
+        &self,
+        tx: &Transaction,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<u32, BackendError> {
+        let txid = tx.compute_txid();
+        self.wallet
+            .chain()
+            .broadcast_tx(tx)
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "bark recovery sweep broadcast failed for vtxo {outpoint} txid {txid}: {e:#}"
+                ))
+            })?;
+        let tip = self.wallet.chain().tip().await.map_err(|e| {
+            BackendError::Unavailable(format!(
+                "bark chain tip lookup failed after broadcasting recovery sweep for vtxo {outpoint} txid {txid}: {e:#}"
+            ))
+        })?;
+        Ok(tip.to_u32())
+    }
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, BackendError> {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err(BackendError::TxRejected(format!(
+            "recovery signature hex has odd length {}",
+            bytes.len()
+        )));
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = nibble(pair[0]).ok_or_else(|| {
+            BackendError::TxRejected(format!(
+                "invalid hex character '{}' in recovery signature",
+                pair[0] as char
+            ))
+        })?;
+        let lo = nibble(pair[1]).ok_or_else(|| {
+            BackendError::TxRejected(format!(
+                "invalid hex character '{}' in recovery signature",
+                pair[1] as char
+            ))
+        })?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn validate_policy_authorization(
+    submission: &RecoverySweepSubmission,
+    destination: &BitcoinAddress,
+) -> Result<(), BackendError> {
+    let submitted_destination = BitcoinAddress::from_str(&submission.destination.0)
+        .map_err(|e| {
+            BackendError::TxRejected(format!(
+                "invalid recovery sweep destination '{}': {e}",
+                submission.destination.0
+            ))
+        })?
+        .assume_checked();
+    if submitted_destination != *destination
+        || submitted_destination.script_pubkey() != destination.script_pubkey()
+    {
+        return Err(BackendError::TxRejected(format!(
+            "recovery sweep destination '{}' does not match policy-approved output destination '{}'",
+            destination, submission.destination.0
+        )));
+    }
+
+    let expected_digest = compute_recovery_sweep_digest(
+        &submission.session_id,
+        &submission.input_outpoint,
+        &submission.destination,
+        submission.sweep_amount_sats,
+        submission.fee_sats,
+    );
+    let expected_digest_hex = bytes_to_hex(&expected_digest);
+    if expected_digest_hex != submission.sweep_digest_hex {
+        return Err(BackendError::TxRejected(format!(
+            "recovery sweep digest mismatch for vtxo {}: policy signed {}, request carries {}",
+            submission.input_outpoint, expected_digest_hex, submission.sweep_digest_hex
+        )));
+    }
+
+    let signature_bytes = decode_hex(&submission.recovery_signature_hex).map_err(|e| {
+        BackendError::TxRejected(format!(
+            "invalid recovery sweep signature encoding for vtxo {}: {e}",
+            submission.input_outpoint
+        ))
+    })?;
+    let signature = SchnorrSignature::from_slice(&signature_bytes).map_err(|e| {
+        BackendError::TxRejected(format!(
+            "invalid recovery sweep signature for vtxo {}: {e}",
+            submission.input_outpoint
+        ))
+    })?;
+    let secp = Secp256k1::new();
+    let message = Message::from_digest(expected_digest);
+    let (xonly, _) = submission.recovery_pubkey.x_only_public_key();
+    secp.verify_schnorr(&signature, &message, &xonly)
+        .map_err(|e| {
+            BackendError::TxRejected(format!(
+                "recovery sweep signature verification failed for vtxo {}: {e}",
+                submission.input_outpoint
+            ))
+        })
+}
+
+fn validate_sweep_tx(
+    tx: &Transaction,
+    input: &SweepInput,
+    destination: &BitcoinAddress,
+) -> Result<(), BackendError> {
+    if tx.input.len() != 1 || tx.input[0].previous_output != input.outpoint {
+        return Err(BackendError::TxRejected(format!(
+            "recovery sweep tx must spend exactly input vtxo {}",
+            input.outpoint
+        )));
+    }
+    if tx.output.len() != 1 {
+        return Err(BackendError::TxRejected(format!(
+            "recovery sweep tx must contain exactly one output, got {}",
+            tx.output.len()
+        )));
+    }
+    let output = &tx.output[0];
+    if output.script_pubkey != destination.script_pubkey() {
+        return Err(BackendError::TxRejected(format!(
+            "recovery sweep output script does not match policy-approved destination {}",
+            destination
+        )));
+    }
+    let output_sats = output.value.to_sat();
+    if output_sats != input.sweep_amount_sats {
+        return Err(BackendError::TxRejected(format!(
+            "recovery sweep output amount mismatch: expected policy-approved {} sats, got {} sats",
+            input.sweep_amount_sats, output_sats
+        )));
+    }
+    let actual_fee = input
+        .amount_sats
+        .checked_sub(output_sats)
+        .ok_or_else(|| {
+            BackendError::TxRejected(format!(
+                "recovery sweep output {} sats exceeds input vtxo amount {} sats",
+                output_sats, input.amount_sats
+            ))
+        })?;
+    if actual_fee != input.fee_sats {
+        return Err(BackendError::TxRejected(format!(
+            "recovery sweep fee mismatch: policy approved {} sats, transaction pays {} sats",
+            input.fee_sats, actual_fee
+        )));
+    }
+    Ok(())
+}
+
+fn unclaimable_exit_error(
+    outpoint: bitcoin::OutPoint,
+    status: &SweepExitStatus,
+) -> BackendError {
+    match status.state.as_str() {
+        "claimed" | "vtxo-already-spent" | "vtxo-swept" | "canceled" => {
+            BackendError::TxRejected(format!(
+                "bark unilateral exit for vtxo {outpoint} is no longer claimable (state: {})",
+                status.state
+            ))
+        }
+        state => {
+            let mut message = format!(
+                "bark recovery sweep for vtxo {outpoint} is not claimable yet (exit state: {state})"
+            );
+            if let Some(height) = status.claimable_height {
+                message.push_str(&format!(
+                    "; claimable at block height {height}, current progress is still maturing"
+                ));
+            }
+            message.push_str("; retry after the unilateral exit confirms and satisfies the CSV timelock");
+            BackendError::Unavailable(message)
+        }
+    }
+}
+
+async fn execute_bark_recovery_sweep<O: BarkSweepOps>(
+    ops: &O,
+    submission: &RecoverySweepSubmission,
+    destination: &BitcoinAddress,
+) -> Result<RecoverySweepReceipt, BackendError> {
+    validate_policy_authorization(submission, destination)?;
+
+    let info = ops.sweep_vtxo(submission.input_outpoint).await?;
+    validate_sweep_amounts(
+        info.amount_sats,
+        submission.sweep_amount_sats,
+        submission.fee_sats,
+    )?;
+
+    ops.start_exit(submission.input_outpoint).await?;
+    ops.progress_exits(submission.input_outpoint).await?;
+
+    let status = ops.exit_status(submission.input_outpoint).await?;
+    if !status.claimable {
+        return Err(unclaimable_exit_error(submission.input_outpoint, &status));
+    }
+
+    let input = SweepInput {
+        outpoint: submission.input_outpoint,
+        amount_sats: info.amount_sats,
+        sweep_amount_sats: submission.sweep_amount_sats,
+        fee_sats: submission.fee_sats,
+    };
+    let mut tx = ops.build_unsigned_sweep_tx(&input, destination).await?;
+    validate_sweep_tx(&tx, &input, destination)?;
+    ops.sign_sweep_tx(&mut tx, &input).await?;
+    if tx.input.iter().any(|tx_in| tx_in.witness.is_empty()) {
+        return Err(BackendError::Internal(format!(
+            "signed recovery sweep for vtxo {} is missing an input witness",
+            submission.input_outpoint
+        )));
+    }
+    let broadcast_height = ops
+        .broadcast_sweep_tx(&tx, submission.input_outpoint)
+        .await?;
+    Ok(RecoverySweepReceipt {
+        sweep_txid: tx.compute_txid().to_string(),
+        broadcast_height,
+    })
 }
 
 /// [`ArkBackend`] backed by a dedicated `bark::Wallet`.
@@ -229,6 +804,20 @@ fn ensure_spendable_wallet_vtxo(
         ))),
         VtxoStateKind::Exited => Err(BackendError::TxRejected(format!(
             "{operation}: bark vtxo {} has already exited",
+            vtxo.id()
+        ))),
+    }
+}
+
+fn ensure_recovery_exit_wallet_vtxo(vtxo: &bark::WalletVtxo) -> Result<(), BackendError> {
+    match vtxo.state.kind() {
+        VtxoStateKind::Spendable | VtxoStateKind::Exited => Ok(()),
+        VtxoStateKind::Locked => Err(BackendError::TxRejected(format!(
+            "recovery sweep: bark vtxo {} is locked by another wallet action",
+            vtxo.id()
+        ))),
+        VtxoStateKind::Spent => Err(BackendError::TxRejected(format!(
+            "recovery sweep: bark vtxo {} is already spent",
             vtxo.id()
         ))),
     }
@@ -432,7 +1021,7 @@ impl ArkBackend for BarkBackend {
                     submission.input_outpoint
                 ))
             })?;
-        ensure_spendable_wallet_vtxo(&vtxo, "recovery sweep")?;
+        ensure_recovery_exit_wallet_vtxo(&vtxo)?;
         if !vtxo.policy().is_arkoor_compatible() {
             return Err(BackendError::TxRejected(format!(
                 "bark vtxo {} uses non-exitable policy {:?}",
@@ -461,12 +1050,10 @@ impl ArkBackend for BarkBackend {
                 ))
             })?;
 
-        let driver = self.recovery_sweep_driver.as_ref().ok_or_else(|| {
-            BackendError::Unavailable(format!(
-                "bark recovery sweep for vtxo {} to '{}' requires a BarkRecoverySweepDriver hook",
-                submission.input_outpoint, submission.destination.0
-            ))
-        })?;
+        let driver: Arc<dyn BarkRecoverySweepDriver> = match &self.recovery_sweep_driver {
+            Some(driver) => Arc::clone(driver),
+            None => Arc::new(DefaultBarkRecoverySweepDriver::new()),
+        };
         driver
             .broadcast_recovery_sweep(self.wallet.as_ref(), &submission, &destination)
             .await
@@ -475,7 +1062,18 @@ impl ArkBackend for BarkBackend {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use secp256k1::{PublicKey, SecretKey};
+
     use super::*;
+    use crate::in_process_signer::InProcessPolicySigner;
+    use crate::signer::PolicySigner;
+    use crate::types::{
+        Destination, PolicyLock, Session, SessionStatus, VtxoId, VtxoRecord, VtxoStatus,
+    };
+    use crate::signer::SignRecoverySweepRequest;
 
     #[test]
     fn fee_rate_conversion_rounds_up_and_rejects_zero_or_overflow() {
@@ -586,5 +1184,412 @@ mod tests {
         if env_data_dir.is_none() {
             let _ = std::fs::remove_dir_all(&data_dir);
         }
+    }
+
+    struct AuthorizedSweepFixture {
+        submission: RecoverySweepSubmission,
+        destination: BitcoinAddress,
+    }
+
+    async fn authorized_sweep_fixture(
+        amount_sats: u64,
+        fee_sats: u64,
+    ) -> AuthorizedSweepFixture {
+        let secp = Secp256k1::new();
+        let agent_sk = SecretKey::from_slice(&[0x01; 32]).unwrap();
+        let policy_sk = SecretKey::from_slice(&[0x02; 32]).unwrap();
+        let recovery_sk = SecretKey::from_slice(&[0x03; 32]).unwrap();
+
+        let agent_pk = PublicKey::from_secret_key(&secp, &agent_sk);
+        let signer = InProcessPolicySigner::new(policy_sk, recovery_sk);
+        let policy_pk = signer.policy_pubkey();
+        let recovery_pk = signer.recovery_pubkey();
+
+        let destination = BitcoinAddress::p2tr(
+            &secp,
+            agent_pk.x_only_public_key().0,
+            None,
+            Network::Regtest,
+        );
+        let destination_str = destination.to_string();
+
+        let session_id = SessionId("m2-sweep-session".to_string());
+        let policy_lock = PolicyLock {
+            agent_pubkey: agent_pk,
+            policy_pubkey: policy_pk,
+            recovery_pubkey: recovery_pk,
+            csv_delay_blocks: 144,
+        };
+        let outpoint: bitcoin::OutPoint =
+            format!("{}:0", "aa".repeat(32)).parse().unwrap();
+
+        let session = Session {
+            session_id: session_id.clone(),
+            status: SessionStatus::ExpiredRecovery,
+            policy_lock,
+            treasury_destination: Destination(destination_str.clone()),
+            cap_sats: 50_000,
+            spent_sats: 0,
+            reserved_sats: 0,
+            allowlisted_destinations: vec![],
+            expires_at: 900,
+            created_at: 100,
+            updated_at: 100,
+        };
+        let vtxo = VtxoRecord {
+            vtxo_id: VtxoId("m2-vtxo".to_string()),
+            session_id: session_id.clone(),
+            outpoint,
+            amount_sats,
+            status: VtxoStatus::Available,
+            policy_lock_hex: session.policy_lock.canonical_lock_hex(),
+            anchor_height: 850_000,
+            expiry_height: 900_000,
+            reserved_by_decision_id: None,
+            spent_by_txid: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        let signature = signer
+            .sign_recovery_sweep(&SignRecoverySweepRequest {
+                session,
+                vtxo,
+                sweep_destination: Destination(destination_str.clone()),
+                sweep_fee_sats: fee_sats,
+                current_block_height: 850_144,
+                current_time: 1_000,
+            })
+            .await
+            .unwrap();
+
+        AuthorizedSweepFixture {
+            submission: RecoverySweepSubmission {
+                session_id,
+                input_outpoint: outpoint,
+                destination: Destination(destination_str),
+                sweep_amount_sats: signature.sweep_amount_sats,
+                fee_sats,
+                sweep_digest_hex: signature.sweep_digest_hex,
+                recovery_signature_hex: signature.recovery_signature_hex,
+                recovery_pubkey: recovery_pk,
+            },
+            destination,
+        }
+    }
+
+    fn alternative_destination() -> BitcoinAddress {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk);
+        BitcoinAddress::p2tr(&secp, pk.x_only_public_key().0, None, Network::Regtest)
+    }
+
+    struct MockSweepOps {
+        vtxo_amount_sats: u64,
+        claimable: bool,
+        exit_state: String,
+        claimable_height: Option<u32>,
+        broadcast_height: u32,
+        broadcast_error: Option<String>,
+        sign_error: Option<String>,
+        build_output_sats: Option<u64>,
+        build_output_script: Option<bitcoin::ScriptBuf>,
+        start_calls: AtomicUsize,
+        progress_calls: AtomicUsize,
+        build_calls: AtomicUsize,
+        sign_calls: AtomicUsize,
+        broadcast_calls: AtomicUsize,
+        recorded_tx: Mutex<Option<Transaction>>,
+    }
+
+    impl MockSweepOps {
+        fn new(vtxo_amount_sats: u64) -> Self {
+            Self {
+                vtxo_amount_sats,
+                claimable: true,
+                exit_state: "claimable".to_string(),
+                claimable_height: Some(850_144),
+                broadcast_height: 850_150,
+                broadcast_error: None,
+                sign_error: None,
+                build_output_sats: None,
+                build_output_script: None,
+                start_calls: AtomicUsize::new(0),
+                progress_calls: AtomicUsize::new(0),
+                build_calls: AtomicUsize::new(0),
+                sign_calls: AtomicUsize::new(0),
+                broadcast_calls: AtomicUsize::new(0),
+                recorded_tx: Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BarkSweepOps for MockSweepOps {
+        async fn sweep_vtxo(
+            &self,
+            _outpoint: bitcoin::OutPoint,
+        ) -> Result<SweepVtxoInfo, BackendError> {
+            Ok(SweepVtxoInfo {
+                amount_sats: self.vtxo_amount_sats,
+            })
+        }
+
+        async fn start_exit(&self, _outpoint: bitcoin::OutPoint) -> Result<(), BackendError> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn progress_exits(&self, _outpoint: bitcoin::OutPoint) -> Result<(), BackendError> {
+            self.progress_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn exit_status(
+            &self,
+            _outpoint: bitcoin::OutPoint,
+        ) -> Result<SweepExitStatus, BackendError> {
+            Ok(SweepExitStatus {
+                claimable: self.claimable,
+                state: self.exit_state.clone(),
+                claimable_height: self.claimable_height,
+            })
+        }
+
+        async fn build_unsigned_sweep_tx(
+            &self,
+            input: &SweepInput,
+            destination: &BitcoinAddress,
+        ) -> Result<Transaction, BackendError> {
+            self.build_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: input.outpoint,
+                    script_sig: Default::default(),
+                    sequence: Sequence::ZERO,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(
+                        self.build_output_sats.unwrap_or(input.sweep_amount_sats),
+                    ),
+                    script_pubkey: self
+                        .build_output_script
+                        .clone()
+                        .unwrap_or_else(|| destination.script_pubkey()),
+                }],
+            })
+        }
+
+        async fn sign_sweep_tx(
+            &self,
+            tx: &mut Transaction,
+            _input: &SweepInput,
+        ) -> Result<(), BackendError> {
+            self.sign_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = &self.sign_error {
+                return Err(BackendError::Unavailable(error.clone()));
+            }
+            let sig = [0x42u8; 64];
+            tx.input[0].witness = Witness::from_slice(&[&sig[..]]);
+            Ok(())
+        }
+
+        async fn broadcast_sweep_tx(
+            &self,
+            tx: &Transaction,
+            _outpoint: bitcoin::OutPoint,
+        ) -> Result<u32, BackendError> {
+            self.broadcast_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = &self.broadcast_error {
+                return Err(BackendError::Unavailable(error.clone()));
+            }
+            *self.recorded_tx.lock().unwrap() = Some(tx.clone());
+            Ok(self.broadcast_height)
+        }
+    }
+
+    fn assert_tx_rejected(err: BackendError, needle: &str) {
+        match err {
+            BackendError::TxRejected(message) => {
+                assert!(
+                    message.contains(needle),
+                    "expected rejection containing '{needle}', got: {message}"
+                );
+            }
+            other => panic!("expected TxRejected containing '{needle}', got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn default_driver_executes_policy_authorized_sweep_lifecycle() {
+        let fixture = authorized_sweep_fixture(10_000, 500).await;
+        let ops = MockSweepOps::new(10_000);
+
+        let receipt = execute_bark_recovery_sweep(&ops, &fixture.submission, &fixture.destination)
+            .await
+            .unwrap();
+
+        assert_eq!(ops.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.progress_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.build_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.sign_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.broadcast_calls.load(Ordering::SeqCst), 1);
+
+        let tx = ops.recorded_tx.lock().unwrap().clone().unwrap();
+        assert_eq!(tx.input.len(), 1);
+        assert_eq!(tx.input[0].previous_output, fixture.submission.input_outpoint);
+        assert!(!tx.input[0].witness.is_empty());
+        assert_eq!(tx.output.len(), 1);
+        assert_eq!(
+            tx.output[0].script_pubkey,
+            fixture.destination.script_pubkey()
+        );
+        assert_eq!(tx.output[0].value.to_sat(), 9_500);
+        assert_eq!(
+            10_000 - tx.output[0].value.to_sat(),
+            fixture.submission.fee_sats
+        );
+        assert_eq!(receipt.sweep_txid, tx.compute_txid().to_string());
+        assert_eq!(receipt.broadcast_height, 850_150);
+    }
+
+    #[tokio::test]
+    async fn driver_rejects_destination_amount_and_policy_mismatches() {
+        let fixture = authorized_sweep_fixture(10_000, 500).await;
+        let other_destination = alternative_destination();
+
+        // Destination argument does not match the policy-approved destination.
+        let ops = MockSweepOps::new(10_000);
+        let err =
+            execute_bark_recovery_sweep(&ops, &fixture.submission, &other_destination)
+                .await
+                .unwrap_err();
+        assert_tx_rejected(err, "destination");
+        assert_eq!(ops.start_calls.load(Ordering::SeqCst), 0);
+
+        // Tampered recovery signature.
+        let mut bad_sig = fixture.submission.clone();
+        bad_sig.recovery_signature_hex = "00".repeat(64);
+        let ops = MockSweepOps::new(10_000);
+        let err =
+            execute_bark_recovery_sweep(&ops, &bad_sig, &fixture.destination)
+                .await
+                .unwrap_err();
+        assert_tx_rejected(err, "signature");
+        assert_eq!(ops.start_calls.load(Ordering::SeqCst), 0);
+
+        // Tampered signed digest.
+        let mut bad_digest = fixture.submission.clone();
+        bad_digest.sweep_digest_hex = "00".repeat(32);
+        let ops = MockSweepOps::new(10_000);
+        let err =
+            execute_bark_recovery_sweep(&ops, &bad_digest, &fixture.destination)
+                .await
+                .unwrap_err();
+        assert_tx_rejected(err, "digest");
+        assert_eq!(ops.start_calls.load(Ordering::SeqCst), 0);
+
+        // Policy-approved amount does not match the vtxo being exited.
+        let ops = MockSweepOps::new(10_001);
+        let err = execute_bark_recovery_sweep(&ops, &fixture.submission, &fixture.destination)
+            .await
+            .unwrap_err();
+        assert_tx_rejected(err, "does not match vtxo amount");
+        assert_eq!(ops.start_calls.load(Ordering::SeqCst), 0);
+
+        // Sweep transaction output amount differs from the policy-approved amount.
+        let mut ops = MockSweepOps::new(10_000);
+        ops.build_output_sats = Some(9_400);
+        let err = execute_bark_recovery_sweep(&ops, &fixture.submission, &fixture.destination)
+            .await
+            .unwrap_err();
+        assert_tx_rejected(err, "amount mismatch");
+        assert_eq!(ops.sign_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.broadcast_calls.load(Ordering::SeqCst), 0);
+
+        // Sweep transaction output script differs from the policy-approved destination.
+        let mut ops = MockSweepOps::new(10_000);
+        ops.build_output_script = Some(other_destination.script_pubkey());
+        let err = execute_bark_recovery_sweep(&ops, &fixture.submission, &fixture.destination)
+            .await
+            .unwrap_err();
+        assert_tx_rejected(err, "destination");
+        assert_eq!(ops.sign_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.broadcast_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn driver_reports_maturing_exit_and_broadcast_errors_without_signing() {
+        let fixture = authorized_sweep_fixture(10_000, 500).await;
+
+        // Exit is still waiting out the CSV delta: actionable error, no signing or broadcast.
+        let mut maturing = MockSweepOps::new(10_000);
+        maturing.claimable = false;
+        maturing.exit_state = "awaiting-delta".to_string();
+        maturing.claimable_height = Some(850_144);
+        let err = execute_bark_recovery_sweep(&maturing, &fixture.submission, &fixture.destination)
+            .await
+            .unwrap_err();
+        match err {
+            BackendError::Unavailable(message) => {
+                assert!(message.contains("not claimable"), "{message}");
+                assert!(message.contains("awaiting-delta"), "{message}");
+                assert!(message.contains("850144"), "{message}");
+                assert!(message.contains("retry"), "{message}");
+            }
+            other => panic!("expected Unavailable maturing error, got: {other:?}"),
+        }
+        assert_eq!(maturing.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(maturing.progress_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(maturing.build_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(maturing.sign_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(maturing.broadcast_calls.load(Ordering::SeqCst), 0);
+
+        // Terminal exit state is rejected rather than retried forever.
+        let mut terminal = MockSweepOps::new(10_000);
+        terminal.claimable = false;
+        terminal.exit_state = "vtxo-already-spent".to_string();
+        let err = execute_bark_recovery_sweep(&terminal, &fixture.submission, &fixture.destination)
+            .await
+            .unwrap_err();
+        assert_tx_rejected(err, "no longer claimable");
+
+        // Signing failure returns contextual error and never broadcasts.
+        let mut sign_fail = MockSweepOps::new(10_000);
+        sign_fail.sign_error = Some("simulated signing failure".to_string());
+        let err = execute_bark_recovery_sweep(&sign_fail, &fixture.submission, &fixture.destination)
+            .await
+            .unwrap_err();
+        match err {
+            BackendError::Unavailable(message) => {
+                assert!(message.contains("simulated signing failure"), "{message}");
+            }
+            other => panic!("expected Unavailable signing error, got: {other:?}"),
+        }
+        assert_eq!(sign_fail.sign_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sign_fail.broadcast_calls.load(Ordering::SeqCst), 0);
+
+        // Broadcast failure propagates and leaves no recorded broadcast.
+        let mut broadcast_fail = MockSweepOps::new(10_000);
+        broadcast_fail.broadcast_error = Some("simulated broadcast failure".to_string());
+        let err = execute_bark_recovery_sweep(
+            &broadcast_fail,
+            &fixture.submission,
+            &fixture.destination,
+        )
+        .await
+        .unwrap_err();
+        match err {
+            BackendError::Unavailable(message) => {
+                assert!(message.contains("simulated broadcast failure"), "{message}");
+            }
+            other => panic!("expected Unavailable broadcast error, got: {other:?}"),
+        }
+        assert_eq!(broadcast_fail.sign_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(broadcast_fail.broadcast_calls.load(Ordering::SeqCst), 1);
+        assert!(broadcast_fail.recorded_tx.lock().unwrap().is_none());
     }
 }

@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::PolicyError;
 use crate::signer::{
-    ArkOutputLock, ArkoorSpendSignature, CosignRoundTreeRequest, ForfeitSignature, PolicySigner,
-    RecoverySweepSignature, RoundTreeCosignature, SignArkoorSpendRequest, SignForfeitTxRequest,
-    SignRecoverySweepRequest,
+    compute_recovery_sweep_digest, ArkOutputLock, ArkoorSpendSignature, CosignRoundTreeRequest,
+    ForfeitSignature, PolicySigner, RecoverySweepSignature, RoundTreeCosignature,
+    SignArkoorSpendRequest, SignForfeitTxRequest, SignRecoverySweepRequest,
 };
 use crate::types::{bytes_to_hex, SessionStatus, VtxoStatus};
 
@@ -103,14 +103,13 @@ fn compute_forfeit_digest(req: &SignForfeitTxRequest) -> [u8; 32] {
 }
 
 fn compute_sweep_digest(req: &SignRecoverySweepRequest, sweep_amount_sats: u64) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:recovery_sweep:v1");
-    hasher.update(req.session.session_id.0.as_bytes());
-    hasher.update(req.vtxo.outpoint.to_string().as_bytes());
-    hasher.update(req.sweep_destination.0.as_bytes());
-    hasher.update(sweep_amount_sats.to_be_bytes());
-    hasher.update(req.sweep_fee_sats.to_be_bytes());
-    hasher.finalize().into()
+    compute_recovery_sweep_digest(
+        &req.session.session_id,
+        &req.vtxo.outpoint,
+        &req.sweep_destination,
+        sweep_amount_sats,
+        req.sweep_fee_sats,
+    )
 }
 
 #[async_trait]

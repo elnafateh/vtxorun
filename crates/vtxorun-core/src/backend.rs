@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bitcoin::OutPoint;
+use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::error::BackendError;
@@ -53,6 +54,7 @@ pub struct RecoverySweepSubmission {
     pub fee_sats: u64,
     pub sweep_digest_hex: String,
     pub recovery_signature_hex: String,
+    pub recovery_pubkey: PublicKey,
 }
 
 /// Receipt returned after a recovery sweep transaction is broadcast.

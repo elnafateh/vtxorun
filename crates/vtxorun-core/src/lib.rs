@@ -12,15 +12,15 @@ pub use backend::{
     RecoverySweepSubmission,
 };
 #[cfg(feature = "bark")]
-pub use bark_backend::{BarkBackend, BarkRecoverySweepDriver};
+pub use bark_backend::{BarkBackend, BarkRecoverySweepDriver, DefaultBarkRecoverySweepDriver};
 pub use error::{ArkgateError, BackendError, PolicyError, StateTransitionError};
 pub use in_process_signer::InProcessPolicySigner;
 pub use mock_backend::MockArkBackend;
 pub use signer::{
-    ArkOutputLock, ArkOutputSpec, ArkoorSpendSignature, CosignRoundTreeRequest, ForfeitSignature,
-    ForfeitTxSpec, PolicySigner, RecoverySweepSignature, ReplacementRoundProof,
-    RoundTreeCosignature, RoundTreeLeaf, SignArkoorSpendRequest, SignForfeitTxRequest,
-    SignRecoverySweepRequest,
+    compute_recovery_sweep_digest, ArkOutputLock, ArkOutputSpec, ArkoorSpendSignature,
+    CosignRoundTreeRequest, ForfeitSignature, ForfeitTxSpec, PolicySigner, RecoverySweepSignature,
+    ReplacementRoundProof, RoundTreeCosignature, RoundTreeLeaf, SignArkoorSpendRequest,
+    SignForfeitTxRequest, SignRecoverySweepRequest,
 };
 pub use types::{
     DecisionId, DecisionOutcome, Destination, ExitFloorPolicy, PolicyAction, PolicyDecision,

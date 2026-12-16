@@ -466,6 +466,7 @@ impl SessionManager {
                 fee_sats: sweep_fee_sats,
                 sweep_digest_hex: sig.sweep_digest_hex,
                 recovery_signature_hex: sig.recovery_signature_hex.clone(),
+                recovery_pubkey: session.policy_lock.recovery_pubkey,
             })
             .await?;
 

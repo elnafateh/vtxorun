@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use bitcoin::OutPoint;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::PolicyError;
-use crate::types::{Destination, ExitFloorPolicy, RoundId, Session, VtxoRecord};
+use crate::types::{Destination, ExitFloorPolicy, RoundId, Session, SessionId, VtxoRecord};
 
 /// Locking policy for an Ark out-of-round (arkoor) transaction output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +113,24 @@ pub struct SignForfeitTxRequest {
 pub struct ForfeitSignature {
     pub forfeit_digest_hex: String,
     pub policy_signature_hex: String,
+}
+
+/// Canonical digest signed by the recovery key for a policy-approved recovery sweep.
+pub fn compute_recovery_sweep_digest(
+    session_id: &SessionId,
+    input_outpoint: &OutPoint,
+    destination: &Destination,
+    sweep_amount_sats: u64,
+    fee_sats: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"arkgate:recovery_sweep:v1");
+    hasher.update(session_id.0.as_bytes());
+    hasher.update(input_outpoint.to_string().as_bytes());
+    hasher.update(destination.0.as_bytes());
+    hasher.update(sweep_amount_sats.to_be_bytes());
+    hasher.update(fee_sats.to_be_bytes());
+    hasher.finalize().into()
 }
 
 /// Request payload for signing a CSV-locked recovery sweep back to the master treasury.
