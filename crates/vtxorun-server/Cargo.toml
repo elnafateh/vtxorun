@@ -6,12 +6,13 @@ license.workspace = true
 
 [features]
 default = []
-bark = ["vtxorun-core/bark"]
+bark = ["vtxorun-core/bark", "dep:bip39"]
 
 [dependencies]
 vtxorun-core = { path = "../vtxorun-core" }
 vtxorun-store = { path = "../vtxorun-store" }
 axum.workspace = true
+bip39 = { version = "2.0", features = ["rand"], optional = true }
 bitcoin.workspace = true
 secp256k1.workspace = true
 serde.workspace = true

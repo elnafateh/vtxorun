@@ -3809,6 +3809,7 @@ version = "0.1.0"
 dependencies = [
  "ark-lib",
  "axum",
+ "bip39",
  "bitcoin",
  "secp256k1 0.29.100",
  "serde",
