@@ -162,6 +162,11 @@ pub trait PolicySigner: Send + Sync {
         None
     }
 
+    /// Returns the active recovery public key when the signer exposes one.
+    fn recovery_pubkey(&self) -> Option<PublicKey> {
+        None
+    }
+
     /// Validates destination allowlist, cumulative session cap, TTL, dynamic L1 exit-floor,
     /// and change output `2-of-2 + CSV` policy lock before signing an arkoor spend.
     async fn sign_arkoor_spend(

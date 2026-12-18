@@ -7,8 +7,8 @@ use vtxorun_core::{
     VtxoStatus,
 };
 use vtxorun_server::{
-    router, AuthorizeSpendCommand, CreateSessionCommand, SessionDetails, SessionManager,
-    WalletAddressResponse,
+    router, AuthorizeSpendCommand, CreateSessionCommand, RecoverySweepAuthorization,
+    SessionDetails, SessionManager, WalletAddressResponse,
 };
 use vtxorun_store::{SessionStore, SqliteStore};
 use axum::body::Body;
@@ -795,6 +795,7 @@ async fn http_funding_address_and_sync_activate_session() {
     let address: WalletAddressResponse = serde_json::from_slice(&addr_bytes).unwrap();
     assert!(address.address.starts_with("ark1"));
     assert_eq!(address.policy_pubkey_hex, h.policy_pk.to_string());
+    assert_eq!(address.recovery_pubkey_hex, h.recovery_pk.to_string());
 
     let session = h
         .manager
@@ -1213,4 +1214,153 @@ async fn http_expired_after_creation_rejects_spend_and_sync() {
     assert_eq!(after.session.spent_sats, 0);
     assert_eq!(after.session.reserved_sats, 0);
     assert_eq!(after.vtxos, before.vtxos);
+}
+
+#[tokio::test]
+async fn http_recover_happy_path_replay_and_conflict() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_001_000).await;
+    let vtxo_id = h
+        .store
+        .list_session_vtxos(&session.session_id, Some(VtxoStatus::Available))
+        .await
+        .unwrap()[0]
+        .vtxo_id
+        .clone();
+    h.backend.advance_blocks(144, 56_400);
+    let app = router(h.manager.clone());
+
+    let recover_body = serde_json::json!({
+        "vtxo_id": vtxo_id.0,
+        "fee_sats": 500,
+        "idempotency_key": "recover-http-1"
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(recover_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let auth: RecoverySweepAuthorization = serde_json::from_slice(&bytes).unwrap();
+    assert!(!auth.replayed);
+    assert_eq!(auth.sweep_amount_sats, 9_500);
+    assert_eq!(h.backend.swept_txids(), vec![auth.sweep_txid.clone()]);
+
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(recover_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    let replay_bytes = axum::body::to_bytes(replay_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let replayed: RecoverySweepAuthorization = serde_json::from_slice(&replay_bytes).unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.decision_id, auth.decision_id);
+    assert_eq!(replayed.sweep_txid, auth.sweep_txid);
+    assert_eq!(replayed.sweep_amount_sats, auth.sweep_amount_sats);
+    assert_eq!(h.backend.swept_txids().len(), 1);
+
+    let conflict_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "vtxo_id": vtxo_id.0,
+                        "fee_sats": 400,
+                        "idempotency_key": "recover-http-1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+    let settled_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "vtxo_id": vtxo_id.0,
+                        "fee_sats": 500,
+                        "idempotency_key": "recover-http-after-settled"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(h.backend.swept_txids().len(), 1);
+
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.status, SessionStatus::Closed);
+    assert_eq!(details.vtxos[0].status, VtxoStatus::Settled);
+}
+
+#[tokio::test]
+async fn http_recover_rejects_ineligible_session() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+    let vtxo_id = h
+        .store
+        .list_session_vtxos(&session.session_id, Some(VtxoStatus::Available))
+        .await
+        .unwrap()[0]
+        .vtxo_id
+        .clone();
+    let app = router(h.manager.clone());
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "vtxo_id": vtxo_id.0,
+                        "destination": h.treasury.0,
+                        "fee_sats": 500,
+                        "idempotency_key": "recover-too-early"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(h.backend.swept_txids().is_empty());
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.status, SessionStatus::Active);
+    assert_eq!(details.vtxos[0].status, VtxoStatus::Available);
 }

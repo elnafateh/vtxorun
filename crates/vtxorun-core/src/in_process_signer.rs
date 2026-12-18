@@ -118,6 +118,10 @@ impl PolicySigner for InProcessPolicySigner {
         Some(self.policy_pubkey)
     }
 
+    fn recovery_pubkey(&self) -> Option<PublicKey> {
+        Some(self.recovery_pubkey)
+    }
+
     async fn sign_arkoor_spend(
         &self,
         req: &SignArkoorSpendRequest,

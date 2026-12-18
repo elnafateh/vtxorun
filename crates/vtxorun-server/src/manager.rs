@@ -55,6 +55,8 @@ pub struct RecoverySweepAuthorization {
     pub sweep_txid: String,
     pub sweep_amount_sats: u64,
     pub recovery_signature_hex: String,
+    #[serde(default)]
+    pub replayed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +98,14 @@ impl SessionManager {
                 return Err(ArkgateError::InvalidRequest(format!(
                     "policy_pubkey_hex {} does not match active signer policy_pubkey_hex {}",
                     cmd.policy_lock.policy_pubkey, active_policy_pubkey
+                )));
+            }
+        }
+        if let Some(active_recovery_pubkey) = self.signer.recovery_pubkey() {
+            if cmd.policy_lock.recovery_pubkey != active_recovery_pubkey {
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "recovery_pubkey_hex {} does not match active signer recovery_pubkey_hex {}",
+                    cmd.policy_lock.recovery_pubkey, active_recovery_pubkey
                 )));
             }
         }
@@ -204,6 +214,10 @@ impl SessionManager {
 
     pub fn policy_pubkey_hex(&self) -> Option<String> {
         self.signer.policy_pubkey().map(|pk| pk.to_string())
+    }
+
+    pub fn recovery_pubkey_hex(&self) -> Option<String> {
+        self.signer.recovery_pubkey().map(|pk| pk.to_string())
     }
 
     /// Syncs the backend wallet, registers newly discovered vTXOs, and activates a
@@ -564,18 +578,86 @@ impl SessionManager {
         sweep_fee_sats: u64,
         idempotency_key: String,
     ) -> Result<RecoverySweepAuthorization, ArkgateError> {
+        if idempotency_key.trim().is_empty() {
+            return Err(ArkgateError::InvalidRequest(
+                "idempotency_key must not be empty".to_string(),
+            ));
+        }
+
+        let request_hash = compute_recovery_request_hash(
+            session_id,
+            vtxo_id,
+            &sweep_destination,
+            sweep_fee_sats,
+        );
+        if let Some(existing) = self
+            .store
+            .get_decision_by_idempotency_key(session_id, &idempotency_key)
+            .await?
+        {
+            if existing.request_hash != request_hash
+                || existing.action != PolicyAction::RecoverySweep
+            {
+                return Err(ArkgateError::IdempotencyConflict(idempotency_key));
+            }
+            return match existing.outcome {
+                DecisionOutcome::Approved => {
+                    let json = existing.decision_payload_json.ok_or_else(|| {
+                        ArkgateError::Storage(
+                            "missing cached payload on approved recovery decision".to_string(),
+                        )
+                    })?;
+                    let mut auth: RecoverySweepAuthorization = serde_json::from_str(&json)
+                        .map_err(|e| ArkgateError::Storage(e.to_string()))?;
+                    auth.replayed = true;
+                    Ok(auth)
+                }
+                DecisionOutcome::Rejected => Err(ArkgateError::Policy(PolicyError::InvalidInput(
+                    existing
+                        .rejection_reason
+                        .unwrap_or_else(|| "recovery previously rejected".to_string()),
+                ))),
+            };
+        }
+
         let session = self
             .store
             .get_session(session_id)
             .await?
             .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        if let Some(active_recovery_pubkey) = self.signer.recovery_pubkey() {
+            if session.policy_lock.recovery_pubkey != active_recovery_pubkey {
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "session recovery_pubkey_hex {} does not match active signer recovery_pubkey_hex {}",
+                    session.policy_lock.recovery_pubkey, active_recovery_pubkey
+                )));
+            }
+        }
+
         let vtxos = self.store.list_session_vtxos(session_id, None).await?;
         let vtxo = vtxos
             .into_iter()
             .find(|v| &v.vtxo_id == vtxo_id)
             .ok_or_else(|| ArkgateError::InvalidRequest(format!("vtxo {vtxo_id} not found")))?;
+        if matches!(vtxo.status, VtxoStatus::Settled | VtxoStatus::SpentOffchain) {
+            return Err(ArkgateError::InvalidRequest(format!(
+                "vtxo {} is not eligible for recovery (status: {})",
+                vtxo_id, vtxo.status
+            )));
+        }
 
         let tip = self.backend.chain_tip().await?;
+        let is_recoverable_status = matches!(
+            session.status,
+            SessionStatus::ExpiredRecovery | SessionStatus::Closing
+        );
+        if !session.is_expired_at(tip.unix_time) && !is_recoverable_status {
+            return Err(ArkgateError::InvalidRequest(format!(
+                "session {} is not eligible for recovery (status: {}, expires_at: {})",
+                session.session_id, session.status, session.expires_at
+            )));
+        }
+
         let sign_req = SignRecoverySweepRequest {
             session: session.clone(),
             vtxo: vtxo.clone(),
@@ -601,10 +683,6 @@ impl SessionManager {
             .await?;
 
         let decision_id = DecisionId::new();
-        let req_hash = format!(
-            "sweep:{}:{}:{}",
-            session_id, vtxo_id, sweep_destination.0
-        );
         let auth = RecoverySweepAuthorization {
             decision_id: decision_id.clone(),
             session_id: session_id.clone(),
@@ -612,6 +690,7 @@ impl SessionManager {
             sweep_txid: receipt.sweep_txid.clone(),
             sweep_amount_sats: sig.sweep_amount_sats,
             recovery_signature_hex: sig.recovery_signature_hex,
+            replayed: false,
         };
 
         let decision = PolicyDecision {
@@ -624,7 +703,7 @@ impl SessionManager {
             fee_sats: sweep_fee_sats,
             destination: Some(sweep_destination),
             vtxo_id: Some(vtxo_id.clone()),
-            request_hash: req_hash,
+            request_hash,
             rejection_reason: None,
             decision_payload_json: Some(
                 serde_json::to_string(&auth).map_err(|e| ArkgateError::Storage(e.to_string()))?,
@@ -638,6 +717,30 @@ impl SessionManager {
 
         Ok(auth)
     }
+}
+
+fn compute_recovery_request_hash(
+    session_id: &SessionId,
+    vtxo_id: &VtxoId,
+    destination: &Destination,
+    fee_sats: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"arkgate:recovery_req:v1:");
+    hasher.update(session_id.0.as_bytes());
+    hasher.update(b":");
+    hasher.update(vtxo_id.0.as_bytes());
+    hasher.update(b":");
+    hasher.update(destination.0.as_bytes());
+    hasher.update(fee_sats.to_be_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut out = String::with_capacity(64);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn compute_spend_request_hash(cmd: &AuthorizeSpendCommand) -> String {
