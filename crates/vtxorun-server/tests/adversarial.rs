@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use vtxorun_core::{
@@ -7,7 +8,7 @@ use vtxorun_core::{
     VtxoStatus,
 };
 use vtxorun_server::{
-    router, AuthorizeSpendCommand, CreateSessionCommand, RecoverySweepAuthorization,
+    router, AuthorizeSpendCommand, Clock, CreateSessionCommand, RecoverySweepAuthorization,
     SessionDetails, SessionManager, WalletAddressResponse,
 };
 use vtxorun_store::{SessionStore, SqliteStore};
@@ -17,17 +18,47 @@ use bitcoin::OutPoint;
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use tower::ServiceExt;
 
+struct TestClock {
+    now: AtomicI64,
+}
+
+impl TestClock {
+    fn new(now: i64) -> Self {
+        Self {
+            now: AtomicI64::new(now),
+        }
+    }
+
+    fn advance(&self, seconds: i64) {
+        self.now.fetch_add(seconds, Ordering::SeqCst);
+    }
+}
+
+impl Clock for TestClock {
+    fn now_unix_secs(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
+
 struct TestHarness {
     manager: Arc<SessionManager>,
     store: Arc<SqliteStore>,
     signer: Arc<InProcessPolicySigner>,
     backend: Arc<MockArkBackend>,
+    clock: Arc<TestClock>,
     agent_pk: PublicKey,
     policy_pk: PublicKey,
     recovery_pk: PublicKey,
     treasury: Destination,
     payee_ok: Destination,
     payee_evil: Destination,
+}
+
+impl TestHarness {
+    fn advance(&self, blocks: u32, seconds: i64) {
+        self.backend.advance_blocks(blocks, seconds);
+        self.clock.advance(seconds);
+    }
 }
 
 async fn setup_harness() -> TestHarness {
@@ -45,17 +76,18 @@ async fn setup_harness() -> TestHarness {
     store.migrate().await.unwrap();
 
     let backend = Arc::new(MockArkBackend::new(850_000, 1_700_000_000, 2));
-    let manager = Arc::new(SessionManager::new(
-        store.clone(),
-        signer.clone(),
-        backend.clone(),
-    ));
+    let clock = Arc::new(TestClock::new(1_700_000_000));
+    let manager = Arc::new(
+        SessionManager::new(store.clone(), signer.clone(), backend.clone())
+            .with_clock(clock.clone()),
+    );
 
     TestHarness {
         manager,
         store,
         signer,
         backend,
+        clock,
         agent_pk,
         policy_pk,
         recovery_pk,
@@ -452,7 +484,7 @@ async fn adversarial_6_expired_sessions_reject_spends_and_allow_recovery_sweep_a
         .clone();
 
     // Advance clock past session TTL, but only +50 blocks (< 144 CSV window).
-    h.backend.advance_blocks(50, 1_500);
+    h.advance(50, 1_500);
 
     // 1) Spend must be rejected because session expired.
     let spend_err = h
@@ -496,7 +528,7 @@ async fn adversarial_6_expired_sessions_reject_spends_and_allow_recovery_sweep_a
     );
 
     // Advance remaining 94 blocks to reach 850_144 (exact CSV boundary).
-    h.backend.advance_blocks(94, 56_400);
+    h.advance(94, 56_400);
 
     // 3) Recovery sweep to a non-treasury address must be rejected.
     let bad_dest_err = h
@@ -1174,7 +1206,7 @@ async fn http_expired_after_creation_rejects_spend_and_sync() {
     let app = router(h.manager.clone());
     let before = h.manager.get_session(&session.session_id).await.unwrap();
 
-    h.backend.advance_blocks(0, 10_001);
+    h.advance(0, 10_001);
 
     let spend_resp = app
         .clone()
@@ -1227,7 +1259,7 @@ async fn http_recover_happy_path_replay_and_conflict() {
         .unwrap()[0]
         .vtxo_id
         .clone();
-    h.backend.advance_blocks(144, 56_400);
+    h.advance(144, 56_400);
     let app = router(h.manager.clone());
 
     let recover_body = serde_json::json!({
@@ -1363,4 +1395,266 @@ async fn http_recover_rejects_ineligible_session() {
     let details = h.manager.get_session(&session.session_id).await.unwrap();
     assert_eq!(details.session.status, SessionStatus::Active);
     assert_eq!(details.vtxos[0].status, VtxoStatus::Available);
+}
+
+#[tokio::test]
+async fn clock_driven_expiry_recovery_replay_and_conflict() {
+    let h = setup_harness().await;
+    let policy_lock = PolicyLock {
+        agent_pubkey: h.agent_pk,
+        policy_pubkey: h.policy_pk,
+        recovery_pubkey: h.recovery_pk,
+        csv_delay_blocks: 144,
+    };
+    let lock_hex = policy_lock.canonical_lock_hex();
+    let session = h
+        .manager
+        .create_session(CreateSessionCommand {
+            policy_lock,
+            treasury_destination: h.treasury.clone(),
+            cap_sats: 10_000,
+            allowlisted_destinations: vec![h.payee_ok.clone()],
+            expires_at: 1_700_005_000,
+        })
+        .await
+        .unwrap();
+    let discovered = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        10_000,
+        lock_hex,
+        900_000,
+    );
+    let app = router(h.manager.clone());
+
+    let sync_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/sync", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+    let sync_bytes = axum::body::to_bytes(sync_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let synced: SessionDetails = serde_json::from_slice(&sync_bytes).unwrap();
+    assert_eq!(synced.session.status, SessionStatus::Active);
+    assert_eq!(synced.vtxos.len(), 1);
+    assert_eq!(synced.vtxos[0].outpoint, discovered.outpoint);
+    let vtxo_id = synced.vtxos[0].vtxo_id.clone();
+
+    // Advance only the injected test clock (plus height for CSV maturity).
+    h.advance(144, 5_001);
+
+    let expired_sync = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/sync", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired_sync.status(), StatusCode::FORBIDDEN);
+
+    let expired_spend = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "idempotency_key": "clock-expired-spend",
+                        "destination": h.payee_ok.0,
+                        "amount_sats": 2_000,
+                        "fee_sats": 0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired_spend.status(), StatusCode::FORBIDDEN);
+
+    let recover_body = serde_json::json!({
+        "vtxo_id": vtxo_id.0,
+        "fee_sats": 500,
+        "idempotency_key": "clock-recover-1"
+    });
+    let recover_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(recover_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recover_resp.status(), StatusCode::OK);
+    let recover_bytes = axum::body::to_bytes(recover_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let auth: RecoverySweepAuthorization = serde_json::from_slice(&recover_bytes).unwrap();
+    assert!(!auth.replayed);
+    assert_eq!(auth.sweep_amount_sats, 9_500);
+    assert_eq!(h.backend.swept_txids(), vec![auth.sweep_txid.clone()]);
+
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(recover_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    let replay_bytes = axum::body::to_bytes(replay_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let replayed: RecoverySweepAuthorization = serde_json::from_slice(&replay_bytes).unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.decision_id, auth.decision_id);
+    assert_eq!(replayed.sweep_txid, auth.sweep_txid);
+    assert_eq!(h.backend.swept_txids().len(), 1);
+
+    let conflict_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "vtxo_id": vtxo_id.0,
+                        "fee_sats": 400,
+                        "idempotency_key": "clock-recover-1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.status, SessionStatus::Closed);
+    assert_eq!(details.vtxos[0].status, VtxoStatus::Settled);
+}
+
+#[tokio::test]
+async fn clock_driven_multi_vtxo_recovery_transitions_states() {
+    let h = setup_harness().await;
+    let policy_lock = PolicyLock {
+        agent_pubkey: h.agent_pk,
+        policy_pubkey: h.policy_pk,
+        recovery_pubkey: h.recovery_pk,
+        csv_delay_blocks: 144,
+    };
+    let lock_hex = policy_lock.canonical_lock_hex();
+    let session = h
+        .manager
+        .create_session(CreateSessionCommand {
+            policy_lock,
+            treasury_destination: h.treasury.clone(),
+            cap_sats: 30_000,
+            allowlisted_destinations: vec![h.payee_ok.clone()],
+            expires_at: 1_700_005_000,
+        })
+        .await
+        .unwrap();
+    for amount in [10_000u64, 20_000u64] {
+        h.backend
+            .fund_session_vtxo(session.session_id.clone(), amount, lock_hex.clone(), 900_000);
+    }
+    let synced = h.manager.sync_session(&session.session_id).await.unwrap();
+    assert_eq!(synced.session.status, SessionStatus::Active);
+    assert_eq!(synced.vtxos.len(), 2);
+    let mut vtxo_ids: Vec<_> = synced.vtxos.iter().map(|v| v.vtxo_id.clone()).collect();
+    vtxo_ids.sort_by(|a, b| a.0.cmp(&b.0));
+
+    h.advance(144, 5_001);
+    let app = router(h.manager.clone());
+
+    let first_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "vtxo_id": vtxo_ids[0].0,
+                        "fee_sats": 500,
+                        "idempotency_key": "multi-recover-1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let after_first = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after_first.session.status, SessionStatus::ExpiredRecovery);
+    assert_eq!(
+        after_first
+            .vtxos
+            .iter()
+            .filter(|v| v.status == VtxoStatus::Settled)
+            .count(),
+        1
+    );
+    assert_eq!(
+        after_first
+            .vtxos
+            .iter()
+            .filter(|v| v.status == VtxoStatus::Available)
+            .count(),
+        1
+    );
+
+    let second_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "vtxo_id": vtxo_ids[1].0,
+                        "fee_sats": 500,
+                        "idempotency_key": "multi-recover-2"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_resp.status(), StatusCode::OK);
+    let after_second = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after_second.session.status, SessionStatus::Closed);
+    assert!(after_second
+        .vtxos
+        .iter()
+        .all(|v| v.status == VtxoStatus::Settled));
+    assert_eq!(h.backend.swept_txids().len(), 2);
 }

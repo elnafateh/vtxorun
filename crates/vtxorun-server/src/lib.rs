@@ -21,8 +21,8 @@ pub use backend::{BackendConfig, MockBackendConfig};
 #[cfg(feature = "bark")]
 pub use backend::BarkBackendConfig;
 pub use manager::{
-    AuthorizeSpendCommand, CreateSessionCommand, RecoverySweepAuthorization, SessionDetails,
-    SessionManager, SpendAuthorization,
+    AuthorizeSpendCommand, Clock, CreateSessionCommand, RecoverySweepAuthorization, SessionDetails,
+    SessionManager, SpendAuthorization, SystemClock,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

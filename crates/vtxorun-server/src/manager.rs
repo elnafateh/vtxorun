@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use vtxorun_core::{
     ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, DecisionId,
@@ -10,6 +11,31 @@ use vtxorun_core::{
 use vtxorun_store::{ReserveOutcome, SessionStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Source of the current unix timestamp used for expiry checks and sweep state changes.
+pub trait Clock: Send + Sync {
+    fn now_unix_secs(&self) -> i64;
+}
+
+/// Production wall-clock implementation of [`Clock`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Clock for SystemClock {
+    fn now_unix_secs(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+            .unwrap_or(0)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CreateSessionCommand {
@@ -71,6 +97,7 @@ pub struct SessionManager {
     signer: Arc<dyn PolicySigner>,
     backend: Arc<dyn ArkBackend>,
     exit_floor_policy: ExitFloorPolicy,
+    clock: Arc<dyn Clock>,
 }
 
 impl SessionManager {
@@ -84,7 +111,22 @@ impl SessionManager {
             signer,
             backend,
             exit_floor_policy: ExitFloorPolicy::default(),
+            clock: Arc::new(SystemClock::new()),
         }
+    }
+
+    pub fn new_with_clock(
+        store: Arc<dyn SessionStore>,
+        signer: Arc<dyn PolicySigner>,
+        backend: Arc<dyn ArkBackend>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::new(store, signer, backend).with_clock(clock)
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn with_exit_floor_policy(mut self, policy: ExitFloorPolicy) -> Self {
@@ -116,8 +158,9 @@ impl SessionManager {
             ));
         }
 
-        let tip = self.backend.chain_tip().await?;
-        if cmd.expires_at <= tip.unix_time {
+        let _ = self.backend.chain_tip().await?;
+        let now = self.clock.now_unix_secs();
+        if cmd.expires_at <= now {
             return Err(ArkgateError::InvalidRequest(
                 "expires_at must be in the future".to_string(),
             ));
@@ -133,8 +176,8 @@ impl SessionManager {
             reserved_sats: 0,
             allowlisted_destinations: cmd.allowlisted_destinations,
             expires_at: cmd.expires_at,
-            created_at: tip.unix_time,
-            updated_at: tip.unix_time,
+            created_at: now,
+            updated_at: now,
         };
 
         self.store.create_session(session).await
@@ -161,7 +204,8 @@ impl SessionManager {
             .into());
         }
 
-        let tip = self.backend.chain_tip().await?;
+        let _ = self.backend.chain_tip().await?;
+        let now = self.clock.now_unix_secs();
         let vtxo = VtxoRecord {
             vtxo_id: VtxoId::new(),
             session_id: session_id.clone(),
@@ -173,8 +217,8 @@ impl SessionManager {
             expiry_height: discovered.expiry_height,
             reserved_by_decision_id: None,
             spent_by_txid: None,
-            created_at: tip.unix_time,
-            updated_at: tip.unix_time,
+            created_at: now,
+            updated_at: now,
         };
         self.store.insert_vtxo(vtxo).await?;
 
@@ -184,7 +228,7 @@ impl SessionManager {
                     session_id,
                     SessionStatus::PendingFunding,
                     SessionStatus::Active,
-                    tip.unix_time,
+                    now,
                 )
                 .await?
         } else {
@@ -241,12 +285,13 @@ impl SessionManager {
             )));
         }
 
-        let tip = self.backend.chain_tip().await?;
-        if session.is_expired_at(tip.unix_time) {
+        let _ = self.backend.chain_tip().await?;
+        let now = self.clock.now_unix_secs();
+        if session.is_expired_at(now) {
             return Err(PolicyError::SessionExpired(
                 session.session_id.0.clone(),
                 session.expires_at,
-                tip.unix_time,
+                now,
             )
             .into());
         }
@@ -288,8 +333,8 @@ impl SessionManager {
                 expiry_height: discovered_vtxo.expiry_height,
                 reserved_by_decision_id: None,
                 spent_by_txid: None,
-                created_at: tip.unix_time,
-                updated_at: tip.unix_time,
+                created_at: now,
+                updated_at: now,
             };
             self.store.insert_vtxo(vtxo).await?;
             known_outpoints.insert(discovered_vtxo.outpoint);
@@ -302,7 +347,7 @@ impl SessionManager {
                         session_id,
                         SessionStatus::PendingFunding,
                         SessionStatus::Active,
-                        tip.unix_time,
+                        now,
                     )
                     .await?
             } else {
@@ -330,7 +375,8 @@ impl SessionManager {
         if session.status == SessionStatus::Closed {
             return Ok(session);
         }
-        let tip = self.backend.chain_tip().await?;
+        let _ = self.backend.chain_tip().await?;
+        let now = self.clock.now_unix_secs();
         let target = match session.status {
             SessionStatus::PendingFunding => SessionStatus::Closed,
             SessionStatus::Active | SessionStatus::Paused => SessionStatus::Closing,
@@ -340,7 +386,7 @@ impl SessionManager {
         };
 
         self.store
-            .update_session_status(session_id, session.status, target, tip.unix_time)
+            .update_session_status(session_id, session.status, target, now)
             .await
     }
 
@@ -364,7 +410,8 @@ impl SessionManager {
         }
 
         let request_hash = compute_spend_request_hash(&cmd);
-        let tip = self.backend.chain_tip().await?;
+        let _ = self.backend.chain_tip().await?;
+        let now = self.clock.now_unix_secs();
         let l1_fee_rate_sat_vb = self.backend.estimate_l1_fee_rate().await?;
 
         let reservation = match self
@@ -375,7 +422,7 @@ impl SessionManager {
                 &request_hash,
                 cmd.amount_sats,
                 cmd.fee_sats,
-                tip.unix_time,
+                now,
             )
             .await?
         {
@@ -439,7 +486,7 @@ impl SessionManager {
             outputs,
             exit_floor_policy: self.exit_floor_policy,
             l1_fee_rate_sat_vb,
-            current_time: tip.unix_time,
+            current_time: now,
         };
 
         let signature = match self.signer.sign_arkoor_spend(&sign_req).await {
@@ -458,7 +505,7 @@ impl SessionManager {
                     request_hash,
                     rejection_reason: Some(policy_err.to_string()),
                     decision_payload_json: None,
-                    created_at: tip.unix_time,
+                    created_at: now,
                 };
                 self.store
                     .abort_spend_reservation(
@@ -467,7 +514,7 @@ impl SessionManager {
                         &reservation.decision_id,
                         cmd.amount_sats,
                         Some(rejected_decision),
-                        tip.unix_time,
+                        now,
                     )
                     .await?;
                 return Err(ArkgateError::Policy(policy_err));
@@ -500,7 +547,7 @@ impl SessionManager {
                         &reservation.decision_id,
                         cmd.amount_sats,
                         None,
-                        tip.unix_time,
+                        now,
                     )
                     .await?;
                 return Err(ArkgateError::Backend(backend_err));
@@ -518,8 +565,8 @@ impl SessionManager {
             expiry_height: dv.expiry_height,
             reserved_by_decision_id: None,
             spent_by_txid: None,
-            created_at: tip.unix_time,
-            updated_at: tip.unix_time,
+            created_at: now,
+            updated_at: now,
         });
 
         let auth = SpendAuthorization {
@@ -552,7 +599,7 @@ impl SessionManager {
             request_hash,
             rejection_reason: None,
             decision_payload_json: Some(payload_json),
-            created_at: tip.unix_time,
+            created_at: now,
         };
 
         self.store
@@ -563,7 +610,7 @@ impl SessionManager {
                 &receipt.arkoor_txid,
                 change_vtxo,
                 approved_decision,
-                tip.unix_time,
+                now,
             )
             .await?;
 
@@ -647,11 +694,12 @@ impl SessionManager {
         }
 
         let tip = self.backend.chain_tip().await?;
+        let now = self.clock.now_unix_secs();
         let is_recoverable_status = matches!(
             session.status,
             SessionStatus::ExpiredRecovery | SessionStatus::Closing
         );
-        if !session.is_expired_at(tip.unix_time) && !is_recoverable_status {
+        if !session.is_expired_at(now) && !is_recoverable_status {
             return Err(ArkgateError::InvalidRequest(format!(
                 "session {} is not eligible for recovery (status: {}, expires_at: {})",
                 session.session_id, session.status, session.expires_at
@@ -664,7 +712,7 @@ impl SessionManager {
             sweep_destination: sweep_destination.clone(),
             sweep_fee_sats,
             current_block_height: tip.height,
-            current_time: tip.unix_time,
+            current_time: now,
         };
 
         let sig = self.signer.sign_recovery_sweep(&sign_req).await?;
@@ -708,11 +756,11 @@ impl SessionManager {
             decision_payload_json: Some(
                 serde_json::to_string(&auth).map_err(|e| ArkgateError::Storage(e.to_string()))?,
             ),
-            created_at: tip.unix_time,
+            created_at: now,
         };
 
         self.store
-            .commit_recovery_sweep(session_id, vtxo_id, &receipt.sweep_txid, decision, tip.unix_time)
+            .commit_recovery_sweep(session_id, vtxo_id, &receipt.sweep_txid, decision, now)
             .await?;
 
         Ok(auth)
