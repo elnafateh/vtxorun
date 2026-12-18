@@ -91,6 +91,15 @@ impl SessionManager {
     }
 
     pub async fn create_session(&self, cmd: CreateSessionCommand) -> Result<Session, ArkgateError> {
+        if let Some(active_policy_pubkey) = self.signer.policy_pubkey() {
+            if cmd.policy_lock.policy_pubkey != active_policy_pubkey {
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "policy_pubkey_hex {} does not match active signer policy_pubkey_hex {}",
+                    cmd.policy_lock.policy_pubkey, active_policy_pubkey
+                )));
+            }
+        }
+
         if cmd.policy_lock.csv_delay_blocks == 0 {
             return Err(ArkgateError::InvalidRequest(
                 "csv_delay_blocks must be greater than zero".to_string(),
@@ -193,6 +202,10 @@ impl SessionManager {
         Ok(self.backend.funding_address().await?)
     }
 
+    pub fn policy_pubkey_hex(&self) -> Option<String> {
+        self.signer.policy_pubkey().map(|pk| pk.to_string())
+    }
+
     /// Syncs the backend wallet, registers newly discovered vTXOs, and activates a
     /// `PENDING_FUNDING` session once it has at least one funding vTXO.
     pub async fn sync_session(&self, session_id: &SessionId) -> Result<SessionDetails, ArkgateError> {
@@ -214,7 +227,12 @@ impl SessionManager {
         let tip = self.backend.chain_tip().await?;
 
         for discovered_vtxo in discovered {
-            if known_outpoints.contains(&discovered_vtxo.outpoint) {
+            if known_outpoints.contains(&discovered_vtxo.outpoint)
+                || self
+                    .store
+                    .vtxo_exists_by_outpoint(&discovered_vtxo.outpoint)
+                    .await?
+            {
                 continue;
             }
             if discovered_vtxo.policy_lock_hex != expected_lock {
@@ -291,6 +309,15 @@ impl SessionManager {
             return Err(ArkgateError::InvalidRequest(
                 "idempotency_key must not be empty".to_string(),
             ));
+        }
+
+        let existing_session = self
+            .store
+            .get_session(&cmd.session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(cmd.session_id.0.clone()))?;
+        if !existing_session.is_destination_allowlisted(&cmd.destination) {
+            return Err(PolicyError::DestinationNotAllowlisted(cmd.destination.0.clone()).into());
         }
 
         let request_hash = compute_spend_request_hash(&cmd);

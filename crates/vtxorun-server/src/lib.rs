@@ -61,6 +61,7 @@ pub struct HealthResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalletAddressResponse {
     pub address: String,
+    pub policy_pubkey_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,7 +110,10 @@ async fn wallet_address(
     State(mgr): State<Arc<SessionManager>>,
 ) -> Result<Json<WalletAddressResponse>, ApiError> {
     let address = mgr.funding_address().await?;
-    Ok(Json(WalletAddressResponse { address }))
+    Ok(Json(WalletAddressResponse {
+        address,
+        policy_pubkey_hex: mgr.policy_pubkey_hex().unwrap_or_default(),
+    }))
 }
 
 async fn session_funding_address(
@@ -118,7 +122,10 @@ async fn session_funding_address(
 ) -> Result<Json<WalletAddressResponse>, ApiError> {
     let _ = mgr.get_session(&SessionId(session_id)).await?;
     let address = mgr.funding_address().await?;
-    Ok(Json(WalletAddressResponse { address }))
+    Ok(Json(WalletAddressResponse {
+        address,
+        policy_pubkey_hex: mgr.policy_pubkey_hex().unwrap_or_default(),
+    }))
 }
 
 async fn sync_session(

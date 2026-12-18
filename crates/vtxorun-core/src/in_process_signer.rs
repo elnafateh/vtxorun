@@ -114,6 +114,10 @@ fn compute_sweep_digest(req: &SignRecoverySweepRequest, sweep_amount_sats: u64) 
 
 #[async_trait]
 impl PolicySigner for InProcessPolicySigner {
+    fn policy_pubkey(&self) -> Option<PublicKey> {
+        Some(self.policy_pubkey)
+    }
+
     async fn sign_arkoor_spend(
         &self,
         req: &SignArkoorSpendRequest,
@@ -139,15 +143,15 @@ impl PolicySigner for InProcessPolicySigner {
             ));
         }
 
-        if req.session.policy_lock.policy_pubkey != self.policy_pubkey {
-            return Err(PolicyError::SigningFailed(
-                "signer policy_pubkey does not match session policy_lock".to_string(),
-            ));
-        }
-
         if !req.session.is_destination_allowlisted(&req.destination) {
             return Err(PolicyError::DestinationNotAllowlisted(
                 req.destination.0.clone(),
+            ));
+        }
+
+        if req.session.policy_lock.policy_pubkey != self.policy_pubkey {
+            return Err(PolicyError::SigningFailed(
+                "signer policy_pubkey does not match session policy_lock".to_string(),
             ));
         }
 

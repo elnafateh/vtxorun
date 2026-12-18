@@ -794,6 +794,7 @@ async fn http_funding_address_and_sync_activate_session() {
         .unwrap();
     let address: WalletAddressResponse = serde_json::from_slice(&addr_bytes).unwrap();
     assert!(address.address.starts_with("ark1"));
+    assert_eq!(address.policy_pubkey_hex, h.policy_pk.to_string());
 
     let session = h
         .manager
@@ -899,4 +900,135 @@ async fn http_funding_address_and_sync_activate_session() {
     let activated: SessionDetails = serde_json::from_slice(&activate_bytes).unwrap();
     assert_eq!(activated.session.status, SessionStatus::Active);
     assert_eq!(activated.vtxos.len(), 1);
+}
+
+#[tokio::test]
+async fn http_create_session_rejects_mismatched_policy_pubkey() {
+    let h = setup_harness().await;
+    let app = router(h.manager.clone());
+    let secp = Secp256k1::new();
+    let wrong_sk = SecretKey::from_slice(&[0x09; 32]).unwrap();
+    let wrong_pk = PublicKey::from_secret_key(&secp, &wrong_sk);
+
+    let create_body = serde_json::json!({
+        "agent_pubkey_hex": h.agent_pk.to_string(),
+        "policy_pubkey_hex": wrong_pk.to_string(),
+        "recovery_pubkey_hex": h.recovery_pk.to_string(),
+        "treasury_destination": h.treasury.0,
+        "csv_delay_blocks": 144,
+        "cap_sats": 15_000,
+        "allowlisted_destinations": [h.payee_ok.0],
+        "expires_at": 1_700_010_000
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(create_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn non_allowlisted_destination_is_forbidden_even_with_stale_policy_key() {
+    let h = setup_harness().await;
+    let secp = Secp256k1::new();
+    let wrong_sk = SecretKey::from_slice(&[0x0a; 32]).unwrap();
+    let wrong_pk = PublicKey::from_secret_key(&secp, &wrong_sk);
+    let policy_lock = PolicyLock {
+        agent_pubkey: h.agent_pk,
+        policy_pubkey: wrong_pk,
+        recovery_pubkey: h.recovery_pk,
+        csv_delay_blocks: 144,
+    };
+    let lock_hex = policy_lock.canonical_lock_hex();
+    let session = h
+        .store
+        .create_session(vtxorun_core::Session {
+            session_id: vtxorun_core::SessionId::new(),
+            status: SessionStatus::PendingFunding,
+            policy_lock,
+            treasury_destination: h.treasury.clone(),
+            cap_sats: 10_000,
+            spent_sats: 0,
+            reserved_sats: 0,
+            allowlisted_destinations: vec![h.payee_ok.clone()],
+            expires_at: 1_700_010_000,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        })
+        .await
+        .unwrap();
+    let discovered = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        10_000,
+        lock_hex,
+        900_000,
+    );
+    h.manager
+        .fund_and_activate_session(&session.session_id, discovered)
+        .await
+        .unwrap();
+
+    let app = router(h.manager.clone());
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "idempotency_key": "evil-dest-stale-key",
+                        "destination": h.payee_evil.0,
+                        "amount_sats": 2_000,
+                        "fee_sats": 0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn idempotency_keys_are_scoped_per_session() {
+    let h = setup_harness().await;
+    let session_a = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+    let session_b = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+
+    let auth_a = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: session_a.session_id.clone(),
+            idempotency_key: "shared-idempotency-key".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 2_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+        })
+        .await
+        .unwrap();
+    let auth_b = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: session_b.session_id.clone(),
+            idempotency_key: "shared-idempotency-key".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 2_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+        })
+        .await
+        .unwrap();
+    assert!(!auth_a.replayed);
+    assert!(!auth_b.replayed);
+    assert_ne!(auth_a.decision_id, auth_b.decision_id);
 }

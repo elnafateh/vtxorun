@@ -257,7 +257,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         .unwrap_err();
     assert!(matches!(failed_spend, ArkgateError::Backend(_)), "{failed_spend:?}");
     assert!(store
-        .get_decision_by_idempotency_key("bark-failed-spend")
+        .get_decision_by_idempotency_key(&session.session_id, "bark-failed-spend")
         .await
         .unwrap()
         .is_none());
@@ -401,7 +401,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         .unwrap();
     assert_eq!(bark_after.status, VtxoStatus::Available);
     assert!(store
-        .get_decision_by_idempotency_key("bark-sweep-key")
+        .get_decision_by_idempotency_key(&session.session_id, "bark-sweep-key")
         .await
         .unwrap()
         .is_none());

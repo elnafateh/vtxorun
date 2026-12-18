@@ -12,6 +12,9 @@ use secp256k1::PublicKey;
 
 /// Embedded initial SQLite migration SQL.
 pub const INIT_MIGRATION_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+/// Embedded session-scoped idempotency migration SQL.
+pub const SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0002_session_scoped_idempotency.sql");
 
 /// Atomic reservation returned when reserving a vTXO and session budget for a spend.
 #[derive(Debug, Clone)]
@@ -47,6 +50,11 @@ pub trait SessionStore: Send + Sync {
 
     async fn insert_vtxo(&self, vtxo: VtxoRecord) -> Result<VtxoRecord, ArkgateError>;
 
+    async fn vtxo_exists_by_outpoint(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<bool, ArkgateError>;
+
     async fn list_session_vtxos(
         &self,
         session_id: &SessionId,
@@ -55,6 +63,7 @@ pub trait SessionStore: Send + Sync {
 
     async fn get_decision_by_idempotency_key(
         &self,
+        session_id: &SessionId,
         idempotency_key: &str,
     ) -> Result<Option<PolicyDecision>, ArkgateError>;
 
@@ -330,6 +339,7 @@ fn query_session(conn: &Connection, session_id: &str) -> Result<Option<Session>,
 
 fn query_decision_by_key(
     conn: &Connection,
+    session_id: &str,
     idempotency_key: &str,
 ) -> Result<Option<PolicyDecision>, ArkgateError> {
     let mut stmt = conn
@@ -338,11 +348,11 @@ fn query_decision_by_key(
                     requested_sats, fee_sats, destination, vtxo_id, request_hash,
                     rejection_reason, decision_payload_json, created_at
              FROM policy_decisions
-             WHERE idempotency_key = ?1",
+             WHERE session_id = ?1 AND idempotency_key = ?2",
         )
         .map_err(map_sqlite_err)?;
     let mut rows = stmt
-        .query(params![idempotency_key])
+        .query(params![session_id, idempotency_key])
         .map_err(map_sqlite_err)?;
     match rows.next().map_err(map_sqlite_err)? {
         Some(row) => Ok(Some(row_to_decision(row)?)),
@@ -408,6 +418,8 @@ impl SessionStore for SqliteStore {
     async fn migrate(&self) -> Result<(), ArkgateError> {
         self.with_conn(|conn| {
             conn.execute_batch(INIT_MIGRATION_SQL)
+                .map_err(map_sqlite_err)?;
+            conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
                 .map_err(map_sqlite_err)?;
             Ok(())
         })
@@ -498,6 +510,24 @@ impl SessionStore for SqliteStore {
         .await
     }
 
+    async fn vtxo_exists_by_outpoint(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<bool, ArkgateError> {
+        let outpoint = outpoint.to_string();
+        self.with_conn(move |conn| {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM vtxo_inventory WHERE outpoint = ?1)",
+                    params![outpoint],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            Ok(exists != 0)
+        })
+        .await
+    }
+
     async fn list_session_vtxos(
         &self,
         session_id: &SessionId,
@@ -549,10 +579,12 @@ impl SessionStore for SqliteStore {
 
     async fn get_decision_by_idempotency_key(
         &self,
+        session_id: &SessionId,
         idempotency_key: &str,
     ) -> Result<Option<PolicyDecision>, ArkgateError> {
+        let sid = session_id.0.clone();
         let key = idempotency_key.to_string();
-        self.with_conn(move |conn| query_decision_by_key(conn, &key))
+        self.with_conn(move |conn| query_decision_by_key(conn, &sid, &key))
             .await
     }
 
@@ -580,8 +612,8 @@ impl SessionStore for SqliteStore {
                 .map_err(map_sqlite_err)?;
 
             // 1. Atomic idempotency check inside the immediate write lock.
-            if let Some(existing) = query_decision_by_key(&tx, &idem_key)? {
-                if existing.session_id.0 != sid || existing.request_hash != req_hash {
+            if let Some(existing) = query_decision_by_key(&tx, &sid, &idem_key)? {
+                if existing.request_hash != req_hash {
                     return Err(ArkgateError::IdempotencyConflict(idem_key));
                 }
                 tx.commit().map_err(map_sqlite_err)?;

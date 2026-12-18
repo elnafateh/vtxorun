@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bitcoin::OutPoint;
+use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -156,6 +157,11 @@ pub struct RecoverySweepSignature {
 /// from the control plane (`InProcessPolicySigner` in M1; enclave/gRPC daemon in M2).
 #[async_trait]
 pub trait PolicySigner: Send + Sync {
+    /// Returns the active policy public key when the signer exposes one.
+    fn policy_pubkey(&self) -> Option<PublicKey> {
+        None
+    }
+
     /// Validates destination allowlist, cumulative session cap, TTL, dynamic L1 exit-floor,
     /// and change output `2-of-2 + CSV` policy lock before signing an arkoor spend.
     async fn sign_arkoor_spend(
