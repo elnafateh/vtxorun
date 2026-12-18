@@ -738,6 +738,25 @@ impl BarkBackend {
         self.network
     }
 
+    /// Derives a fresh Ark receive address (`ark1...`/`tark1...`) for funding the wallet.
+    pub async fn funding_address(&self) -> Result<String, BackendError> {
+        self.wallet
+            .new_address()
+            .await
+            .map(|address| address.to_string())
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "bark failed to derive Ark receive address: {e:#}"
+                ))
+            })
+    }
+
+    /// Syncs the Bark wallet so new incoming vTXOs become discoverable.
+    pub async fn sync_wallet(&self) -> Result<(), BackendError> {
+        self.wallet.sync().await;
+        Ok(())
+    }
+
     async fn chain_height(&self, operation: &str) -> Result<u32, BackendError> {
         self.wallet
             .chain()
@@ -905,6 +924,14 @@ impl ArkBackend for BarkBackend {
             .map_err(|e| BackendError::Unavailable(format!("bark fee estimate failed: {e:#}")))?;
         let rates = self.wallet.chain().fee_rates().await;
         checked_fee_rate_sat_vb(rates.regular.to_sat_per_kwu())
+    }
+
+    async fn funding_address(&self) -> Result<String, BackendError> {
+        BarkBackend::funding_address(self).await
+    }
+
+    async fn sync_wallet(&self) -> Result<(), BackendError> {
+        BarkBackend::sync_wallet(self).await
     }
 
     /// Lists spendable Bark vTXOs under the wallet's configured policy lock.

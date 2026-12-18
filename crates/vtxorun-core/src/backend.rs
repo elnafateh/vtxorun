@@ -72,6 +72,18 @@ pub trait ArkBackend: Send + Sync {
 
     async fn estimate_l1_fee_rate(&self) -> Result<u64, BackendError>;
 
+    /// Returns an Ark receive address for funding wallet vTXOs.
+    async fn funding_address(&self) -> Result<String, BackendError> {
+        Err(BackendError::Unavailable(
+            "backend does not expose an Ark funding address".to_string(),
+        ))
+    }
+
+    /// Best-effort wallet sync so newly received vTXOs become discoverable.
+    async fn sync_wallet(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     async fn list_session_vtxos(
         &self,
         session_id: &SessionId,

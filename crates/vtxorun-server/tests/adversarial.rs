@@ -7,7 +7,8 @@ use vtxorun_core::{
     VtxoStatus,
 };
 use vtxorun_server::{
-    router, AuthorizeSpendCommand, CreateSessionCommand, SessionManager,
+    router, AuthorizeSpendCommand, CreateSessionCommand, SessionDetails, SessionManager,
+    WalletAddressResponse,
 };
 use vtxorun_store::{SessionStore, SqliteStore};
 use axum::body::Body;
@@ -769,4 +770,133 @@ async fn http_api_create_get_spend_and_close_session() {
         .unwrap();
     let closed: vtxorun_core::Session = serde_json::from_slice(&close_bytes).unwrap();
     assert_eq!(closed.status, SessionStatus::Closing);
+}
+
+#[tokio::test]
+async fn http_funding_address_and_sync_activate_session() {
+    let h = setup_harness().await;
+    let app = router(h.manager.clone());
+
+    let addr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/wallet/address")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(addr_resp.status(), StatusCode::OK);
+    let addr_bytes = axum::body::to_bytes(addr_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let address: WalletAddressResponse = serde_json::from_slice(&addr_bytes).unwrap();
+    assert!(address.address.starts_with("ark1"));
+
+    let session = h
+        .manager
+        .create_session(CreateSessionCommand {
+            policy_lock: PolicyLock {
+                agent_pubkey: h.agent_pk,
+                policy_pubkey: h.policy_pk,
+                recovery_pubkey: h.recovery_pk,
+                csv_delay_blocks: 144,
+            },
+            treasury_destination: h.treasury.clone(),
+            cap_sats: 15_000,
+            allowlisted_destinations: vec![h.payee_ok.clone()],
+            expires_at: 1_700_010_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(session.status, SessionStatus::PendingFunding);
+
+    let session_addr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/v1/sessions/{}/funding-address",
+                    session.session_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_addr_resp.status(), StatusCode::OK);
+    let session_addr_bytes = axum::body::to_bytes(session_addr_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let session_address: WalletAddressResponse =
+        serde_json::from_slice(&session_addr_bytes).unwrap();
+    assert_eq!(session_address.address, address.address);
+
+    let pending_sync_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/sync", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending_sync_resp.status(), StatusCode::OK);
+    let pending_bytes = axum::body::to_bytes(pending_sync_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let pending: SessionDetails = serde_json::from_slice(&pending_bytes).unwrap();
+    assert_eq!(pending.session.status, SessionStatus::PendingFunding);
+    assert!(pending.vtxos.is_empty());
+
+    let discovered = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        15_000,
+        session.policy_lock.canonical_lock_hex(),
+        900_000,
+    );
+
+    let sync_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/sync", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+    let sync_bytes = axum::body::to_bytes(sync_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let synced: SessionDetails = serde_json::from_slice(&sync_bytes).unwrap();
+    assert_eq!(synced.session.status, SessionStatus::Active);
+    assert_eq!(synced.vtxos.len(), 1);
+    assert_eq!(synced.vtxos[0].outpoint, discovered.outpoint);
+    assert_eq!(synced.vtxos[0].amount_sats, 15_000);
+
+    let activate_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/activate", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(activate_resp.status(), StatusCode::OK);
+    let activate_bytes = axum::body::to_bytes(activate_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let activated: SessionDetails = serde_json::from_slice(&activate_bytes).unwrap();
+    assert_eq!(activated.session.status, SessionStatus::Active);
+    assert_eq!(activated.vtxos.len(), 1);
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use vtxorun_core::{
@@ -186,6 +187,79 @@ impl SessionManager {
             .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
         let vtxos = self.store.list_session_vtxos(session_id, None).await?;
         Ok(SessionDetails { session, vtxos })
+    }
+
+    pub async fn funding_address(&self) -> Result<String, ArkgateError> {
+        Ok(self.backend.funding_address().await?)
+    }
+
+    /// Syncs the backend wallet, registers newly discovered vTXOs, and activates a
+    /// `PENDING_FUNDING` session once it has at least one funding vTXO.
+    pub async fn sync_session(&self, session_id: &SessionId) -> Result<SessionDetails, ArkgateError> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        let expected_lock = session.policy_lock.canonical_lock_hex();
+
+        self.backend.sync_wallet().await?;
+        let discovered = self
+            .backend
+            .list_session_vtxos(session_id, &expected_lock)
+            .await?;
+        let existing = self.store.list_session_vtxos(session_id, None).await?;
+        let mut known_outpoints: HashSet<_> =
+            existing.iter().map(|vtxo| vtxo.outpoint).collect();
+        let tip = self.backend.chain_tip().await?;
+
+        for discovered_vtxo in discovered {
+            if known_outpoints.contains(&discovered_vtxo.outpoint) {
+                continue;
+            }
+            if discovered_vtxo.policy_lock_hex != expected_lock {
+                return Err(PolicyError::InvalidChangePolicyLock {
+                    expected: expected_lock,
+                    actual: discovered_vtxo.policy_lock_hex,
+                }
+                .into());
+            }
+            let vtxo = VtxoRecord {
+                vtxo_id: VtxoId::new(),
+                session_id: session_id.clone(),
+                outpoint: discovered_vtxo.outpoint,
+                amount_sats: discovered_vtxo.amount_sats,
+                status: VtxoStatus::Available,
+                policy_lock_hex: discovered_vtxo.policy_lock_hex,
+                anchor_height: discovered_vtxo.anchor_height,
+                expiry_height: discovered_vtxo.expiry_height,
+                reserved_by_decision_id: None,
+                spent_by_txid: None,
+                created_at: tip.unix_time,
+                updated_at: tip.unix_time,
+            };
+            self.store.insert_vtxo(vtxo).await?;
+            known_outpoints.insert(discovered_vtxo.outpoint);
+        }
+
+        let updated_session =
+            if session.status == SessionStatus::PendingFunding && !known_outpoints.is_empty() {
+                self.store
+                    .update_session_status(
+                        session_id,
+                        SessionStatus::PendingFunding,
+                        SessionStatus::Active,
+                        tip.unix_time,
+                    )
+                    .await?
+            } else {
+                session
+            };
+        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
+        Ok(SessionDetails {
+            session: updated_session,
+            vtxos,
+        })
     }
 
     pub async fn close_session(&self, session_id: &SessionId) -> Result<Session, ArkgateError> {

@@ -59,6 +59,11 @@ pub struct HealthResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletAddressResponse {
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiErrorBody {
     pub error: String,
 }
@@ -98,6 +103,30 @@ impl IntoResponse for ApiError {
 
 async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
+}
+
+async fn wallet_address(
+    State(mgr): State<Arc<SessionManager>>,
+) -> Result<Json<WalletAddressResponse>, ApiError> {
+    let address = mgr.funding_address().await?;
+    Ok(Json(WalletAddressResponse { address }))
+}
+
+async fn session_funding_address(
+    State(mgr): State<Arc<SessionManager>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<WalletAddressResponse>, ApiError> {
+    let _ = mgr.get_session(&SessionId(session_id)).await?;
+    let address = mgr.funding_address().await?;
+    Ok(Json(WalletAddressResponse { address }))
+}
+
+async fn sync_session(
+    State(mgr): State<Arc<SessionManager>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<SessionDetails>, ApiError> {
+    let details = mgr.sync_session(&SessionId(session_id)).await?;
+    Ok(Json(details))
 }
 
 async fn create_session(
@@ -169,12 +198,19 @@ async fn close_session(
 }
 
 /// Builds the minimal Arkgate control-plane HTTP/JSON router exposing
-/// `CreateSession`, `GetSession`, `AuthorizeSpend`, and `CloseSession`.
+/// session creation, funding address/sync, spend authorization, and close.
 pub fn router(manager: Arc<SessionManager>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/v1/wallet/address", get(wallet_address))
         .route("/v1/sessions", post(create_session))
         .route("/v1/sessions/:session_id", get(get_session))
+        .route(
+            "/v1/sessions/:session_id/funding-address",
+            get(session_funding_address),
+        )
+        .route("/v1/sessions/:session_id/sync", post(sync_session))
+        .route("/v1/sessions/:session_id/activate", post(sync_session))
         .route("/v1/sessions/:session_id/spend", post(authorize_spend))
         .route("/v1/sessions/:session_id/close", post(close_session))
         .with_state(manager)

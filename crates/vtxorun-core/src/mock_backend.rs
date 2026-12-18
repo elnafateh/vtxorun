@@ -134,6 +134,10 @@ impl ArkBackend for MockArkBackend {
         Ok(guard.l1_fee_rate_sat_vb)
     }
 
+    async fn funding_address(&self) -> Result<String, BackendError> {
+        Ok("ark1mockfundingaddress0000000000000000000000000000000000000000".to_string())
+    }
+
     async fn list_session_vtxos(
         &self,
         session_id: &SessionId,
