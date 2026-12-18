@@ -208,12 +208,34 @@ impl SessionManager {
 
     /// Syncs the backend wallet, registers newly discovered vTXOs, and activates a
     /// `PENDING_FUNDING` session once it has at least one funding vTXO.
+    ///
+    /// Closing and terminal sessions are rejected without mutating `vtxo_inventory`, and
+    /// sessions past their `expires_at` timestamp are rejected with `SessionExpired`.
     pub async fn sync_session(&self, session_id: &SessionId) -> Result<SessionDetails, ArkgateError> {
         let session = self
             .store
             .get_session(session_id)
             .await?
             .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        if matches!(
+            session.status,
+            SessionStatus::Closing | SessionStatus::Closed | SessionStatus::ExpiredRecovery
+        ) {
+            return Err(ArkgateError::InvalidRequest(format!(
+                "cannot sync session {} in status {}",
+                session.session_id, session.status
+            )));
+        }
+
+        let tip = self.backend.chain_tip().await?;
+        if session.is_expired_at(tip.unix_time) {
+            return Err(PolicyError::SessionExpired(
+                session.session_id.0.clone(),
+                session.expires_at,
+                tip.unix_time,
+            )
+            .into());
+        }
         let expected_lock = session.policy_lock.canonical_lock_hex();
 
         self.backend.sync_wallet().await?;
@@ -224,7 +246,6 @@ impl SessionManager {
         let existing = self.store.list_session_vtxos(session_id, None).await?;
         let mut known_outpoints: HashSet<_> =
             existing.iter().map(|vtxo| vtxo.outpoint).collect();
-        let tip = self.backend.chain_tip().await?;
 
         for discovered_vtxo in discovered {
             if known_outpoints.contains(&discovered_vtxo.outpoint)
@@ -280,20 +301,28 @@ impl SessionManager {
         })
     }
 
+    /// Requests session closure.
+    ///
+    /// Active and paused sessions transition to `CLOSING`; a second close call moves
+    /// `CLOSING` to `CLOSED`. Calling close on an already `CLOSED` session is idempotent and
+    /// returns the unchanged session.
     pub async fn close_session(&self, session_id: &SessionId) -> Result<Session, ArkgateError> {
         let session = self
             .store
             .get_session(session_id)
             .await?
             .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
-        let tip = self.backend.chain_tip().await?;
 
+        if session.status == SessionStatus::Closed {
+            return Ok(session);
+        }
+        let tip = self.backend.chain_tip().await?;
         let target = match session.status {
             SessionStatus::PendingFunding => SessionStatus::Closed,
             SessionStatus::Active | SessionStatus::Paused => SessionStatus::Closing,
             SessionStatus::Closing => SessionStatus::Closed,
             SessionStatus::ExpiredRecovery => SessionStatus::Closed,
-            SessionStatus::Closed => return Ok(session),
+            SessionStatus::Closed => unreachable!("closed handled above"),
         };
 
         self.store

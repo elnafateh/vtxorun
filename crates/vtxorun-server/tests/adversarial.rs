@@ -1032,3 +1032,185 @@ async fn idempotency_keys_are_scoped_per_session() {
     assert!(!auth_b.replayed);
     assert_ne!(auth_a.decision_id, auth_b.decision_id);
 }
+
+#[tokio::test]
+async fn http_create_session_rejects_past_expires_at() {
+    let h = setup_harness().await;
+    let app = router(h.manager.clone());
+    let expired_body = serde_json::json!({
+        "agent_pubkey_hex": h.agent_pk.to_string(),
+        "policy_pubkey_hex": h.policy_pk.to_string(),
+        "recovery_pubkey_hex": h.recovery_pk.to_string(),
+        "treasury_destination": h.treasury.0,
+        "csv_delay_blocks": 144,
+        "cap_sats": 15_000,
+        "allowlisted_destinations": [h.payee_ok.0],
+        "expires_at": 1_699_999_999
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(expired_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn http_close_session_is_idempotent_after_closed() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+    let app = router(h.manager.clone());
+
+    let close_once = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/close", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"reason":"first"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_once.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(close_once.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let closing: vtxorun_core::Session = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(closing.status, SessionStatus::Closing);
+
+    let close_twice = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/close", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"reason":"second"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_twice.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(close_twice.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let closed: vtxorun_core::Session = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(closed.status, SessionStatus::Closed);
+
+    let close_again = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/close", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"reason":"third"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_again.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(close_again.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let closed_again: vtxorun_core::Session = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(closed_again, closed);
+}
+
+#[tokio::test]
+async fn http_sync_rejects_closing_and_closed_without_mutating_vtxos() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+    let app = router(h.manager.clone());
+
+    let before = h.manager.get_session(&session.session_id).await.unwrap();
+
+    h.manager.close_session(&session.session_id).await.unwrap();
+    let closing_sync = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/sync", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(closing_sync.status(), StatusCode::BAD_REQUEST);
+    let after_closing_sync = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after_closing_sync.session.status, SessionStatus::Closing);
+    assert_eq!(after_closing_sync.vtxos, before.vtxos);
+
+    h.manager.close_session(&session.session_id).await.unwrap();
+    let closed_sync = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/sync", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed_sync.status(), StatusCode::BAD_REQUEST);
+    let after_closed_sync = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after_closed_sync.session.status, SessionStatus::Closed);
+    assert_eq!(after_closed_sync.vtxos, before.vtxos);
+}
+
+#[tokio::test]
+async fn http_expired_after_creation_rejects_spend_and_sync() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+    let app = router(h.manager.clone());
+    let before = h.manager.get_session(&session.session_id).await.unwrap();
+
+    h.backend.advance_blocks(0, 10_001);
+
+    let spend_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "idempotency_key": "expired-http-spend",
+                        "destination": h.payee_ok.0,
+                        "amount_sats": 2_000,
+                        "fee_sats": 0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spend_resp.status(), StatusCode::FORBIDDEN);
+
+    let sync_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/sync", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::FORBIDDEN);
+
+    let after = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after.session.spent_sats, 0);
+    assert_eq!(after.session.reserved_sats, 0);
+    assert_eq!(after.vtxos, before.vtxos);
+}
