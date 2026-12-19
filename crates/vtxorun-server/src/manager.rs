@@ -135,6 +135,49 @@ impl SessionManager {
     }
 
     pub async fn create_session(&self, cmd: CreateSessionCommand) -> Result<Session, ArkgateError> {
+        self.create_session_idempotent(cmd, None, None).await
+    }
+
+    /// Creates a session, optionally deduplicating retries by client session id or idempotency key.
+    pub async fn create_session_idempotent(
+        &self,
+        cmd: CreateSessionCommand,
+        requested_session_id: Option<SessionId>,
+        idempotency_key: Option<String>,
+    ) -> Result<Session, ArkgateError> {
+        if let Some(key) = &idempotency_key {
+            if key.trim().is_empty() {
+                return Err(ArkgateError::InvalidRequest(
+                    "idempotency_key must not be empty".to_string(),
+                ));
+            }
+        }
+        if let Some(session_id) = &requested_session_id {
+            if session_id.0.trim().is_empty() {
+                return Err(ArkgateError::InvalidRequest(
+                    "session_id must not be empty".to_string(),
+                ));
+            }
+        }
+
+        let dedupe = requested_session_id.is_some() || idempotency_key.is_some();
+        let target_session_id = if let Some(session_id) = requested_session_id {
+            session_id
+        } else if let Some(key) = idempotency_key.as_deref() {
+            deterministic_session_id(key)
+        } else {
+            SessionId::new()
+        };
+
+        if dedupe {
+            if let Some(existing) = self.store.get_session(&target_session_id).await? {
+                if !session_matches_create_command(&existing, &cmd) {
+                    return Err(ArkgateError::IdempotencyConflict(target_session_id.0));
+                }
+                return Ok(existing);
+            }
+        }
+
         if let Some(active_policy_pubkey) = self.signer.policy_pubkey() {
             if cmd.policy_lock.policy_pubkey != active_policy_pubkey {
                 return Err(ArkgateError::InvalidRequest(format!(
@@ -167,7 +210,7 @@ impl SessionManager {
         }
 
         let session = Session {
-            session_id: SessionId::new(),
+            session_id: target_session_id,
             status: SessionStatus::PendingFunding,
             policy_lock: cmd.policy_lock,
             treasury_destination: cmd.treasury_destination,
@@ -765,6 +808,42 @@ impl SessionManager {
 
         Ok(auth)
     }
+}
+
+fn session_matches_create_command(session: &Session, cmd: &CreateSessionCommand) -> bool {
+    session.policy_lock == cmd.policy_lock
+        && session.treasury_destination == cmd.treasury_destination
+        && session.cap_sats == cmd.cap_sats
+        && session.allowlisted_destinations == cmd.allowlisted_destinations
+        && session.expires_at == cmd.expires_at
+}
+
+fn deterministic_session_id(idempotency_key: &str) -> SessionId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"arkgate:session_create:v1:");
+    hasher.update(idempotency_key.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = |slice: &[u8]| -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(slice.len() * 2);
+        for byte in slice {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    };
+    SessionId(format!(
+        "{}-{}-{}-{}-{}",
+        hex(&bytes[0..4]),
+        hex(&bytes[4..6]),
+        hex(&bytes[6..8]),
+        hex(&bytes[8..10]),
+        hex(&bytes[10..16])
+    ))
 }
 
 fn compute_recovery_request_hash(

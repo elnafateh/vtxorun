@@ -428,10 +428,26 @@ impl SessionStore for SqliteStore {
 
     async fn create_session(&self, session: Session) -> Result<Session, ArkgateError> {
         self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            if let Some(existing) = query_session(&tx, &session.session_id.0)? {
+                let same_binding = existing.policy_lock == session.policy_lock
+                    && existing.treasury_destination == session.treasury_destination
+                    && existing.cap_sats == session.cap_sats
+                    && existing.allowlisted_destinations == session.allowlisted_destinations
+                    && existing.expires_at == session.expires_at;
+                if !same_binding {
+                    return Err(ArkgateError::IdempotencyConflict(session.session_id.0));
+                }
+                tx.commit().map_err(map_sqlite_err)?;
+                return Ok(existing);
+            }
+
             let allowlist_json = serde_json::to_string(&session.allowlisted_destinations)
                 .map_err(|e| ArkgateError::Storage(e.to_string()))?;
             let policy_lock_hex = session.policy_lock.canonical_lock_hex();
-            conn.execute(
+            tx.execute(
                 "INSERT INTO sessions (
                     session_id, status, agent_pubkey, policy_pubkey, recovery_pubkey,
                     treasury_destination, policy_lock_hex, csv_delay_blocks,
@@ -457,6 +473,7 @@ impl SessionStore for SqliteStore {
                 ],
             )
             .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
             Ok(session)
         })
         .await

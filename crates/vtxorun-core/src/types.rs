@@ -3,7 +3,8 @@ use std::str::FromStr;
 
 use bitcoin::OutPoint;
 use secp256k1::PublicKey;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -197,7 +198,7 @@ impl FromStr for SessionStatus {
 }
 
 /// Agent payment session with cumulative spending bounds, TTL, allowlist, and policy keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Session {
     pub session_id: SessionId,
     pub status: SessionStatus,
@@ -212,7 +213,33 @@ pub struct Session {
     pub updated_at: i64,
 }
 
+impl Serialize for Session {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("Session", 12)?;
+        state.serialize_field("session_id", &self.session_id)?;
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("policy_lock", &self.policy_lock)?;
+        state.serialize_field("agent_pubkey_hex", &self.agent_pubkey_hex())?;
+        state.serialize_field("treasury_destination", &self.treasury_destination)?;
+        state.serialize_field("cap_sats", &self.cap_sats)?;
+        state.serialize_field("spent_sats", &self.spent_sats)?;
+        state.serialize_field("reserved_sats", &self.reserved_sats)?;
+        state.serialize_field("allowlisted_destinations", &self.allowlisted_destinations)?;
+        state.serialize_field("expires_at", &self.expires_at)?;
+        state.serialize_field("created_at", &self.created_at)?;
+        state.serialize_field("updated_at", &self.updated_at)?;
+        state.end()
+    }
+}
+
 impl Session {
+    pub fn agent_pubkey_hex(&self) -> String {
+        self.policy_lock.agent_pubkey.to_string()
+    }
+
     pub fn remaining_cap_sats(&self) -> u64 {
         self.cap_sats
             .saturating_sub(self.spent_sats.saturating_add(self.reserved_sats))

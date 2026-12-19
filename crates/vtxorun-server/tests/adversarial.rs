@@ -1658,3 +1658,191 @@ async fn clock_driven_multi_vtxo_recovery_transitions_states() {
         .all(|v| v.status == VtxoStatus::Settled));
     assert_eq!(h.backend.swept_txids().len(), 2);
 }
+
+#[tokio::test]
+async fn http_session_agent_binding_valid_invalid_and_round_trip() {
+    let h = setup_harness().await;
+    let app = router(h.manager.clone());
+    let valid_body = serde_json::json!({
+        "agent_pubkey_hex": h.agent_pk.to_string(),
+        "policy_pubkey_hex": h.policy_pk.to_string(),
+        "recovery_pubkey_hex": h.recovery_pk.to_string(),
+        "treasury_destination": h.treasury.0,
+        "csv_delay_blocks": 144,
+        "cap_sats": 15_000,
+        "allowlisted_destinations": [h.payee_ok.0],
+        "expires_at": 1_700_010_000
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(valid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["agent_pubkey_hex"], h.agent_pk.to_string());
+    assert!(!value.to_string().contains("private"));
+    let created: vtxorun_core::Session = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(created.agent_pubkey_hex(), h.agent_pk.to_string());
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/sessions/{}", created.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_bytes = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let get_value: serde_json::Value = serde_json::from_slice(&get_bytes).unwrap();
+    assert_eq!(
+        get_value["session"]["agent_pubkey_hex"],
+        h.agent_pk.to_string()
+    );
+
+    let mut missing = valid_body.clone();
+    missing.as_object_mut().unwrap().remove("agent_pubkey_hex");
+    let missing_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(missing.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
+
+    for invalid_agent in [
+        "zz".to_string(),
+        format!("02{}", "ff".repeat(32)),
+        {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let bytes = h.agent_pk.serialize_uncompressed();
+            let mut out = String::new();
+            for byte in bytes {
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+            out
+        },
+    ] {
+        let mut body = valid_body.clone();
+        body["agent_pubkey_hex"] = serde_json::Value::String(invalid_agent);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn http_session_creation_idempotency_conflict_returns_409() {
+    let h = setup_harness().await;
+    let app = router(h.manager.clone());
+    let secp = Secp256k1::new();
+    let other_agent_sk = SecretKey::from_slice(&[0x0b; 32]).unwrap();
+    let other_agent_pk = PublicKey::from_secret_key(&secp, &other_agent_sk);
+    let other_policy_sk = SecretKey::from_slice(&[0x0c; 32]).unwrap();
+    let other_policy_pk = PublicKey::from_secret_key(&secp, &other_policy_sk);
+    let other_recovery_sk = SecretKey::from_slice(&[0x0d; 32]).unwrap();
+    let other_recovery_pk = PublicKey::from_secret_key(&secp, &other_recovery_sk);
+
+    let base = serde_json::json!({
+        "agent_pubkey_hex": h.agent_pk.to_string(),
+        "policy_pubkey_hex": h.policy_pk.to_string(),
+        "recovery_pubkey_hex": h.recovery_pk.to_string(),
+        "treasury_destination": h.treasury.0,
+        "csv_delay_blocks": 144,
+        "cap_sats": 15_000,
+        "allowlisted_destinations": [h.payee_ok.0],
+        "expires_at": 1_700_010_000,
+        "idempotency_key": "session-bind-idem-1"
+    });
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(base.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first_bytes = axum::body::to_bytes(first.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let first_session: vtxorun_core::Session = serde_json::from_slice(&first_bytes).unwrap();
+
+    let retry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(base.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::CREATED);
+    let retry_bytes = axum::body::to_bytes(retry.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let retry_session: vtxorun_core::Session = serde_json::from_slice(&retry_bytes).unwrap();
+    assert_eq!(retry_session.session_id, first_session.session_id);
+
+    for (field, conflicting) in [
+        ("agent_pubkey_hex", other_agent_pk.to_string()),
+        ("policy_pubkey_hex", other_policy_pk.to_string()),
+        ("recovery_pubkey_hex", other_recovery_pk.to_string()),
+    ] {
+        let mut body = base.clone();
+        body[field] = serde_json::Value::String(conflicting);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+}
