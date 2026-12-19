@@ -15,6 +15,9 @@ pub const INIT_MIGRATION_SQL: &str = include_str!("../../../migrations/0001_init
 /// Embedded session-scoped idempotency migration SQL.
 pub const SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0002_session_scoped_idempotency.sql");
+/// Embedded in-flight recovery intent migration SQL.
+pub const RECOVERY_INTENTS_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0003_recovery_intents.sql");
 
 /// Atomic reservation returned when reserving a vTXO and session budget for a spend.
 #[derive(Debug, Clone)]
@@ -106,6 +109,15 @@ pub trait SessionStore: Send + Sync {
         vtxo_id: &VtxoId,
         sweep_txid: &str,
         decision: PolicyDecision,
+        now: i64,
+    ) -> Result<(), ArkgateError>;
+
+    async fn begin_recovery_sweep(
+        &self,
+        session_id: &SessionId,
+        vtxo_id: &VtxoId,
+        idempotency_key: &str,
+        request_hash: &str,
         now: i64,
     ) -> Result<(), ArkgateError>;
 }
@@ -420,6 +432,8 @@ impl SessionStore for SqliteStore {
             conn.execute_batch(INIT_MIGRATION_SQL)
                 .map_err(map_sqlite_err)?;
             conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
+                .map_err(map_sqlite_err)?;
+            conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
                 .map_err(map_sqlite_err)?;
             Ok(())
         })
@@ -868,6 +882,72 @@ impl SessionStore for SqliteStore {
                 insert_decision_tx(&tx, decision)?;
             }
 
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn begin_recovery_sweep(
+        &self,
+        session_id: &SessionId,
+        vtxo_id: &VtxoId,
+        idempotency_key: &str,
+        request_hash: &str,
+        now: i64,
+    ) -> Result<(), ArkgateError> {
+        let sid = session_id.0.clone();
+        let vid = vtxo_id.0.clone();
+        let idem_key = idempotency_key.to_string();
+        let req_hash = request_hash.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT idempotency_key, request_hash
+                     FROM recovery_intents
+                     WHERE vtxo_id = ?1",
+                    params![vid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if let Some((existing_key, existing_hash)) = existing {
+                if existing_key != idem_key || existing_hash != req_hash {
+                    return Err(ArkgateError::IdempotencyConflict(idem_key));
+                }
+            }
+
+            let rows = tx
+                .execute(
+                    "UPDATE vtxo_inventory
+                     SET status = 'SWEEPING',
+                         updated_at = ?1
+                     WHERE vtxo_id = ?2
+                       AND session_id = ?3
+                       AND status IN ('AVAILABLE', 'RESERVED', 'SWEEPING')",
+                    params![now, vid, sid],
+                )
+                .map_err(map_sqlite_err)?;
+            if rows != 1 {
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "vtxo {vid} cannot transition to SWEEPING"
+                )));
+            }
+            tx.execute(
+                "INSERT INTO recovery_intents (
+                    vtxo_id, session_id, idempotency_key, request_hash, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(vtxo_id) DO UPDATE SET
+                    idempotency_key = excluded.idempotency_key,
+                    request_hash = excluded.request_hash,
+                    updated_at = excluded.updated_at",
+                params![vid, sid, idem_key, req_hash, now],
+            )
+            .map_err(map_sqlite_err)?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(())
         })

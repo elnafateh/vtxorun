@@ -5,7 +5,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use vtxorun_core::{
-    ArkOutputSpec, ArkgateError, Destination, PolicyError, PolicyLock, SessionId, VtxoId,
+    compute_recovery_intent_digest, compute_spend_intent_digest, ArkOutputSpec, ArkgateError,
+    Destination, PolicyError, PolicyLock, SessionId, VtxoId,
 };
 use axum::{
     extract::{Path, State},
@@ -14,15 +15,17 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use secp256k1::PublicKey;
+use secp256k1::ecdsa::Signature as EcdsaSignature;
+use secp256k1::schnorr::Signature as SchnorrSignature;
+use secp256k1::{Message, PublicKey, Secp256k1};
 use serde::{Deserialize, Serialize};
 
 pub use backend::{BackendConfig, MockBackendConfig};
 #[cfg(feature = "bark")]
 pub use backend::BarkBackendConfig;
 pub use manager::{
-    AuthorizeSpendCommand, Clock, CreateSessionCommand, RecoverySweepAuthorization, SessionDetails,
-    SessionManager, SpendAuthorization, SystemClock,
+    AuthorizeSpendCommand, Clock, CreateSessionCommand, PolicyCoSignArtifact,
+    RecoverySweepAuthorization, SessionDetails, SessionManager, SpendAuthorization, SystemClock,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +54,14 @@ pub struct AuthorizeSpendRequest {
     pub fee_sats: u64,
     #[serde(default)]
     pub explicit_outputs: Option<Vec<ArkOutputSpec>>,
+    #[serde(
+        default,
+        alias = "agent_signature",
+        alias = "agent_sig_hex",
+        alias = "signature_hex",
+        alias = "signature"
+    )]
+    pub agent_signature_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +77,13 @@ pub struct RecoverSessionRequest {
     #[serde(default)]
     pub fee_sats: u64,
     pub idempotency_key: String,
+    #[serde(
+        default,
+        alias = "recovery_signature",
+        alias = "signature_hex",
+        alias = "signature"
+    )]
+    pub recovery_signature_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,17 +244,116 @@ async fn authorize_spend(
     Path(session_id): Path<String>,
     Json(req): Json<AuthorizeSpendRequest>,
 ) -> Result<Json<SpendAuthorization>, ApiError> {
+    let session_id = SessionId(session_id);
+    let session = mgr.get_session(&session_id).await?.session;
+    let destination = Destination(req.destination);
+    let digest = compute_spend_intent_digest(
+        &session_id,
+        &destination,
+        req.amount_sats,
+        req.fee_sats,
+        &req.idempotency_key,
+        req.explicit_outputs.as_deref(),
+    );
+    verify_agent_spend_signature(
+        &session.policy_lock.agent_pubkey,
+        digest,
+        &req.agent_signature_hex,
+    )?;
+
     let auth = mgr
         .authorize_spend(AuthorizeSpendCommand {
-            session_id: SessionId(session_id),
+            session_id,
             idempotency_key: req.idempotency_key,
-            destination: Destination(req.destination),
+            destination,
             amount_sats: req.amount_sats,
             fee_sats: req.fee_sats,
             explicit_outputs: req.explicit_outputs,
         })
         .await?;
     Ok(Json(auth))
+}
+
+fn decode_hex_bytes(value: &str, field: &str) -> Result<Vec<u8>, ArkgateError> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return Err(ArkgateError::InvalidRequest(format!(
+            "{field} must be a non-empty even-length hex string"
+        )));
+    }
+    let nibble = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = nibble(pair[0]).ok_or_else(|| {
+            ArkgateError::InvalidRequest(format!("{field} contains non-hex characters"))
+        })?;
+        let lo = nibble(pair[1]).ok_or_else(|| {
+            ArkgateError::InvalidRequest(format!("{field} contains non-hex characters"))
+        })?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn verify_secp256k1_signature(
+    pubkey: &PublicKey,
+    digest: [u8; 32],
+    signature_hex: &str,
+    field: &str,
+) -> Result<(), ArkgateError> {
+    let signature_bytes = decode_hex_bytes(signature_hex, field)?;
+    let message = Message::from_digest(digest);
+    let secp = Secp256k1::verification_only();
+
+    if signature_bytes.len() == 64 {
+        if let Ok(signature) = SchnorrSignature::from_slice(&signature_bytes) {
+            let (xonly, _) = pubkey.x_only_public_key();
+            if secp.verify_schnorr(&signature, &message, &xonly).is_ok() {
+                return Ok(());
+            }
+        }
+        if let Ok(signature) = EcdsaSignature::from_compact(&signature_bytes) {
+            if secp.verify_ecdsa(&message, &signature, pubkey).is_ok() {
+                return Ok(());
+            }
+        }
+    } else if let Ok(signature) = EcdsaSignature::from_der(&signature_bytes) {
+        if secp.verify_ecdsa(&message, &signature, pubkey).is_ok() {
+            return Ok(());
+        }
+    }
+
+    Err(ArkgateError::InvalidRequest(format!(
+        "{field} is invalid for the bound public key"
+    )))
+}
+
+fn verify_agent_spend_signature(
+    agent_pubkey: &PublicKey,
+    digest: [u8; 32],
+    signature_hex: &str,
+) -> Result<(), ArkgateError> {
+    verify_secp256k1_signature(agent_pubkey, digest, signature_hex, "agent_signature_hex")
+}
+
+fn verify_recovery_intent_signature(
+    recovery_pubkey: &PublicKey,
+    digest: [u8; 32],
+    signature_hex: &str,
+) -> Result<(), ArkgateError> {
+    verify_secp256k1_signature(
+        recovery_pubkey,
+        digest,
+        signature_hex,
+        "recovery_signature_hex",
+    )
 }
 
 async fn close_session(
@@ -254,14 +371,45 @@ async fn recover_session(
     Json(req): Json<RecoverSessionRequest>,
 ) -> Result<Json<RecoverySweepAuthorization>, ApiError> {
     let session_id = SessionId(session_id);
+    let session = mgr.get_session(&session_id).await?.session;
     let sweep_destination = match req.destination {
         Some(destination) => Destination(destination),
-        None => mgr.get_session(&session_id).await?.session.treasury_destination,
+        None => session.treasury_destination.clone(),
     };
+    let vtxo_id = VtxoId(req.vtxo_id);
+    let digest = compute_recovery_intent_digest(
+        &session_id,
+        &vtxo_id,
+        &sweep_destination,
+        req.fee_sats,
+        &req.idempotency_key,
+    );
+    if let Err(err) = verify_recovery_intent_signature(
+        &session.policy_lock.recovery_pubkey,
+        digest,
+        &req.recovery_signature_hex,
+    ) {
+        if session.policy_lock.agent_pubkey != session.policy_lock.recovery_pubkey
+            && verify_secp256k1_signature(
+                &session.policy_lock.agent_pubkey,
+                digest,
+                &req.recovery_signature_hex,
+                "agent_signature_hex",
+            )
+            .is_ok()
+        {
+            return Err(ArkgateError::InvalidRequest(
+                "agent signature cannot authorize recovery; recovery key signature required"
+                    .to_string(),
+            )
+            .into());
+        }
+        return Err(err.into());
+    }
     let auth = mgr
         .recover_expired_vtxo(
             &session_id,
-            &VtxoId(req.vtxo_id),
+            &vtxo_id,
             sweep_destination,
             req.fee_sats,
             req.idempotency_key,
@@ -326,5 +474,77 @@ mod tests {
             &format!("02{}", "ff".repeat(32))
         )
         .is_err());
+    }
+
+    #[test]
+    fn spend_intent_digest_and_agent_signature_verification() {
+        let secp = Secp256k1::new();
+        let sk = secp256k1::SecretKey::from_slice(&[0x01; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk);
+        let wrong_sk = secp256k1::SecretKey::from_slice(&[0x02; 32]).unwrap();
+        let keypair = secp256k1::Keypair::from_secret_key(&secp, &sk);
+        let session_id = SessionId("session-1".to_string());
+        let destination = Destination("payee-1".to_string());
+        let digest = compute_spend_intent_digest(
+            &session_id,
+            &destination,
+            1_000,
+            0,
+            "idem-1",
+            None,
+        );
+        let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
+        let signature_hex = hex(signature.as_ref());
+
+        verify_agent_spend_signature(&pk, digest, &signature_hex).unwrap();
+        assert!(verify_agent_spend_signature(
+            &PublicKey::from_secret_key(&secp, &wrong_sk),
+            digest,
+            &signature_hex
+        )
+        .is_err());
+        assert!(verify_agent_spend_signature(&pk, digest, "zz").is_err());
+        assert!(verify_agent_spend_signature(&pk, digest, "").is_err());
+
+        let altered_digest = compute_spend_intent_digest(
+            &session_id,
+            &destination,
+            1_001,
+            0,
+            "idem-1",
+            None,
+        );
+        assert_ne!(digest, altered_digest);
+        assert!(verify_agent_spend_signature(&pk, altered_digest, &signature_hex).is_err());
+    }
+
+    #[test]
+    fn recovery_intent_digest_and_signature_verification() {
+        let secp = secp256k1::Secp256k1::new();
+        let sk = secp256k1::SecretKey::from_slice(&[0x03; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk);
+        let keypair = secp256k1::Keypair::from_secret_key(&secp, &sk);
+        let session_id = SessionId("session-1".to_string());
+        let vtxo_id = VtxoId("vtxo-1".to_string());
+        let destination = Destination("treasury-1".to_string());
+        let digest = compute_recovery_intent_digest(
+            &session_id,
+            &vtxo_id,
+            &destination,
+            500,
+            "recover-1",
+        );
+        let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
+        let signature_hex = hex(signature.as_ref());
+        verify_recovery_intent_signature(&pk, digest, &signature_hex).unwrap();
+        let altered = compute_recovery_intent_digest(
+            &session_id,
+            &vtxo_id,
+            &destination,
+            400,
+            "recover-1",
+        );
+        assert_ne!(digest, altered);
+        assert!(verify_recovery_intent_signature(&pk, altered, &signature_hex).is_err());
     }
 }

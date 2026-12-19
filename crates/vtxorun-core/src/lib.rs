@@ -21,10 +21,12 @@ pub use error::{ArkgateError, BackendError, PolicyError, StateTransitionError};
 pub use in_process_signer::InProcessPolicySigner;
 pub use mock_backend::MockArkBackend;
 pub use signer::{
-    compute_recovery_sweep_digest, ArkOutputLock, ArkOutputSpec, ArkoorSpendSignature,
-    CosignRoundTreeRequest, ForfeitSignature, ForfeitTxSpec, PolicySigner, RecoverySweepSignature,
-    ReplacementRoundProof, RoundTreeCosignature, RoundTreeLeaf, SignArkoorSpendRequest,
-    SignForfeitTxRequest, SignRecoverySweepRequest,
+    compute_recovery_intent_digest, compute_recovery_intent_digest_hex,
+    compute_recovery_sweep_digest, compute_spend_intent_digest, compute_spend_intent_digest_hex,
+    ArkOutputLock, ArkOutputSpec, ArkoorSpendSignature, CosignRoundTreeRequest, ForfeitSignature,
+    ForfeitTxSpec, PolicySigner, RecoverySweepSignature, ReplacementRoundProof,
+    RoundTreeCosignature, RoundTreeLeaf, SignArkoorSpendRequest, SignForfeitTxRequest,
+    SignRecoverySweepRequest,
 };
 pub use types::{
     DecisionId, DecisionOutcome, Destination, ExitFloorPolicy, PolicyAction, PolicyDecision,

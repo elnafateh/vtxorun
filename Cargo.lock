@@ -3808,6 +3808,7 @@ name = "vtxorun-server"
 version = "0.1.0"
 dependencies = [
  "ark-lib",
+ "async-trait",
  "axum",
  "bip39",
  "bitcoin",

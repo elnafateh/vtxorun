@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::PolicyError;
-use crate::types::{Destination, ExitFloorPolicy, RoundId, Session, SessionId, VtxoRecord};
+use crate::types::{
+    bytes_to_hex, Destination, ExitFloorPolicy, RoundId, Session, SessionId, VtxoId, VtxoRecord,
+};
 
 /// Locking policy for an Ark out-of-round (arkoor) transaction output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +134,109 @@ pub fn compute_recovery_sweep_digest(
     hasher.update(sweep_amount_sats.to_be_bytes());
     hasher.update(fee_sats.to_be_bytes());
     hasher.finalize().into()
+}
+
+/// Canonical, domain-separated digest of a spend intent signed by the session's agent key.
+pub fn compute_spend_intent_digest(
+    session_id: &SessionId,
+    destination: &Destination,
+    amount_sats: u64,
+    fee_sats: u64,
+    idempotency_key: &str,
+    explicit_outputs: Option<&[ArkOutputSpec]>,
+) -> [u8; 32] {
+    fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"arkgate:spend_intent:v1:");
+    hash_bytes(&mut hasher, session_id.0.as_bytes());
+    hash_bytes(&mut hasher, destination.0.as_bytes());
+    hasher.update(amount_sats.to_be_bytes());
+    hasher.update(fee_sats.to_be_bytes());
+    hash_bytes(&mut hasher, idempotency_key.as_bytes());
+    match explicit_outputs {
+        None => hasher.update([0u8]),
+        Some(outputs) => {
+            hasher.update([1u8]);
+            hasher.update((outputs.len() as u64).to_be_bytes());
+            for output in outputs {
+                hasher.update(output.amount_sats.to_be_bytes());
+                match &output.lock {
+                    ArkOutputLock::SessionPolicy { policy_lock_hex } => {
+                        hasher.update([0u8]);
+                        hash_bytes(&mut hasher, policy_lock_hex.as_bytes());
+                    }
+                    ArkOutputLock::ExternalDestination { destination } => {
+                        hasher.update([1u8]);
+                        hash_bytes(&mut hasher, destination.0.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// Hex-encoded canonical spend intent digest.
+pub fn compute_spend_intent_digest_hex(
+    session_id: &SessionId,
+    destination: &Destination,
+    amount_sats: u64,
+    fee_sats: u64,
+    idempotency_key: &str,
+    explicit_outputs: Option<&[ArkOutputSpec]>,
+) -> String {
+    bytes_to_hex(&compute_spend_intent_digest(
+        session_id,
+        destination,
+        amount_sats,
+        fee_sats,
+        idempotency_key,
+        explicit_outputs,
+    ))
+}
+
+/// Canonical, domain-separated recovery intent digest signed by the session's recovery key.
+pub fn compute_recovery_intent_digest(
+    session_id: &SessionId,
+    vtxo_id: &VtxoId,
+    destination: &Destination,
+    fee_sats: u64,
+    idempotency_key: &str,
+) -> [u8; 32] {
+    fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"arkgate:recovery_intent:v1:");
+    hash_bytes(&mut hasher, session_id.0.as_bytes());
+    hash_bytes(&mut hasher, vtxo_id.0.as_bytes());
+    hash_bytes(&mut hasher, destination.0.as_bytes());
+    hasher.update(fee_sats.to_be_bytes());
+    hash_bytes(&mut hasher, idempotency_key.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Hex-encoded canonical recovery intent digest.
+pub fn compute_recovery_intent_digest_hex(
+    session_id: &SessionId,
+    vtxo_id: &VtxoId,
+    destination: &Destination,
+    fee_sats: u64,
+    idempotency_key: &str,
+) -> String {
+    bytes_to_hex(&compute_recovery_intent_digest(
+        session_id,
+        vtxo_id,
+        destination,
+        fee_sats,
+        idempotency_key,
+    ))
 }
 
 /// Request payload for signing a CSV-locked recovery sweep back to the master treasury.

@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vtxorun_core::{
-    ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, DecisionId,
-    DecisionOutcome, Destination, DiscoveredVtxo, ExitFloorPolicy, PolicyAction, PolicyDecision,
-    PolicyError, PolicyLock, PolicySigner, RecoverySweepSubmission, Session, SessionId,
-    SessionStatus, SignArkoorSpendRequest, SignRecoverySweepRequest, VtxoId, VtxoRecord, VtxoStatus,
+    compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, ArkBackend,
+    ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, DecisionId, DecisionOutcome,
+    Destination, DiscoveredVtxo, ExitFloorPolicy, PolicyAction, PolicyDecision, PolicyError,
+    PolicyLock, PolicySigner, RecoverySweepSubmission, Session, SessionId, SessionStatus,
+    SignArkoorSpendRequest, SignRecoverySweepRequest, VtxoId, VtxoRecord, VtxoStatus,
 };
 use vtxorun_store::{ReserveOutcome, SessionStore};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,16 @@ pub struct AuthorizeSpendCommand {
     pub explicit_outputs: Option<Vec<ArkOutputSpec>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PolicyCoSignArtifact {
+    pub scheme: String,
+    pub spend_intent_digest_hex: String,
+    pub policy_digest_hex: String,
+    pub agent_pubkey_hex: String,
+    pub policy_pubkey_hex: String,
+    pub policy_signature_hex: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpendAuthorization {
     pub decision_id: DecisionId,
@@ -71,6 +82,10 @@ pub struct SpendAuthorization {
     pub change_vtxo_id: Option<VtxoId>,
     pub policy_signature_hex: String,
     pub replayed: bool,
+    #[serde(default)]
+    pub spend_intent_digest_hex: String,
+    #[serde(default)]
+    pub policy_cosign: PolicyCoSignArtifact,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,12 +98,62 @@ pub struct RecoverySweepAuthorization {
     pub recovery_signature_hex: String,
     #[serde(default)]
     pub replayed: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub exit_maturing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDetails {
     pub session: Session,
     pub vtxos: Vec<VtxoRecord>,
+    #[serde(default)]
+    pub recovery_status: String,
+    #[serde(default)]
+    pub sweep_txid: Option<String>,
+    #[serde(default)]
+    pub exit_maturing: bool,
+}
+
+fn build_session_details(session: Session, vtxos: Vec<VtxoRecord>) -> SessionDetails {
+    let sweep_txid = vtxos
+        .iter()
+        .filter(|vtxo| vtxo.status == VtxoStatus::Settled)
+        .filter_map(|vtxo| {
+            vtxo.spent_by_txid
+                .clone()
+                .map(|txid| (vtxo.updated_at, txid))
+        })
+        .max_by_key(|(updated_at, _)| *updated_at)
+        .map(|(_, txid)| txid);
+    let has_sweeping = vtxos
+        .iter()
+        .any(|vtxo| matches!(vtxo.status, VtxoStatus::Sweeping | VtxoStatus::Recovering));
+    let settled_count = vtxos
+        .iter()
+        .filter(|vtxo| vtxo.status == VtxoStatus::Settled)
+        .count();
+    let pending_count = vtxos
+        .iter()
+        .filter(|vtxo| !matches!(vtxo.status, VtxoStatus::Settled | VtxoStatus::SpentOffchain))
+        .count();
+    let recovery_status = if has_sweeping {
+        "SWEEPING"
+    } else if settled_count > 0 && pending_count > 0 {
+        "PARTIAL"
+    } else if settled_count > 0 {
+        "SETTLED"
+    } else {
+        "NONE"
+    };
+    SessionDetails {
+        session,
+        vtxos,
+        recovery_status: recovery_status.to_string(),
+        sweep_txid,
+        exit_maturing: has_sweeping,
+    }
 }
 
 /// Control-plane orchestrator coordinating [`SessionStore`], [`PolicySigner`], and [`ArkBackend`].
@@ -279,10 +344,7 @@ impl SessionManager {
         };
 
         let vtxos = self.store.list_session_vtxos(session_id, None).await?;
-        Ok(SessionDetails {
-            session: updated_session,
-            vtxos,
-        })
+        Ok(build_session_details(updated_session, vtxos))
     }
 
     pub async fn get_session(&self, session_id: &SessionId) -> Result<SessionDetails, ArkgateError> {
@@ -292,7 +354,7 @@ impl SessionManager {
             .await?
             .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
         let vtxos = self.store.list_session_vtxos(session_id, None).await?;
-        Ok(SessionDetails { session, vtxos })
+        Ok(build_session_details(session, vtxos))
     }
 
     pub async fn funding_address(&self) -> Result<String, ArkgateError> {
@@ -397,10 +459,7 @@ impl SessionManager {
                 session
             };
         let vtxos = self.store.list_session_vtxos(session_id, None).await?;
-        Ok(SessionDetails {
-            session: updated_session,
-            vtxos,
-        })
+        Ok(build_session_details(updated_session, vtxos))
     }
 
     /// Requests session closure.
@@ -480,6 +539,9 @@ impl SessionManager {
                         let mut auth: SpendAuthorization = serde_json::from_str(&json)
                             .map_err(|e| ArkgateError::Storage(e.to_string()))?;
                         auth.replayed = true;
+                        if auth.spend_intent_digest_hex.is_empty() {
+                            auth.spend_intent_digest_hex = request_hash.clone();
+                        }
                         Ok(auth)
                     }
                     DecisionOutcome::Rejected => Err(ArkgateError::Policy(
@@ -574,7 +636,7 @@ impl SessionManager {
                 fee_sats: cmd.fee_sats,
                 change_sats: signature.change_output_sats,
                 policy_lock_hex: policy_lock_hex.clone(),
-                tx_digest_hex: signature.tx_digest_hex,
+                tx_digest_hex: signature.tx_digest_hex.clone(),
                 policy_signature_hex: signature.policy_signature_hex.clone(),
             })
             .await
@@ -612,6 +674,18 @@ impl SessionManager {
             updated_at: now,
         });
 
+        let policy_cosign = PolicyCoSignArtifact {
+            scheme: "schnorr-secp256k1".to_string(),
+            spend_intent_digest_hex: request_hash.clone(),
+            policy_digest_hex: signature.tx_digest_hex.clone(),
+            agent_pubkey_hex: reservation.session.agent_pubkey_hex(),
+            policy_pubkey_hex: reservation
+                .session
+                .policy_lock
+                .policy_pubkey
+                .to_string(),
+            policy_signature_hex: signature.policy_signature_hex.clone(),
+        };
         let auth = SpendAuthorization {
             decision_id: reservation.decision_id.clone(),
             session_id: cmd.session_id.clone(),
@@ -624,6 +698,8 @@ impl SessionManager {
             change_vtxo_id: change_vtxo.as_ref().map(|v| v.vtxo_id.clone()),
             policy_signature_hex: signature.policy_signature_hex,
             replayed: false,
+            spend_intent_digest_hex: request_hash.clone(),
+            policy_cosign,
         };
 
         let payload_json =
@@ -679,6 +755,7 @@ impl SessionManager {
             vtxo_id,
             &sweep_destination,
             sweep_fee_sats,
+            &idempotency_key,
         );
         if let Some(existing) = self
             .store
@@ -700,6 +777,9 @@ impl SessionManager {
                     let mut auth: RecoverySweepAuthorization = serde_json::from_str(&json)
                         .map_err(|e| ArkgateError::Storage(e.to_string()))?;
                     auth.replayed = true;
+                    if auth.status.is_empty() {
+                        auth.status = "SETTLED".to_string();
+                    }
                     Ok(auth)
                 }
                 DecisionOutcome::Rejected => Err(ArkgateError::Policy(PolicyError::InvalidInput(
@@ -759,6 +839,15 @@ impl SessionManager {
         };
 
         let sig = self.signer.sign_recovery_sweep(&sign_req).await?;
+        self.store
+            .begin_recovery_sweep(
+                session_id,
+                vtxo_id,
+                &idempotency_key,
+                &request_hash,
+                now,
+            )
+            .await?;
         let receipt = self
             .backend
             .broadcast_recovery_sweep(RecoverySweepSubmission {
@@ -782,6 +871,8 @@ impl SessionManager {
             sweep_amount_sats: sig.sweep_amount_sats,
             recovery_signature_hex: sig.recovery_signature_hex,
             replayed: false,
+            status: "SETTLED".to_string(),
+            exit_maturing: false,
         };
 
         let decision = PolicyDecision {
@@ -851,44 +942,24 @@ fn compute_recovery_request_hash(
     vtxo_id: &VtxoId,
     destination: &Destination,
     fee_sats: u64,
+    idempotency_key: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:recovery_req:v1:");
-    hasher.update(session_id.0.as_bytes());
-    hasher.update(b":");
-    hasher.update(vtxo_id.0.as_bytes());
-    hasher.update(b":");
-    hasher.update(destination.0.as_bytes());
-    hasher.update(fee_sats.to_be_bytes());
-    let digest: [u8; 32] = hasher.finalize().into();
-    let mut out = String::with_capacity(64);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    compute_recovery_intent_digest_hex(
+        session_id,
+        vtxo_id,
+        destination,
+        fee_sats,
+        idempotency_key,
+    )
 }
 
 fn compute_spend_request_hash(cmd: &AuthorizeSpendCommand) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:spend_req:v1:");
-    hasher.update(cmd.session_id.0.as_bytes());
-    hasher.update(b":");
-    hasher.update(cmd.destination.0.as_bytes());
-    hasher.update(cmd.amount_sats.to_be_bytes());
-    hasher.update(cmd.fee_sats.to_be_bytes());
-    if let Some(outputs) = &cmd.explicit_outputs {
-        if let Ok(json) = serde_json::to_vec(outputs) {
-            hasher.update(&json);
-        }
-    }
-    let digest: [u8; 32] = hasher.finalize().into();
-    let mut out = String::with_capacity(64);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    compute_spend_intent_digest_hex(
+        &cmd.session_id,
+        &cmd.destination,
+        cmd.amount_sats,
+        cmd.fee_sats,
+        &cmd.idempotency_key,
+        cmd.explicit_outputs.as_deref(),
+    )
 }

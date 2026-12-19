@@ -1,22 +1,100 @@
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use vtxorun_core::{
-    ArkOutputLock, ArkOutputSpec, ArkgateError, CosignRoundTreeRequest, Destination,
-    ForfeitTxSpec, InProcessPolicySigner, MockArkBackend, PolicyError, PolicyLock, PolicySigner,
-    ReplacementRoundProof, RoundId, RoundTreeLeaf, SessionStatus, SignForfeitTxRequest,
-    VtxoStatus,
+    compute_recovery_intent_digest, compute_spend_intent_digest, compute_spend_intent_digest_hex,
+    ArkBackend, ArkoorReceipt, ArkoorSubmission, ArkOutputLock, ArkOutputSpec, ArkgateError,
+    BackendError, ChainTip, CosignRoundTreeRequest, Destination, DiscoveredVtxo, ForfeitTxSpec,
+    InProcessPolicySigner, MockArkBackend, PolicyError, PolicyLock, PolicySigner,
+    RecoverySweepReceipt, RecoverySweepSubmission, ReplacementRoundProof, RoundId, RoundTreeLeaf,
+    SessionId, SessionStatus, SignForfeitTxRequest, VtxoStatus,
 };
 use vtxorun_server::{
     router, AuthorizeSpendCommand, Clock, CreateSessionCommand, RecoverySweepAuthorization,
-    SessionDetails, SessionManager, WalletAddressResponse,
+    SessionDetails, SessionManager, SpendAuthorization, WalletAddressResponse,
 };
 use vtxorun_store::{SessionStore, SqliteStore};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use bitcoin::OutPoint;
-use secp256k1::{PublicKey, Secp256k1, SecretKey};
+use secp256k1::{Keypair, Message, PublicKey, Secp256k1, SecretKey};
 use tower::ServiceExt;
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+struct ObservingBackend {
+    inner: Arc<MockArkBackend>,
+    store: Arc<SqliteStore>,
+    observed_sweeping: Arc<AtomicBool>,
+    fail_next_sweep: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ArkBackend for ObservingBackend {
+    async fn chain_tip(&self) -> Result<ChainTip, BackendError> {
+        self.inner.chain_tip().await
+    }
+
+    async fn estimate_l1_fee_rate(&self) -> Result<u64, BackendError> {
+        self.inner.estimate_l1_fee_rate().await
+    }
+
+    async fn funding_address(&self) -> Result<String, BackendError> {
+        self.inner.funding_address().await
+    }
+
+    async fn sync_wallet(&self) -> Result<(), BackendError> {
+        self.inner.sync_wallet().await
+    }
+
+    async fn list_session_vtxos(
+        &self,
+        session_id: &SessionId,
+        policy_lock_hex: &str,
+    ) -> Result<Vec<DiscoveredVtxo>, BackendError> {
+        self.inner
+            .list_session_vtxos(session_id, policy_lock_hex)
+            .await
+    }
+
+    async fn submit_arkoor_tx(
+        &self,
+        submission: ArkoorSubmission,
+    ) -> Result<ArkoorReceipt, BackendError> {
+        self.inner.submit_arkoor_tx(submission).await
+    }
+
+    async fn broadcast_recovery_sweep(
+        &self,
+        submission: RecoverySweepSubmission,
+    ) -> Result<RecoverySweepReceipt, BackendError> {
+        let vtxos = self
+            .store
+            .list_session_vtxos(&submission.session_id, None)
+            .await
+            .map_err(|e| BackendError::Internal(e.to_string()))?;
+        if vtxos.iter().any(|vtxo| {
+            vtxo.outpoint == submission.input_outpoint && vtxo.status == VtxoStatus::Sweeping
+        }) {
+            self.observed_sweeping.store(true, Ordering::SeqCst);
+        }
+        if self.fail_next_sweep.swap(false, Ordering::SeqCst) {
+            return Err(BackendError::Unavailable(
+                "simulated exit maturing / driver failure".to_string(),
+            ));
+        }
+        self.inner.broadcast_recovery_sweep(submission).await
+    }
+}
 
 struct TestClock {
     now: AtomicI64,
@@ -46,6 +124,8 @@ struct TestHarness {
     signer: Arc<InProcessPolicySigner>,
     backend: Arc<MockArkBackend>,
     clock: Arc<TestClock>,
+    agent_sk: SecretKey,
+    recovery_sk: SecretKey,
     agent_pk: PublicKey,
     policy_pk: PublicKey,
     recovery_pk: PublicKey,
@@ -58,6 +138,52 @@ impl TestHarness {
     fn advance(&self, blocks: u32, seconds: i64) {
         self.backend.advance_blocks(blocks, seconds);
         self.clock.advance(seconds);
+    }
+
+    fn sign_spend(
+        &self,
+        session_id: &vtxorun_core::SessionId,
+        destination: &Destination,
+        amount_sats: u64,
+        fee_sats: u64,
+        idempotency_key: &str,
+        explicit_outputs: Option<&[ArkOutputSpec]>,
+    ) -> String {
+        let digest = compute_spend_intent_digest(
+            session_id,
+            destination,
+            amount_sats,
+            fee_sats,
+            idempotency_key,
+            explicit_outputs,
+        );
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_secret_key(&secp, &self.agent_sk);
+        let signature =
+            secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
+        hex_bytes(signature.as_ref())
+    }
+
+    fn sign_recovery(
+        &self,
+        session_id: &SessionId,
+        vtxo_id: &vtxorun_core::VtxoId,
+        destination: &Destination,
+        fee_sats: u64,
+        idempotency_key: &str,
+    ) -> String {
+        let digest = compute_recovery_intent_digest(
+            session_id,
+            vtxo_id,
+            destination,
+            fee_sats,
+            idempotency_key,
+        );
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_secret_key(&secp, &self.recovery_sk);
+        let signature =
+            secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
+        hex_bytes(signature.as_ref())
     }
 }
 
@@ -88,6 +214,8 @@ async fn setup_harness() -> TestHarness {
         signer,
         backend,
         clock,
+        agent_sk,
+        recovery_sk,
         agent_pk,
         policy_pk,
         recovery_pk,
@@ -756,7 +884,15 @@ async fn http_api_create_get_spend_and_close_session() {
         "idempotency_key": "http-spend-1",
         "destination": h.payee_ok.0,
         "amount_sats": 5_000,
-        "fee_sats": 0
+        "fee_sats": 0,
+        "agent_signature_hex": h.sign_spend(
+            &created.session_id,
+            &h.payee_ok,
+            5_000,
+            0,
+            "http-spend-1",
+            None
+        )
     });
     let spend_resp = app
         .clone()
@@ -1020,7 +1156,15 @@ async fn non_allowlisted_destination_is_forbidden_even_with_stale_policy_key() {
                         "idempotency_key": "evil-dest-stale-key",
                         "destination": h.payee_evil.0,
                         "amount_sats": 2_000,
-                        "fee_sats": 0
+                        "fee_sats": 0,
+                        "agent_signature_hex": h.sign_spend(
+                            &session.session_id,
+                            &h.payee_evil,
+                            2_000,
+                            0,
+                            "evil-dest-stale-key",
+                            None
+                        )
                     })
                     .to_string(),
                 ))
@@ -1220,7 +1364,15 @@ async fn http_expired_after_creation_rejects_spend_and_sync() {
                         "idempotency_key": "expired-http-spend",
                         "destination": h.payee_ok.0,
                         "amount_sats": 2_000,
-                        "fee_sats": 0
+                        "fee_sats": 0,
+                        "agent_signature_hex": h.sign_spend(
+                            &session.session_id,
+                            &h.payee_ok,
+                            2_000,
+                            0,
+                            "expired-http-spend",
+                            None
+                        )
                     })
                     .to_string(),
                 ))
@@ -1265,7 +1417,14 @@ async fn http_recover_happy_path_replay_and_conflict() {
     let recover_body = serde_json::json!({
         "vtxo_id": vtxo_id.0,
         "fee_sats": 500,
-        "idempotency_key": "recover-http-1"
+        "idempotency_key": "recover-http-1",
+        "recovery_signature_hex": h.sign_recovery(
+            &session.session_id,
+            &vtxo_id,
+            &h.treasury,
+            500,
+            "recover-http-1"
+        )
     });
     let resp = app
         .clone()
@@ -1286,6 +1445,7 @@ async fn http_recover_happy_path_replay_and_conflict() {
     let auth: RecoverySweepAuthorization = serde_json::from_slice(&bytes).unwrap();
     assert!(!auth.replayed);
     assert_eq!(auth.sweep_amount_sats, 9_500);
+    assert_eq!(auth.status, "SETTLED");
     assert_eq!(h.backend.swept_txids(), vec![auth.sweep_txid.clone()]);
 
     let replay_resp = app
@@ -1322,7 +1482,14 @@ async fn http_recover_happy_path_replay_and_conflict() {
                     serde_json::json!({
                         "vtxo_id": vtxo_id.0,
                         "fee_sats": 400,
-                        "idempotency_key": "recover-http-1"
+                        "idempotency_key": "recover-http-1",
+                        "recovery_signature_hex": h.sign_recovery(
+                            &session.session_id,
+                            &vtxo_id,
+                            &h.treasury,
+                            400,
+                            "recover-http-1"
+                        )
                     })
                     .to_string(),
                 ))
@@ -1342,7 +1509,14 @@ async fn http_recover_happy_path_replay_and_conflict() {
                     serde_json::json!({
                         "vtxo_id": vtxo_id.0,
                         "fee_sats": 500,
-                        "idempotency_key": "recover-http-after-settled"
+                        "idempotency_key": "recover-http-after-settled",
+                        "recovery_signature_hex": h.sign_recovery(
+                            &session.session_id,
+                            &vtxo_id,
+                            &h.treasury,
+                            500,
+                            "recover-http-after-settled"
+                        )
                     })
                     .to_string(),
                 ))
@@ -1382,7 +1556,14 @@ async fn http_recover_rejects_ineligible_session() {
                         "vtxo_id": vtxo_id.0,
                         "destination": h.treasury.0,
                         "fee_sats": 500,
-                        "idempotency_key": "recover-too-early"
+                        "idempotency_key": "recover-too-early",
+                        "recovery_signature_hex": h.sign_recovery(
+                            &session.session_id,
+                            &vtxo_id,
+                            &h.treasury,
+                            500,
+                            "recover-too-early"
+                        )
                     })
                     .to_string(),
                 ))
@@ -1475,7 +1656,15 @@ async fn clock_driven_expiry_recovery_replay_and_conflict() {
                         "idempotency_key": "clock-expired-spend",
                         "destination": h.payee_ok.0,
                         "amount_sats": 2_000,
-                        "fee_sats": 0
+                        "fee_sats": 0,
+                        "agent_signature_hex": h.sign_spend(
+                            &session.session_id,
+                            &h.payee_ok,
+                            2_000,
+                            0,
+                            "clock-expired-spend",
+                            None
+                        )
                     })
                     .to_string(),
                 ))
@@ -1488,7 +1677,14 @@ async fn clock_driven_expiry_recovery_replay_and_conflict() {
     let recover_body = serde_json::json!({
         "vtxo_id": vtxo_id.0,
         "fee_sats": 500,
-        "idempotency_key": "clock-recover-1"
+        "idempotency_key": "clock-recover-1",
+        "recovery_signature_hex": h.sign_recovery(
+            &session.session_id,
+            &vtxo_id,
+            &h.treasury,
+            500,
+            "clock-recover-1"
+        )
     });
     let recover_resp = app
         .clone()
@@ -1543,7 +1739,14 @@ async fn clock_driven_expiry_recovery_replay_and_conflict() {
                     serde_json::json!({
                         "vtxo_id": vtxo_id.0,
                         "fee_sats": 400,
-                        "idempotency_key": "clock-recover-1"
+                        "idempotency_key": "clock-recover-1",
+                        "recovery_signature_hex": h.sign_recovery(
+                            &session.session_id,
+                            &vtxo_id,
+                            &h.treasury,
+                            400,
+                            "clock-recover-1"
+                        )
                     })
                     .to_string(),
                 ))
@@ -1603,7 +1806,14 @@ async fn clock_driven_multi_vtxo_recovery_transitions_states() {
                     serde_json::json!({
                         "vtxo_id": vtxo_ids[0].0,
                         "fee_sats": 500,
-                        "idempotency_key": "multi-recover-1"
+                        "idempotency_key": "multi-recover-1",
+                        "recovery_signature_hex": h.sign_recovery(
+                            &session.session_id,
+                            &vtxo_ids[0],
+                            &h.treasury,
+                            500,
+                            "multi-recover-1"
+                        )
                     })
                     .to_string(),
                 ))
@@ -1614,6 +1824,8 @@ async fn clock_driven_multi_vtxo_recovery_transitions_states() {
     assert_eq!(first_resp.status(), StatusCode::OK);
     let after_first = h.manager.get_session(&session.session_id).await.unwrap();
     assert_eq!(after_first.session.status, SessionStatus::ExpiredRecovery);
+    assert_eq!(after_first.recovery_status, "PARTIAL");
+    assert!(after_first.sweep_txid.is_some());
     assert_eq!(
         after_first
             .vtxos
@@ -1641,7 +1853,14 @@ async fn clock_driven_multi_vtxo_recovery_transitions_states() {
                     serde_json::json!({
                         "vtxo_id": vtxo_ids[1].0,
                         "fee_sats": 500,
-                        "idempotency_key": "multi-recover-2"
+                        "idempotency_key": "multi-recover-2",
+                        "recovery_signature_hex": h.sign_recovery(
+                            &session.session_id,
+                            &vtxo_ids[1],
+                            &h.treasury,
+                            500,
+                            "multi-recover-2"
+                        )
                     })
                     .to_string(),
                 ))
@@ -1652,11 +1871,377 @@ async fn clock_driven_multi_vtxo_recovery_transitions_states() {
     assert_eq!(second_resp.status(), StatusCode::OK);
     let after_second = h.manager.get_session(&session.session_id).await.unwrap();
     assert_eq!(after_second.session.status, SessionStatus::Closed);
+    assert_eq!(after_second.recovery_status, "SETTLED");
+    assert!(after_second.sweep_txid.is_some());
     assert!(after_second
         .vtxos
         .iter()
         .all(|v| v.status == VtxoStatus::Settled));
     assert_eq!(h.backend.swept_txids().len(), 2);
+}
+
+#[tokio::test]
+async fn http_recovery_rejects_missing_malformed_agent_and_wrong_key_signatures() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_001_000).await;
+    let vtxo_id = h
+        .store
+        .list_session_vtxos(&session.session_id, Some(VtxoStatus::Available))
+        .await
+        .unwrap()[0]
+        .vtxo_id
+        .clone();
+    h.advance(144, 56_400);
+    let app = router(h.manager.clone());
+    let digest = compute_recovery_intent_digest(
+        &session.session_id,
+        &vtxo_id,
+        &h.treasury,
+        500,
+        "recover-bad-sig",
+    );
+    let secp = Secp256k1::new();
+    let agent_keypair = Keypair::from_secret_key(&secp, &h.agent_sk);
+    let agent_sig = hex_bytes(
+        secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &agent_keypair)
+            .as_ref(),
+    );
+    let wrong_sk = SecretKey::from_slice(&[0x09; 32]).unwrap();
+    let wrong_keypair = Keypair::from_secret_key(&secp, &wrong_sk);
+    let wrong_sig = hex_bytes(
+        secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &wrong_keypair)
+            .as_ref(),
+    );
+
+    for (signature, expect_agent_error) in [
+        (None, false),
+        (Some(String::new()), false),
+        (Some("zz".to_string()), false),
+        (Some(agent_sig), true),
+        (Some(wrong_sig), false),
+    ] {
+        let mut body = serde_json::json!({
+            "vtxo_id": vtxo_id.0,
+            "fee_sats": 500,
+            "idempotency_key": "recover-bad-sig"
+        });
+        if let Some(signature) = signature {
+            body["recovery_signature_hex"] = serde_json::Value::String(signature);
+        }
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        if expect_agent_error {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("agent signature"), "{text}");
+        }
+    }
+
+    assert!(h.backend.swept_txids().is_empty());
+    assert!(h
+        .store
+        .get_decision_by_idempotency_key(&session.session_id, "recover-bad-sig")
+        .await
+        .unwrap()
+        .is_none());
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.status, SessionStatus::Active);
+    assert_eq!(details.vtxos[0].status, VtxoStatus::Available);
+}
+
+#[tokio::test]
+async fn http_recovery_observes_sweeping_transition_and_surfaces_metadata() {
+    let h = setup_harness().await;
+    let observed_sweeping = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(ObservingBackend {
+        inner: h.backend.clone(),
+        store: h.store.clone(),
+        observed_sweeping: observed_sweeping.clone(),
+        fail_next_sweep: Arc::new(AtomicBool::new(false)),
+    });
+    let manager = Arc::new(
+        SessionManager::new(h.store.clone(), h.signer.clone(), backend).with_clock(h.clock.clone()),
+    );
+    let policy_lock = PolicyLock {
+        agent_pubkey: h.agent_pk,
+        policy_pubkey: h.policy_pk,
+        recovery_pubkey: h.recovery_pk,
+        csv_delay_blocks: 144,
+    };
+    let lock_hex = policy_lock.canonical_lock_hex();
+    let session = manager
+        .create_session(CreateSessionCommand {
+            policy_lock,
+            treasury_destination: h.treasury.clone(),
+            cap_sats: 10_000,
+            allowlisted_destinations: vec![h.payee_ok.clone()],
+            expires_at: 1_700_001_000,
+        })
+        .await
+        .unwrap();
+    let discovered = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        10_000,
+        lock_hex,
+        900_000,
+    );
+    let synced = manager
+        .fund_and_activate_session(&session.session_id, discovered)
+        .await
+        .unwrap();
+    let vtxo_id = synced.vtxos[0].vtxo_id.clone();
+    h.advance(144, 56_400);
+
+    let app = router(manager.clone());
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "vtxo_id": vtxo_id.0,
+                        "fee_sats": 500,
+                        "idempotency_key": "observe-recover",
+                        "recovery_signature_hex": h.sign_recovery(
+                            &session.session_id,
+                            &vtxo_id,
+                            &h.treasury,
+                            500,
+                            "observe-recover"
+                        )
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(observed_sweeping.load(Ordering::SeqCst));
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let auth: RecoverySweepAuthorization = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(auth.status, "SETTLED");
+    assert!(!auth.exit_maturing);
+    assert!(!auth.sweep_txid.is_empty());
+
+    let get_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/sessions/{}", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_bytes = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let details: SessionDetails = serde_json::from_slice(&get_bytes).unwrap();
+    assert_eq!(details.recovery_status, "SETTLED");
+    assert_eq!(details.sweep_txid.as_deref(), Some(auth.sweep_txid.as_str()));
+    assert!(!details.exit_maturing);
+    assert_eq!(details.vtxos[0].status, VtxoStatus::Settled);
+}
+
+#[tokio::test]
+async fn recovery_sweeping_retry_is_scoped_to_the_same_intent() {
+    let h = setup_harness().await;
+    let observed_sweeping = Arc::new(AtomicBool::new(false));
+    let fail_next_sweep = Arc::new(AtomicBool::new(true));
+    let backend = Arc::new(ObservingBackend {
+        inner: h.backend.clone(),
+        store: h.store.clone(),
+        observed_sweeping: observed_sweeping.clone(),
+        fail_next_sweep: fail_next_sweep.clone(),
+    });
+    let manager = Arc::new(
+        SessionManager::new(h.store.clone(), h.signer.clone(), backend).with_clock(h.clock.clone()),
+    );
+    let policy_lock = PolicyLock {
+        agent_pubkey: h.agent_pk,
+        policy_pubkey: h.policy_pk,
+        recovery_pubkey: h.recovery_pk,
+        csv_delay_blocks: 144,
+    };
+    let lock_hex = policy_lock.canonical_lock_hex();
+    let session = manager
+        .create_session(CreateSessionCommand {
+            policy_lock,
+            treasury_destination: h.treasury.clone(),
+            cap_sats: 10_000,
+            allowlisted_destinations: vec![h.payee_ok.clone()],
+            expires_at: 1_700_001_000,
+        })
+        .await
+        .unwrap();
+    let discovered = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        10_000,
+        lock_hex,
+        900_000,
+    );
+    let synced = manager
+        .fund_and_activate_session(&session.session_id, discovered)
+        .await
+        .unwrap();
+    let vtxo_id = synced.vtxos[0].vtxo_id.clone();
+    h.advance(144, 56_400);
+    let app = router(manager.clone());
+
+    let original_body = serde_json::json!({
+        "vtxo_id": vtxo_id.0,
+        "fee_sats": 500,
+        "idempotency_key": "stuck-sweep-1",
+        "recovery_signature_hex": h.sign_recovery(
+            &session.session_id,
+            &vtxo_id,
+            &h.treasury,
+            500,
+            "stuck-sweep-1"
+        )
+    });
+    let failed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(original_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(observed_sweeping.load(Ordering::SeqCst));
+    let stuck = manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(stuck.vtxos[0].status, VtxoStatus::Sweeping);
+    assert_eq!(stuck.recovery_status, "SWEEPING");
+    assert!(stuck.exit_maturing);
+
+    let different_key_body = serde_json::json!({
+        "vtxo_id": vtxo_id.0,
+        "fee_sats": 500,
+        "idempotency_key": "stuck-sweep-2",
+        "recovery_signature_hex": h.sign_recovery(
+            &session.session_id,
+            &vtxo_id,
+            &h.treasury,
+            500,
+            "stuck-sweep-2"
+        )
+    });
+    let different_key = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(different_key_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(different_key.status(), StatusCode::CONFLICT);
+
+    let conflicting_payload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "vtxo_id": vtxo_id.0,
+                        "fee_sats": 400,
+                        "idempotency_key": "stuck-sweep-1",
+                        "recovery_signature_hex": h.sign_recovery(
+                            &session.session_id,
+                            &vtxo_id,
+                            &h.treasury,
+                            400,
+                            "stuck-sweep-1"
+                        )
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflicting_payload.status(), StatusCode::CONFLICT);
+
+    let retried = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(original_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.status(), StatusCode::OK);
+    let retried_bytes = axum::body::to_bytes(retried.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let auth: RecoverySweepAuthorization = serde_json::from_slice(&retried_bytes).unwrap();
+    assert!(!auth.replayed);
+    assert_eq!(auth.status, "SETTLED");
+    assert_eq!(h.backend.swept_txids().len(), 1);
+    let settled = manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(settled.vtxos[0].status, VtxoStatus::Settled);
+    assert_eq!(settled.recovery_status, "SETTLED");
+    assert!(!settled.exit_maturing);
+    assert_eq!(
+        settled.sweep_txid.as_deref(),
+        Some(auth.sweep_txid.as_str())
+    );
+
+    let replay = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/recover", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(original_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay_bytes = axum::body::to_bytes(replay.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let replayed: RecoverySweepAuthorization = serde_json::from_slice(&replay_bytes).unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.sweep_txid, auth.sweep_txid);
+    assert_eq!(replayed.status, "SETTLED");
+    assert_eq!(h.backend.swept_txids().len(), 1);
 }
 
 #[tokio::test]
@@ -1762,6 +2347,232 @@ async fn http_session_agent_binding_valid_invalid_and_round_trip() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
+}
+
+#[tokio::test]
+async fn http_agent_signed_spend_cosign_replay_and_conflict() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+    let app = router(h.manager.clone());
+    let destination = Destination(h.payee_ok.0.clone());
+    let signature = h.sign_spend(
+        &session.session_id,
+        &destination,
+        2_000,
+        0,
+        "agent-signed-1",
+        None,
+    );
+    let body = serde_json::json!({
+        "idempotency_key": "agent-signed-1",
+        "destination": h.payee_ok.0,
+        "amount_sats": 2_000,
+        "fee_sats": 0,
+        "agent_signature_hex": signature
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let auth: SpendAuthorization = serde_json::from_slice(&bytes).unwrap();
+    let expected_digest = compute_spend_intent_digest_hex(
+        &session.session_id,
+        &destination,
+        2_000,
+        0,
+        "agent-signed-1",
+        None,
+    );
+    assert!(!auth.replayed);
+    assert_eq!(auth.requested_sats, 2_000);
+    assert_eq!(auth.change_sats, 8_000);
+    assert_eq!(auth.spend_intent_digest_hex, expected_digest);
+    assert_eq!(auth.policy_cosign.scheme, "schnorr-secp256k1");
+    assert_eq!(
+        auth.policy_cosign.spend_intent_digest_hex,
+        expected_digest
+    );
+    assert_eq!(
+        auth.policy_cosign.policy_pubkey_hex,
+        h.policy_pk.to_string()
+    );
+    assert_eq!(
+        auth.policy_cosign.agent_pubkey_hex,
+        h.agent_pk.to_string()
+    );
+    assert_eq!(
+        auth.policy_cosign.policy_signature_hex,
+        auth.policy_signature_hex
+    );
+    assert!(!auth.policy_cosign.policy_digest_hex.is_empty());
+
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    let replay_bytes = axum::body::to_bytes(replay_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let replayed: SpendAuthorization = serde_json::from_slice(&replay_bytes).unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.decision_id, auth.decision_id);
+    assert_eq!(replayed.arkoor_txid, auth.arkoor_txid);
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.spent_sats, 2_000);
+
+    let conflict_signature = h.sign_spend(
+        &session.session_id,
+        &destination,
+        2_500,
+        0,
+        "agent-signed-1",
+        None,
+    );
+    let conflict_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "idempotency_key": "agent-signed-1",
+                        "destination": h.payee_ok.0,
+                        "amount_sats": 2_500,
+                        "fee_sats": 0,
+                        "agent_signature_hex": conflict_signature
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn http_agent_spend_rejects_missing_or_invalid_signature_without_mutation() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+    let app = router(h.manager.clone());
+    let destination = Destination(h.payee_ok.0.clone());
+    let digest = compute_spend_intent_digest(
+        &session.session_id,
+        &destination,
+        2_000,
+        0,
+        "bad-agent-sig",
+        None,
+    );
+    let secp = Secp256k1::new();
+    let wrong_sk = SecretKey::from_slice(&[0x09; 32]).unwrap();
+    let wrong_keypair = Keypair::from_secret_key(&secp, &wrong_sk);
+    let wrong_sig =
+        secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &wrong_keypair);
+    let wrong_sig_hex = hex_bytes(wrong_sig.as_ref());
+    let valid_sig_other_payload = h.sign_spend(
+        &session.session_id,
+        &destination,
+        2_500,
+        0,
+        "bad-agent-sig",
+        None,
+    );
+
+    for signature in [
+        None,
+        Some(String::new()),
+        Some("zz".to_string()),
+        Some(wrong_sig_hex),
+        Some(valid_sig_other_payload),
+    ] {
+        let mut body = serde_json::json!({
+            "idempotency_key": "bad-agent-sig",
+            "destination": h.payee_ok.0,
+            "amount_sats": 2_000,
+            "fee_sats": 0
+        });
+        if let Some(signature) = signature {
+            body["agent_signature_hex"] = serde_json::Value::String(signature);
+        }
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // A recovery-key signature cannot be replayed through the spend route, even via the
+    // generic role-scoped `signature` alias.
+    let recovery_keypair = Keypair::from_secret_key(&secp, &h.recovery_sk);
+    let recovery_sig = hex_bytes(
+        secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &recovery_keypair)
+            .as_ref(),
+    );
+    let cross_role = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "idempotency_key": "bad-agent-sig",
+                        "destination": h.payee_ok.0,
+                        "amount_sats": 2_000,
+                        "fee_sats": 0,
+                        "signature": recovery_sig
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_role.status(), StatusCode::BAD_REQUEST);
+
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.spent_sats, 0);
+    assert_eq!(details.session.reserved_sats, 0);
+    assert_eq!(details.vtxos.len(), 1);
+    assert_eq!(details.vtxos[0].status, VtxoStatus::Available);
+    assert!(h
+        .store
+        .get_decision_by_idempotency_key(&session.session_id, "bad-agent-sig")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

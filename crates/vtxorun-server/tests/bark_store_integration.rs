@@ -399,7 +399,9 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         .iter()
         .find(|v| v.vtxo_id == bark_record.vtxo_id)
         .unwrap();
-    assert_eq!(bark_after.status, VtxoStatus::Available);
+    assert_eq!(bark_after.status, VtxoStatus::Sweeping);
+    assert_eq!(after_sweep.recovery_status, "SWEEPING");
+    assert!(after_sweep.exit_maturing);
     assert!(store
         .get_decision_by_idempotency_key(&session.session_id, "bark-sweep-key")
         .await
