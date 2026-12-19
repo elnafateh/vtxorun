@@ -7,22 +7,30 @@ license.workspace = true
 [features]
 default = []
 bark = ["vtxorun-core/bark", "dep:bip39"]
+grpc-uds = ["dep:prost", "dep:tonic", "dep:tonic-prost", "dep:tokio-stream"]
 
 [dependencies]
 vtxorun-core = { path = "../vtxorun-core" }
 vtxorun-store = { path = "../vtxorun-store" }
+async-trait.workspace = true
 axum.workspace = true
 bip39 = { version = "2.0", features = ["rand"], optional = true }
 bitcoin.workspace = true
+prost = { version = "0.14", optional = true }
 secp256k1.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
+tonic = { version = "0.14", features = ["transport", "codegen"], optional = true }
+tonic-prost = { version = "0.14", optional = true }
 tracing.workspace = true
 uuid.workspace = true
 
+[build-dependencies]
+tonic-prost-build = "0.14"
+
 [dev-dependencies]
 ark-lib = { version = "0.9.1", features = ["test-util"] }
-async-trait.workspace = true
 tower = { version = "0.5", features = ["util"] }

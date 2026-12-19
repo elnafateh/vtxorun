@@ -155,6 +155,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = backend_config_from_env()?.build().await?;
 
     let manager = Arc::new(SessionManager::new(store, signer, backend));
+
+    #[cfg(all(feature = "grpc-uds", unix))]
+    if let Ok(socket_path) = std::env::var("VTXORUN_UDS_SOCKET") {
+        let uds = vtxorun_server::grpc_uds::UdsServer::bind(&socket_path)?;
+        let uds_manager = manager.clone();
+        tokio::spawn(async move {
+            if let Err(err) = uds
+                .serve(uds_manager, async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+            {
+                eprintln!("vtxorun grpc-uds server error: {err}");
+            }
+        });
+    }
+
     let app = router(manager);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;

@@ -1,0 +1,141 @@
+syntax = "proto3";
+
+package vtxorun;
+
+service ControlPlane {
+  rpc CreateSession(CreateSessionRequest) returns (SessionMessage);
+  rpc GetSession(GetSessionRequest) returns (SessionDetailsMessage);
+  rpc Spend(SpendRequest) returns (SpendResponse);
+  rpc Recover(RecoverRequest) returns (RecoveryResponse);
+}
+
+message PolicyLockMessage {
+  string agent_pubkey_hex = 1;
+  string policy_pubkey_hex = 2;
+  string recovery_pubkey_hex = 3;
+  uint32 csv_delay_blocks = 4;
+}
+
+message SessionMessage {
+  string session_id = 1;
+  string status = 2;
+  PolicyLockMessage policy_lock = 3;
+  string agent_pubkey_hex = 4;
+  string treasury_destination = 5;
+  uint64 cap_sats = 6;
+  uint64 spent_sats = 7;
+  uint64 reserved_sats = 8;
+  repeated string allowlisted_destinations = 9;
+  int64 expires_at = 10;
+  int64 created_at = 11;
+  int64 updated_at = 12;
+}
+
+message VtxoMessage {
+  string vtxo_id = 1;
+  string session_id = 2;
+  string outpoint = 3;
+  uint64 amount_sats = 4;
+  string status = 5;
+  string policy_lock_hex = 6;
+  uint32 anchor_height = 7;
+  uint32 expiry_height = 8;
+  optional string reserved_by_decision_id = 9;
+  optional string spent_by_txid = 10;
+  int64 created_at = 11;
+  int64 updated_at = 12;
+}
+
+message SessionDetailsMessage {
+  SessionMessage session = 1;
+  repeated VtxoMessage vtxos = 2;
+  string recovery_status = 3;
+  optional string sweep_txid = 4;
+  bool exit_maturing = 5;
+}
+
+message CreateSessionRequest {
+  string agent_pubkey_hex = 1;
+  string policy_pubkey_hex = 2;
+  string recovery_pubkey_hex = 3;
+  string treasury_destination = 4;
+  uint32 csv_delay_blocks = 5;
+  uint64 cap_sats = 6;
+  repeated string allowlisted_destinations = 7;
+  int64 expires_at = 8;
+  string session_id = 9;
+  string idempotency_key = 10;
+}
+
+message GetSessionRequest {
+  string session_id = 1;
+}
+
+enum ArkOutputLockType {
+  ARK_OUTPUT_LOCK_UNSPECIFIED = 0;
+  ARK_OUTPUT_LOCK_SESSION_POLICY = 1;
+  ARK_OUTPUT_LOCK_EXTERNAL_DESTINATION = 2;
+}
+
+message ArkOutputSpecMessage {
+  uint64 amount_sats = 1;
+  ArkOutputLockType lock_type = 2;
+  string policy_lock_hex = 3;
+  string destination = 4;
+}
+
+message SpendRequest {
+  string session_id = 1;
+  string idempotency_key = 2;
+  string destination = 3;
+  uint64 amount_sats = 4;
+  uint64 fee_sats = 5;
+  string agent_signature_hex = 6;
+  repeated ArkOutputSpecMessage explicit_outputs = 7;
+}
+
+message PolicyCoSignArtifactMessage {
+  string scheme = 1;
+  string spend_intent_digest_hex = 2;
+  string policy_digest_hex = 3;
+  string agent_pubkey_hex = 4;
+  string policy_pubkey_hex = 5;
+  string policy_signature_hex = 6;
+}
+
+message SpendResponse {
+  string decision_id = 1;
+  string session_id = 2;
+  string idempotency_key = 3;
+  string input_vtxo_id = 4;
+  string arkoor_txid = 5;
+  uint64 requested_sats = 6;
+  uint64 fee_sats = 7;
+  uint64 change_sats = 8;
+  optional string change_vtxo_id = 9;
+  string policy_signature_hex = 10;
+  bool replayed = 11;
+  string spend_intent_digest_hex = 12;
+  PolicyCoSignArtifactMessage policy_cosign = 13;
+}
+
+message RecoverRequest {
+  string session_id = 1;
+  string vtxo_id = 2;
+  string destination = 3;
+  uint64 fee_sats = 4;
+  string idempotency_key = 5;
+  string recovery_signature_hex = 6;
+}
+
+message RecoveryResponse {
+  string decision_id = 1;
+  string session_id = 2;
+  string vtxo_id = 3;
+  string sweep_txid = 4;
+  uint64 sweep_amount_sats = 5;
+  string recovery_signature_hex = 6;
+  bool replayed = 7;
+  string status = 8;
+  bool exit_maturing = 9;
+}

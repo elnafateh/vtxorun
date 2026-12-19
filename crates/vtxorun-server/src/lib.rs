@@ -1,4 +1,6 @@
 pub mod backend;
+#[cfg(all(feature = "grpc-uds", unix))]
+pub mod grpc_uds;
 pub mod manager;
 
 use std::str::FromStr;
@@ -23,6 +25,10 @@ use serde::{Deserialize, Serialize};
 pub use backend::{BackendConfig, MockBackendConfig};
 #[cfg(feature = "bark")]
 pub use backend::BarkBackendConfig;
+#[cfg(all(feature = "grpc-uds", unix))]
+pub use grpc_uds::{
+    ControlPlaneClient, ControlPlaneServer, UdsServer, proto as grpc_proto,
+};
 pub use manager::{
     AuthorizeSpendCommand, Clock, CreateSessionCommand, PolicyCoSignArtifact,
     RecoverySweepAuthorization, SessionDetails, SessionManager, SpendAuthorization, SystemClock,
@@ -215,7 +221,7 @@ async fn create_session(
     Ok((StatusCode::CREATED, Json(session)))
 }
 
-fn parse_compressed_pubkey_hex(
+pub(crate) fn parse_compressed_pubkey_hex(
     field: &str,
     value: &str,
 ) -> Result<PublicKey, ArkgateError> {
@@ -302,7 +308,7 @@ fn decode_hex_bytes(value: &str, field: &str) -> Result<Vec<u8>, ArkgateError> {
     Ok(out)
 }
 
-fn verify_secp256k1_signature(
+pub(crate) fn verify_secp256k1_signature(
     pubkey: &PublicKey,
     digest: [u8; 32],
     signature_hex: &str,
@@ -335,7 +341,7 @@ fn verify_secp256k1_signature(
     )))
 }
 
-fn verify_agent_spend_signature(
+pub(crate) fn verify_agent_spend_signature(
     agent_pubkey: &PublicKey,
     digest: [u8; 32],
     signature_hex: &str,
@@ -343,7 +349,7 @@ fn verify_agent_spend_signature(
     verify_secp256k1_signature(agent_pubkey, digest, signature_hex, "agent_signature_hex")
 }
 
-fn verify_recovery_intent_signature(
+pub(crate) fn verify_recovery_intent_signature(
     recovery_pubkey: &PublicKey,
     digest: [u8; 32],
     signature_hex: &str,
