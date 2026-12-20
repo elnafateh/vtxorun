@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "vtxorun-agent-smoke"
+path = "src/bin/vtxorun-agent-smoke.rs"
+required-features = ["grpc-uds"]
+
 [features]
 default = []
 bark = ["vtxorun-core/bark", "dep:bip39"]
