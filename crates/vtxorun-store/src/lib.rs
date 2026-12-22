@@ -286,6 +286,14 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> Result<Session, ArkgateError> {
             }
         };
 
+    if treasury_address.trim().is_empty() || bitcoin::Address::from_str(&treasury_address).is_err()
+    {
+        return Err(ArkgateError::Storage(format!(
+            "legacy session {} requires migration: invalid Bitcoin treasury address",
+            session_id.0
+        )));
+    }
+
     Ok(Session {
         session_id,
         status,
@@ -1107,7 +1115,7 @@ mod tests {
     use secp256k1::{Secp256k1, SecretKey};
 
     #[tokio::test]
-    async fn migration_0004_keeps_legacy_destination_without_signet_fallback() {
+    async fn migration_0004_keeps_legacy_destination_and_fails_closed_on_invalid_values() {
         let secp = Secp256k1::new();
         let agent_pk = secp256k1::PublicKey::from_secret_key(
             &secp,
@@ -1121,6 +1129,13 @@ mod tests {
             &secp,
             &SecretKey::from_slice(&[0x03; 32]).unwrap(),
         );
+        let legacy_address = bitcoin::Address::p2tr(
+            &secp,
+            agent_pk.x_only_public_key().0,
+            None,
+            bitcoin::Network::Bitcoin,
+        )
+        .to_string();
         let agent_pk_hex = agent_pk.to_string();
         let policy_pk_hex = policy_pk.to_string();
         let recovery_pk_hex = recovery_pk.to_string();
@@ -1131,6 +1146,7 @@ mod tests {
             csv_delay_blocks: 144,
         }
         .canonical_lock_hex();
+        let legacy_address_for_db = legacy_address.clone();
 
         let store = SqliteStore::in_memory().unwrap();
         store
@@ -1141,23 +1157,29 @@ mod tests {
                     .map_err(map_sqlite_err)?;
                 conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
                     .map_err(map_sqlite_err)?;
-                conn.execute(
-                    "INSERT INTO sessions (
-                        session_id, status, agent_pubkey, policy_pubkey, recovery_pubkey,
-                        treasury_destination, policy_lock_hex, csv_delay_blocks,
-                        cap_sats, spent_sats, reserved_sats, allowlist_json,
-                        expires_at, created_at, updated_at
-                    ) VALUES (?1, 'ACTIVE', ?2, ?3, ?4, ?5, ?6, 144, 50000, 0, 0, '[]', 2000, 1000, 1000)",
-                    params![
-                        "legacy-session",
-                        agent_pk_hex,
-                        policy_pk_hex,
-                        recovery_pk_hex,
-                        "bc1qlegacytreasury",
-                        policy_lock_hex,
-                    ],
-                )
-                .map_err(map_sqlite_err)?;
+                for (session_id, treasury) in [
+                    ("legacy-valid", legacy_address_for_db),
+                    ("legacy-empty", String::new()),
+                    ("legacy-ark-address", "tark1legacyarkaddress".to_string()),
+                ] {
+                    conn.execute(
+                        "INSERT INTO sessions (
+                            session_id, status, agent_pubkey, policy_pubkey, recovery_pubkey,
+                            treasury_destination, policy_lock_hex, csv_delay_blocks,
+                            cap_sats, spent_sats, reserved_sats, allowlist_json,
+                            expires_at, created_at, updated_at
+                        ) VALUES (?1, 'ACTIVE', ?2, ?3, ?4, ?5, ?6, 144, 50000, 0, 0, '[]', 2000, 1000, 1000)",
+                        params![
+                            session_id,
+                            agent_pk_hex,
+                            policy_pk_hex,
+                            recovery_pk_hex,
+                            treasury,
+                            policy_lock_hex,
+                        ],
+                    )
+                    .map_err(map_sqlite_err)?;
+                }
                 Ok(())
             })
             .await
@@ -1168,16 +1190,25 @@ mod tests {
         store.migrate().await.unwrap();
 
         let loaded = store
-            .get_session(&SessionId("legacy-session".to_string()))
+            .get_session(&SessionId("legacy-valid".to_string()))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(loaded.treasury_destination.0, "bc1qlegacytreasury");
-        assert_eq!(loaded.treasury_address, "bc1qlegacytreasury");
+        assert_eq!(loaded.treasury_destination.0, legacy_address);
+        assert_eq!(loaded.treasury_address, legacy_address);
         assert_eq!(loaded.treasury_internal_key_hex, "");
         assert_eq!(loaded.agent_recovery_pubkey, recovery_pk);
         assert_eq!(loaded.server_recovery_pubkey, recovery_pk);
         assert_eq!(loaded.recovery_csv_blocks, 144);
+
+        assert!(store
+            .get_session(&SessionId("legacy-empty".to_string()))
+            .await
+            .is_err());
+        assert!(store
+            .get_session(&SessionId("legacy-ark-address".to_string()))
+            .await
+            .is_err());
 
         let treasury_rows: i64 = store
             .with_conn(|conn| {
@@ -1186,14 +1217,14 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(treasury_rows, 1);
+        assert_eq!(treasury_rows, 3);
 
         let backfilled = store
             .with_conn(|conn| {
                 conn.query_row(
                     "SELECT agent_recovery_pubkey, server_recovery_pubkey,
                             recovery_csv_blocks, treasury_address, treasury_internal_key_hex
-                     FROM session_treasury WHERE session_id = 'legacy-session'",
+                     FROM session_treasury WHERE session_id = 'legacy-valid'",
                     [],
                     |row| {
                         Ok((
@@ -1212,7 +1243,7 @@ mod tests {
         assert_eq!(backfilled.0, recovery_pk.to_string());
         assert_eq!(backfilled.1, recovery_pk.to_string());
         assert_eq!(backfilled.2, 144);
-        assert_eq!(backfilled.3, "bc1qlegacytreasury");
+        assert_eq!(backfilled.3, legacy_address);
         assert_eq!(backfilled.4, "");
     }
 }

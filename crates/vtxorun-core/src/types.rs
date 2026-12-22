@@ -293,6 +293,16 @@ impl<'de> Deserialize<'de> for Session {
         let recovery_csv_blocks = wire
             .recovery_csv_blocks
             .unwrap_or(wire.policy_lock.csv_delay_blocks);
+        let treasury_address = wire
+            .treasury_address
+            .unwrap_or_else(|| wire.treasury_destination.0.clone());
+        if treasury_address.trim().is_empty()
+            || bitcoin::Address::from_str(&treasury_address).is_err()
+        {
+            return Err(serde::de::Error::custom(
+                "legacy session requires migration: treasury_destination is not a valid Bitcoin address",
+            ));
+        }
         Ok(Session {
             session_id: wire.session_id,
             status: wire.status,
@@ -300,9 +310,7 @@ impl<'de> Deserialize<'de> for Session {
             agent_recovery_pubkey,
             server_recovery_pubkey,
             recovery_csv_blocks,
-            treasury_address: wire
-                .treasury_address
-                .unwrap_or_else(|| wire.treasury_destination.0.clone()),
+            treasury_address,
             treasury_internal_key_hex: wire.treasury_internal_key_hex.unwrap_or_default(),
             treasury_destination: wire.treasury_destination,
             cap_sats: wire.cap_sats,

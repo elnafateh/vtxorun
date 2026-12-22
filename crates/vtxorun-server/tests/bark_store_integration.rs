@@ -180,6 +180,10 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
     let policy_sk = SecretKey::from_slice(&[0x02; 32]).unwrap();
     let recovery_sk = SecretKey::from_slice(&[0x03; 32]).unwrap();
     let agent_pk = PublicKey::from_secret_key(&secp, &agent_sk);
+    let agent_recovery_pk = PublicKey::from_secret_key(
+        &secp,
+        &SecretKey::from_slice(&[0x04; 32]).unwrap(),
+    );
     let signer = Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk));
 
     let treasury_addr = regtest_address(&secp, 0x31);
@@ -195,18 +199,25 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
 
     let tip = backend.chain_tip().await.unwrap();
     let session = manager
-        .create_session(CreateSessionCommand {
-            policy_lock: PolicyLock {
-                agent_pubkey: agent_pk,
-                policy_pubkey: signer.policy_pubkey(),
-                recovery_pubkey: signer.recovery_pubkey(),
-                csv_delay_blocks: 144,
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock: PolicyLock {
+                    agent_pubkey: agent_pk,
+                    policy_pubkey: signer.policy_pubkey(),
+                    recovery_pubkey: signer.recovery_pubkey(),
+                    csv_delay_blocks: 144,
+                },
+                treasury_destination: Destination(String::new()),
+                cap_sats: 50_000,
+                allowlisted_destinations: vec![payee.clone()],
+                expires_at: tip.unix_time + 10_000,
             },
-            treasury_destination: Destination(String::new()),
-            cap_sats: 50_000,
-            allowlisted_destinations: vec![payee.clone()],
-            expires_at: tip.unix_time + 10_000,
-        })
+            None,
+            None,
+            Some(agent_recovery_pk),
+            Some(signer.recovery_pubkey()),
+            Some(144),
+        )
         .await
         .unwrap();
 

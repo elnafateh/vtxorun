@@ -52,7 +52,9 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
     let policy_sk = SecretKey::from_slice(&[0x11; 32]).unwrap();
     let recovery_sk = SecretKey::from_slice(&[0x22; 32]).unwrap();
     let agent_sk = SecretKey::from_slice(&[0x33; 32]).unwrap();
+    let agent_recovery_sk = SecretKey::from_slice(&[0x44; 32]).unwrap();
     let agent_pk = PublicKey::from_secret_key(&secp, &agent_sk);
+    let agent_recovery_pk = PublicKey::from_secret_key(&secp, &agent_recovery_sk);
     let signer = Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk));
     let store = Arc::new(SqliteStore::in_memory().unwrap());
     store.migrate().await.unwrap();
@@ -80,7 +82,14 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
     };
 
     let spend_session = manager
-        .create_session(make_session(1_800_000_000))
+        .create_session_idempotent_with_treasury(
+            make_session(1_800_000_000),
+            None,
+            None,
+            Some(agent_recovery_pk),
+            Some(signer.recovery_pubkey()),
+            Some(144),
+        )
         .await
         .unwrap();
     let spend_vtxo = backend.fund_session_vtxo(
@@ -95,7 +104,14 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
         .unwrap();
 
     let recover_session = manager
-        .create_session(make_session(1_700_001_000))
+        .create_session_idempotent_with_treasury(
+            make_session(1_700_001_000),
+            None,
+            None,
+            Some(agent_recovery_pk),
+            Some(signer.recovery_pubkey()),
+            Some(144),
+        )
         .await
         .unwrap();
     let recover_vtxo = backend.fund_session_vtxo(
@@ -129,6 +145,7 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
         .env("VTXORUN_SMOKE_AGENT_SECRET_HEX", "33".repeat(32))
         .env("VTXORUN_SMOKE_POLICY_SECRET_HEX", "11".repeat(32))
         .env("VTXORUN_SMOKE_RECOVERY_SECRET_HEX", "22".repeat(32))
+        .env("VTXORUN_SMOKE_AGENT_RECOVERY_SECRET_HEX", "44".repeat(32))
         .env(
             "VTXORUN_SMOKE_SPEND_SESSION_ID",
             spend_session.session_id.0.clone(),

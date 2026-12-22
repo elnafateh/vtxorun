@@ -255,6 +255,9 @@ impl SessionManager {
                     .to_string(),
             ));
         }
+        let agent_recovery_pubkey = agent_recovery_pubkey.ok_or_else(|| {
+            ArkgateError::InvalidRequest("agent_recovery_pubkey_hex is required".to_string())
+        })?;
         let server_recovery_pubkey = match (server_recovery_pubkey, self.signer.recovery_pubkey()) {
             (Some(provided), Some(active)) if provided != active => {
                 return Err(ArkgateError::InvalidRequest(format!(
@@ -266,8 +269,17 @@ impl SessionManager {
             (None, Some(active)) => active,
             (None, None) => cmd.policy_lock.recovery_pubkey,
         };
-        let agent_recovery_pubkey =
-            agent_recovery_pubkey.unwrap_or(cmd.policy_lock.recovery_pubkey);
+        if agent_recovery_pubkey == server_recovery_pubkey {
+            return Err(ArkgateError::InvalidRequest(
+                "agent_recovery_pubkey_hex must differ from server_recovery_pubkey_hex"
+                    .to_string(),
+            ));
+        }
+        if cmd.policy_lock.csv_delay_blocks == 0 {
+            return Err(ArkgateError::InvalidRequest(
+                "csv_delay_blocks must be greater than zero".to_string(),
+            ));
+        }
         let recovery_csv_blocks = match recovery_csv_blocks {
             Some(csv) => {
                 if csv == 0 {
@@ -275,9 +287,7 @@ impl SessionManager {
                         "recovery_csv_blocks must be greater than zero".to_string(),
                     ));
                 }
-                if cmd.policy_lock.csv_delay_blocks != 0
-                    && cmd.policy_lock.csv_delay_blocks != csv
-                {
+                if cmd.policy_lock.csv_delay_blocks != csv {
                     return Err(ArkgateError::InvalidRequest(format!(
                         "csv_delay_blocks {} conflicts with recovery_csv_blocks {}",
                         cmd.policy_lock.csv_delay_blocks, csv
@@ -285,14 +295,7 @@ impl SessionManager {
                 }
                 csv
             }
-            None => {
-                if cmd.policy_lock.csv_delay_blocks == 0 {
-                    return Err(ArkgateError::InvalidRequest(
-                        "csv_delay_blocks must be greater than zero".to_string(),
-                    ));
-                }
-                cmd.policy_lock.csv_delay_blocks
-            }
+            None => cmd.policy_lock.csv_delay_blocks,
         };
         cmd.policy_lock.csv_delay_blocks = recovery_csv_blocks;
         let treasury = derive_treasury(

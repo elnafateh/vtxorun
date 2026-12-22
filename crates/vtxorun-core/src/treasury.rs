@@ -89,24 +89,32 @@ fn reduce_scalar(mut value: [u8; 32]) -> Result<Scalar, TreasuryError> {
         .map_err(|err| TreasuryError::KeyAgg(format!("invalid aggregated scalar: {err}")))
 }
 
-fn musig_key_agg_xonly(
-    agent_recovery_pubkey: PublicKey,
-    server_recovery_pubkey: PublicKey,
+fn musig_key_agg_xonly_unordered(
+    keys: &[PublicKey],
 ) -> Result<XOnlyPublicKey, TreasuryError> {
-    let mut keys = [agent_recovery_pubkey, server_recovery_pubkey];
-    keys.sort_by(|left, right| left.serialize().cmp(&right.serialize()));
+    if keys.is_empty() {
+        return Err(TreasuryError::KeyAgg("empty key set".to_string()));
+    }
 
-    let mut list_message = Vec::with_capacity(66);
-    for key in &keys {
+    let mut list_message = Vec::with_capacity(keys.len() * 33);
+    for key in keys {
         list_message.extend_from_slice(&key.serialize());
     }
     let list_hash = tagged_hash("KeyAgg list", &list_message);
-    let pk2 = keys[1];
+    let first_serialized = keys[0].serialize();
+    let pk2_serialized = keys
+        .iter()
+        .map(|key| key.serialize())
+        .find(|bytes| bytes != &first_serialized);
     let secp = Secp256k1::new();
 
     let mut aggregated: Option<PublicKey> = None;
     for key in keys {
-        let coefficient = if key == pk2 {
+        let key_serialized = key.serialize();
+        let is_pk2 = pk2_serialized
+            .as_ref()
+            .is_some_and(|bytes| bytes == &key_serialized);
+        let coefficient = if is_pk2 {
             Scalar::ONE
         } else {
             let mut coefficient_message = Vec::with_capacity(32 + 33);
@@ -132,6 +140,15 @@ fn musig_key_agg_xonly(
         .ok_or_else(|| TreasuryError::KeyAgg("empty key set".to_string()))?
         .x_only_public_key()
         .0)
+}
+
+fn musig_key_agg_xonly(
+    agent_recovery_pubkey: PublicKey,
+    server_recovery_pubkey: PublicKey,
+) -> Result<XOnlyPublicKey, TreasuryError> {
+    let mut keys = [agent_recovery_pubkey, server_recovery_pubkey];
+    keys.sort_by(|left, right| left.serialize().cmp(&right.serialize()));
+    musig_key_agg_xonly_unordered(&keys)
 }
 
 /// Builds the balancing leaf pair:
@@ -233,6 +250,89 @@ mod tests {
         let secp = Secp256k1::new();
         let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
         PublicKey::from_secret_key(&secp, &secret)
+    }
+
+    fn bip327_pubkeys() -> Vec<PublicKey> {
+        [
+            "02F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9",
+            "03DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
+            "023590A94E768F8E1815C2F24B4D80A8E3149316C3518CE7B7AD338368D038CA66",
+            "020000000000000000000000000000000000000000000000000000000000000005",
+            "02FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC30",
+            "04F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9",
+            "03935F972DA013F80AE011890FA89B67A27B7BE6CCB24D3274D18B2D4067F261A9",
+            "03F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9",
+        ]
+        .into_iter()
+        .map(|hex| PublicKey::from_str(hex).unwrap_or_else(|_| key(0x01)))
+        .collect()
+    }
+
+    #[test]
+    fn bip327_key_agg_vectors_match_including_duplicate_and_parity_cases() {
+        let keys = bip327_pubkeys();
+        let cases: &[(&[usize], &str)] = &[
+            (
+                &[0, 1, 2],
+                "90539EEDE565F5D054F32CC0C220126889ED1E5D193BAF15AEF344FE59D4610C",
+            ),
+            (
+                &[2, 1, 0],
+                "6204DE8B083426DC6EAF9502D27024D53FC826BF7D2012148A0575435DF54B2B",
+            ),
+            (
+                &[0, 0, 0],
+                "B436E3BAD62B8CD409969A224731C193D051162D8C5AE8B109306127DA3AA935",
+            ),
+            (
+                &[0, 0, 1, 1],
+                "69BC22BFA5D106306E48A20679DE1D7389386124D07571D0D872686028C26A3E",
+            ),
+            (
+                &[0, 7],
+                "A886A992E178FB725FA308586018634D0936AE8CC27299675D90947FFCE0B4A6",
+            ),
+        ];
+        for (indices, expected) in cases {
+            let selected: Vec<PublicKey> = indices.iter().map(|&i| keys[i]).collect();
+            let agg = musig_key_agg_xonly_unordered(&selected).unwrap();
+            assert_eq!(
+                hex_bytes(&agg.serialize()).to_uppercase(),
+                *expected,
+                "key_indices={indices:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bip327_key_agg_parity_tweak_and_error_cases() {
+        let keys = bip327_pubkeys();
+        // P and -P share x-coordinate but differ in parity; KeyAgg must not conflate them.
+        let parity_agg =
+            musig_key_agg_xonly_unordered(&[keys[0], keys[7]]).unwrap();
+        assert_eq!(
+            hex_bytes(&parity_agg.serialize()).to_uppercase(),
+            "A886A992E178FB725FA308586018634D0936AE8CC27299675D90947FFCE0B4A6"
+        );
+        let same_agg =
+            musig_key_agg_xonly_unordered(&[keys[0], keys[0]]).unwrap();
+        assert_ne!(parity_agg, same_agg);
+
+        // Taproot tweak changes the output key while preserving deterministic derivation.
+        let agent = key(0x51);
+        let server = key(0x52);
+        let derived =
+            derive_treasury(agent, server, 144, Network::Regtest).unwrap();
+        let spend_info = derived.taproot_spend_info().unwrap();
+        assert_ne!(
+            derived.treasury_internal_key_hex,
+            derived.output_key_hex
+        );
+        assert_eq!(
+            derived.output_key_hex,
+            hex_bytes(&spend_info.output_key().to_x_only_public_key().serialize())
+        );
+        assert!(musig_key_agg_xonly_unordered(&[]).is_err());
     }
 
     #[test]

@@ -63,6 +63,7 @@ message CreateSessionRequest {
   string agent_pubkey_hex = 1;
   string policy_pubkey_hex = 2;
   string recovery_pubkey_hex = 3;
+  // Deprecated legacy field: must be empty; treasury is derived from recovery keys.
   string treasury_destination = 4;
   uint32 csv_delay_blocks = 5;
   uint64 cap_sats = 6;
@@ -130,6 +131,7 @@ message SpendResponse {
 message RecoverRequest {
   string session_id = 1;
   string vtxo_id = 2;
+  // Removed: destination override; recovery is strictly bound to the derived treasury_address.
   reserved 3;
   uint64 fee_sats = 4;
   string idempotency_key = 5;

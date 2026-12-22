@@ -125,8 +125,10 @@ struct TestHarness {
     backend: Arc<MockArkBackend>,
     clock: Arc<TestClock>,
     agent_sk: SecretKey,
+    agent_recovery_sk: SecretKey,
     recovery_sk: SecretKey,
     agent_pk: PublicKey,
+    agent_recovery_pk: PublicKey,
     policy_pk: PublicKey,
     recovery_pk: PublicKey,
     treasury: Destination,
@@ -135,6 +137,23 @@ struct TestHarness {
 }
 
 impl TestHarness {
+    async fn create_session_with_treasury(
+        &self,
+        cmd: CreateSessionCommand,
+    ) -> Result<vtxorun_core::Session, ArkgateError> {
+        let csv = cmd.policy_lock.csv_delay_blocks;
+        self.manager
+            .create_session_idempotent_with_treasury(
+                cmd,
+                None,
+                None,
+                Some(self.agent_recovery_pk),
+                Some(self.recovery_pk),
+                Some(csv),
+            )
+            .await
+    }
+
     fn advance(&self, blocks: u32, seconds: i64) {
         self.backend.advance_blocks(blocks, seconds);
         self.clock.advance(seconds);
@@ -192,7 +211,7 @@ impl TestHarness {
             idempotency_key,
         );
         let secp = Secp256k1::new();
-        let keypair = Keypair::from_secret_key(&secp, &self.recovery_sk);
+        let keypair = Keypair::from_secret_key(&secp, &self.agent_recovery_sk);
         let signature =
             secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
         hex_bytes(signature.as_ref())
@@ -202,10 +221,12 @@ impl TestHarness {
 async fn setup_harness() -> TestHarness {
     let secp = Secp256k1::new();
     let agent_sk = SecretKey::from_slice(&[0x01; 32]).unwrap();
+    let agent_recovery_sk = SecretKey::from_slice(&[0x04; 32]).unwrap();
     let policy_sk = SecretKey::from_slice(&[0x02; 32]).unwrap();
     let recovery_sk = SecretKey::from_slice(&[0x03; 32]).unwrap();
 
     let agent_pk = PublicKey::from_secret_key(&secp, &agent_sk);
+    let agent_recovery_pk = PublicKey::from_secret_key(&secp, &agent_recovery_sk);
     let signer = Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk));
     let policy_pk = signer.policy_pubkey();
     let recovery_pk = signer.recovery_pubkey();
@@ -227,8 +248,10 @@ async fn setup_harness() -> TestHarness {
         backend,
         clock,
         agent_sk,
+        agent_recovery_sk,
         recovery_sk,
         agent_pk,
+        agent_recovery_pk,
         policy_pk,
         recovery_pk,
         treasury: Destination("bc1qtreasury000000000000000000000000".to_string()),
@@ -253,8 +276,7 @@ async fn create_funded_session(
     let lock_hex = policy_lock.canonical_lock_hex();
 
     let session = h
-        .manager
-        .create_session(CreateSessionCommand {
+        .create_session_with_treasury(CreateSessionCommand {
             policy_lock,
             treasury_destination: Destination(String::new()),
             cap_sats,
@@ -833,6 +855,7 @@ async fn http_api_create_get_spend_and_close_session() {
 
     let create_body = serde_json::json!({
         "agent_pubkey_hex": h.agent_pk.to_string(),
+        "agent_recovery_pubkey_hex": h.agent_recovery_pk.to_string(),
         "policy_pubkey_hex": h.policy_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
         "treasury_destination": "",
@@ -958,8 +981,7 @@ async fn http_funding_address_and_sync_activate_session() {
     assert_eq!(address.recovery_pubkey_hex, h.recovery_pk.to_string());
 
     let session = h
-        .manager
-        .create_session(CreateSessionCommand {
+        .create_session_with_treasury(CreateSessionCommand {
             policy_lock: PolicyLock {
                 agent_pubkey: h.agent_pk,
                 policy_pubkey: h.policy_pk,
@@ -1073,6 +1095,7 @@ async fn http_create_session_rejects_mismatched_policy_pubkey() {
 
     let create_body = serde_json::json!({
         "agent_pubkey_hex": h.agent_pk.to_string(),
+        "agent_recovery_pubkey_hex": h.agent_recovery_pk.to_string(),
         "policy_pubkey_hex": wrong_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
         "treasury_destination": "",
@@ -1108,15 +1131,20 @@ async fn non_allowlisted_destination_is_forbidden_even_with_stale_policy_key() {
         csv_delay_blocks: 144,
     };
     let lock_hex = policy_lock.canonical_lock_hex();
-    let treasury = derive_treasury(h.recovery_pk, h.recovery_pk, 144, bitcoin::Network::Signet)
-        .unwrap();
+    let treasury = derive_treasury(
+        h.agent_recovery_pk,
+        h.recovery_pk,
+        144,
+        bitcoin::Network::Signet,
+    )
+    .unwrap();
     let session = h
         .store
         .create_session(vtxorun_core::Session {
             session_id: vtxorun_core::SessionId::new(),
             status: SessionStatus::PendingFunding,
             policy_lock,
-            agent_recovery_pubkey: h.recovery_pk,
+            agent_recovery_pubkey: h.agent_recovery_pk,
             server_recovery_pubkey: h.recovery_pk,
             recovery_csv_blocks: 144,
             treasury_address: treasury.treasury_address.clone(),
@@ -1219,6 +1247,7 @@ async fn http_create_session_rejects_override_and_csv_conflicts() {
 
     let base = serde_json::json!({
         "agent_pubkey_hex": h.agent_pk.to_string(),
+        "agent_recovery_pubkey_hex": h.agent_recovery_pk.to_string(),
         "policy_pubkey_hex": h.policy_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
         "treasury_destination": "",
@@ -1298,10 +1327,64 @@ async fn http_create_session_rejects_override_and_csv_conflicts() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-    // recovery_csv_blocks alone is accepted when it is non-zero.
-    let mut body = base;
+    // Non-zero csv_delay_blocks is required; recovery_csv_blocks cannot replace a zero CSV.
+    let mut body = base.clone();
     body["csv_delay_blocks"] = serde_json::json!(0);
     body["recovery_csv_blocks"] = serde_json::json!(200);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Explicit agent_recovery_pubkey_hex is required.
+    let mut body = base.clone();
+    body.as_object_mut()
+        .unwrap()
+        .remove("agent_recovery_pubkey_hex");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Duplicate agent/server recovery keys are rejected.
+    let mut body = base.clone();
+    body["agent_recovery_pubkey_hex"] =
+        serde_json::Value::String(h.recovery_pk.to_string());
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Matching csv fields are accepted.
+    let mut body = base;
+    body["recovery_csv_blocks"] = serde_json::json!(144);
     let resp = app
         .oneshot(
             Request::builder()
@@ -1322,6 +1405,7 @@ async fn http_create_session_rejects_past_expires_at() {
     let app = router(h.manager.clone());
     let expired_body = serde_json::json!({
         "agent_pubkey_hex": h.agent_pk.to_string(),
+        "agent_recovery_pubkey_hex": h.agent_recovery_pk.to_string(),
         "policy_pubkey_hex": h.policy_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
         "treasury_destination": "",
@@ -1660,7 +1744,6 @@ async fn http_recover_rejects_ineligible_session() {
                 .body(Body::from(
                     serde_json::json!({
                         "vtxo_id": vtxo_id.0,
-                        "destination": h.treasury.0,
                         "fee_sats": 500,
                         "idempotency_key": "recover-too-early",
                         "agent_recovery_signature_hex": h.sign_recovery(
@@ -1695,8 +1778,7 @@ async fn clock_driven_expiry_recovery_replay_and_conflict() {
     };
     let lock_hex = policy_lock.canonical_lock_hex();
     let session = h
-        .manager
-        .create_session(CreateSessionCommand {
+        .create_session_with_treasury(CreateSessionCommand {
             policy_lock,
             treasury_destination: Destination(String::new()),
             cap_sats: 10_000,
@@ -1878,8 +1960,7 @@ async fn clock_driven_multi_vtxo_recovery_transitions_states() {
     };
     let lock_hex = policy_lock.canonical_lock_hex();
     let session = h
-        .manager
-        .create_session(CreateSessionCommand {
+        .create_session_with_treasury(CreateSessionCommand {
             policy_lock,
             treasury_destination: Destination(String::new()),
             cap_sats: 30_000,
@@ -2089,13 +2170,20 @@ async fn http_recovery_observes_sweeping_transition_and_surfaces_metadata() {
     };
     let lock_hex = policy_lock.canonical_lock_hex();
     let session = manager
-        .create_session(CreateSessionCommand {
-            policy_lock,
-            treasury_destination: Destination(String::new()),
-            cap_sats: 10_000,
-            allowlisted_destinations: vec![h.payee_ok.clone()],
-            expires_at: 1_700_001_000,
-        })
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock,
+                treasury_destination: Destination(String::new()),
+                cap_sats: 10_000,
+                allowlisted_destinations: vec![h.payee_ok.clone()],
+                expires_at: 1_700_001_000,
+            },
+            None,
+            None,
+            Some(h.agent_recovery_pk),
+            Some(h.recovery_pk),
+            Some(144),
+        )
         .await
         .unwrap();
     let discovered = h.backend.fund_session_vtxo(
@@ -2191,13 +2279,20 @@ async fn recovery_sweeping_retry_is_scoped_to_the_same_intent() {
     };
     let lock_hex = policy_lock.canonical_lock_hex();
     let session = manager
-        .create_session(CreateSessionCommand {
-            policy_lock,
-            treasury_destination: Destination(String::new()),
-            cap_sats: 10_000,
-            allowlisted_destinations: vec![h.payee_ok.clone()],
-            expires_at: 1_700_001_000,
-        })
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock,
+                treasury_destination: Destination(String::new()),
+                cap_sats: 10_000,
+                allowlisted_destinations: vec![h.payee_ok.clone()],
+                expires_at: 1_700_001_000,
+            },
+            None,
+            None,
+            Some(h.agent_recovery_pk),
+            Some(h.recovery_pk),
+            Some(144),
+        )
         .await
         .unwrap();
     let discovered = h.backend.fund_session_vtxo(
@@ -2356,6 +2451,7 @@ async fn http_session_agent_binding_valid_invalid_and_round_trip() {
     let app = router(h.manager.clone());
     let valid_body = serde_json::json!({
         "agent_pubkey_hex": h.agent_pk.to_string(),
+        "agent_recovery_pubkey_hex": h.agent_recovery_pk.to_string(),
         "policy_pubkey_hex": h.policy_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
         "treasury_destination": "",
@@ -2814,7 +2910,6 @@ async fn http_treasury_derivation_metadata_and_recovery_role_separation() {
                 .body(Body::from(
                     serde_json::json!({
                         "vtxo_id": vtxo_id.0,
-                        "destination": h.payee_evil.0,
                         "fee_sats": 500,
                         "idempotency_key": "recover-roles-1",
                         "agent_recovery_signature_hex": server_sig
@@ -2851,7 +2946,7 @@ async fn http_treasury_derivation_metadata_and_recovery_role_separation() {
         .unwrap();
     assert_eq!(spend_attempt.status(), StatusCode::BAD_REQUEST);
 
-    // The agent recovery key authorizes recovery, and an arbitrary destination override is ignored.
+    // The agent recovery key authorizes recovery.
     let agent_recovery_sig = h.sign_digest(&secp, &agent_recovery_sk, recovery_digest);
     let recover_resp = app
         .oneshot(
@@ -2862,7 +2957,6 @@ async fn http_treasury_derivation_metadata_and_recovery_role_separation() {
                 .body(Body::from(
                     serde_json::json!({
                         "vtxo_id": vtxo_id.0,
-                        "destination": h.payee_evil.0,
                         "fee_sats": 500,
                         "idempotency_key": "recover-roles-1",
                         "agent_recovery_signature_hex": agent_recovery_sig
@@ -2894,6 +2988,7 @@ async fn http_session_creation_idempotency_conflict_returns_409() {
 
     let base = serde_json::json!({
         "agent_pubkey_hex": h.agent_pk.to_string(),
+        "agent_recovery_pubkey_hex": h.agent_recovery_pk.to_string(),
         "policy_pubkey_hex": h.policy_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
         "treasury_destination": "",

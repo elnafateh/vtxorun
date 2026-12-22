@@ -158,12 +158,17 @@ async fn main() -> SmokeResult<()> {
     let secp = Secp256k1::new();
     let policy_secret = secret_from_env("VTXORUN_SMOKE_POLICY_SECRET_HEX", [0x11; 32])?;
     let recovery_secret = secret_from_env("VTXORUN_SMOKE_RECOVERY_SECRET_HEX", [0x22; 32])?;
+    let agent_recovery_secret = secret_from_env(
+        "VTXORUN_SMOKE_AGENT_RECOVERY_SECRET_HEX",
+        [0x44; 32],
+    )?;
     let agent_secret = match env::var("VTXORUN_SMOKE_AGENT_SECRET_HEX") {
         Ok(value) if !value.trim().is_empty() => decode_secret_hex(value.trim())?,
         _ => SecretKey::new(&mut secp256k1::rand::thread_rng()),
     };
     let policy_pk = PublicKey::from_secret_key(&secp, &policy_secret);
     let recovery_pk = PublicKey::from_secret_key(&secp, &recovery_secret);
+    let agent_recovery_pk = PublicKey::from_secret_key(&secp, &agent_recovery_secret);
     let agent_pk = PublicKey::from_secret_key(&secp, &agent_secret);
 
     let endpoint = Endpoint::try_from(format!("unix://{socket_path}"))?;
@@ -186,7 +191,7 @@ async fn main() -> SmokeResult<()> {
             expires_at,
             session_id: String::new(),
             idempotency_key: create_key,
-            agent_recovery_pubkey_hex: recovery_pk.to_string(),
+            agent_recovery_pubkey_hex: agent_recovery_pk.to_string(),
             server_recovery_pubkey_hex: recovery_pk.to_string(),
             recovery_csv_blocks: Some(144),
         })
@@ -412,7 +417,7 @@ async fn main() -> SmokeResult<()> {
         "Recover(cross_role_agent_sig)",
     )?;
 
-    let recover_sig = sign_digest(&secp, &recovery_secret, recover_digest);
+    let recover_sig = sign_digest(&secp, &agent_recovery_secret, recover_digest);
     let recover_request = proto::RecoverRequest {
         session_id: recover_session_id.clone(),
         vtxo_id: recover_vtxo.vtxo_id.clone(),
@@ -441,7 +446,7 @@ async fn main() -> SmokeResult<()> {
         recover_fee - 100,
         recover_idem,
     );
-    let conflict_recover_sig = sign_digest(&secp, &recovery_secret, conflict_recover_digest);
+    let conflict_recover_sig = sign_digest(&secp, &agent_recovery_secret, conflict_recover_digest);
     expect_recover_code(
         client
             .recover(proto::RecoverRequest {

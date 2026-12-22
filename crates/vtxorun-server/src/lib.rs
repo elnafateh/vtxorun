@@ -35,6 +35,7 @@ pub use manager::{
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSessionRequest {
     #[serde(default)]
     pub agent_pubkey_hex: String,
@@ -45,6 +46,7 @@ pub struct CreateSessionRequest {
     pub recovery_pubkey_hex: String,
     #[serde(default)]
     pub server_recovery_pubkey_hex: String,
+    /// Deprecated legacy field: must be empty; treasury is derived from recovery keys.
     #[serde(default)]
     pub treasury_destination: String,
     pub csv_delay_blocks: u32,
@@ -84,6 +86,7 @@ pub struct CloseSessionRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoverSessionRequest {
     pub vtxo_id: String,
     #[serde(default)]

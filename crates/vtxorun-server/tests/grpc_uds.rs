@@ -60,8 +60,10 @@ struct Harness {
     clock: Arc<TestClock>,
     secp: Secp256k1<secp256k1::All>,
     agent_sk: SecretKey,
+    agent_recovery_sk: SecretKey,
     recovery_sk: SecretKey,
     agent_pk: PublicKey,
+    agent_recovery_pk: PublicKey,
     policy_pk: PublicKey,
     recovery_pk: PublicKey,
     treasury: Destination,
@@ -120,7 +122,7 @@ impl Harness {
             fee_sats,
             idempotency_key,
         );
-        self.sign_digest(&self.recovery_sk, digest)
+        self.sign_digest(&self.agent_recovery_sk, digest)
     }
 
     fn advance(&self, blocks: u32, seconds: i64) {
@@ -132,9 +134,11 @@ impl Harness {
 async fn setup_harness() -> Harness {
     let secp = Secp256k1::new();
     let agent_sk = SecretKey::from_slice(&[0x01; 32]).unwrap();
+    let agent_recovery_sk = SecretKey::from_slice(&[0x04; 32]).unwrap();
     let policy_sk = SecretKey::from_slice(&[0x02; 32]).unwrap();
     let recovery_sk = SecretKey::from_slice(&[0x03; 32]).unwrap();
     let agent_pk = PublicKey::from_secret_key(&secp, &agent_sk);
+    let agent_recovery_pk = PublicKey::from_secret_key(&secp, &agent_recovery_sk);
     let signer = Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk));
     let policy_pk = signer.policy_pubkey();
     let recovery_pk = signer.recovery_pubkey();
@@ -154,8 +158,10 @@ async fn setup_harness() -> Harness {
         clock,
         secp,
         agent_sk,
+        agent_recovery_sk,
         recovery_sk,
         agent_pk,
+        agent_recovery_pk,
         policy_pk,
         recovery_pk,
         treasury: Destination("bcrt1qtreasury000000000000000000000000".to_string()),
@@ -213,7 +219,7 @@ fn create_request(h: &Harness, expires_at: i64, idempotency_key: &str) -> proto:
         expires_at,
         session_id: String::new(),
         idempotency_key: idempotency_key.to_string(),
-        agent_recovery_pubkey_hex: h.recovery_pk.to_string(),
+        agent_recovery_pubkey_hex: h.agent_recovery_pk.to_string(),
         server_recovery_pubkey_hex: h.recovery_pk.to_string(),
         recovery_csv_blocks: Some(144),
     }
@@ -281,9 +287,31 @@ async fn grpc_session_binding_roundtrip_and_validation() {
     let err = client.create_session(zero_csv).await.unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
 
+    let mut zero_csv_with_recovery = create_request(&h, 1_700_010_000, "");
+    zero_csv_with_recovery.csv_delay_blocks = 0;
+    zero_csv_with_recovery.recovery_csv_blocks = Some(200);
+    let err = client
+        .create_session(zero_csv_with_recovery)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
     let mut legacy_destination = create_request(&h, 1_700_010_000, "");
     legacy_destination.treasury_destination = h.treasury.0.clone();
     let err = client.create_session(legacy_destination).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let mut missing_agent_recovery = create_request(&h, 1_700_010_000, "");
+    missing_agent_recovery.agent_recovery_pubkey_hex = String::new();
+    let err = client
+        .create_session(missing_agent_recovery)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let mut duplicate_recovery = create_request(&h, 1_700_010_000, "");
+    duplicate_recovery.agent_recovery_pubkey_hex = h.recovery_pk.to_string();
+    let err = client.create_session(duplicate_recovery).await.unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
 
     let created = client
@@ -294,7 +322,7 @@ async fn grpc_session_binding_roundtrip_and_validation() {
     assert_eq!(created.agent_pubkey_hex, h.agent_pk.to_string());
     assert_eq!(
         created.agent_recovery_pubkey_hex,
-        h.recovery_pk.to_string()
+        h.agent_recovery_pk.to_string()
     );
     assert_eq!(
         created.server_recovery_pubkey_hex,
@@ -303,9 +331,13 @@ async fn grpc_session_binding_roundtrip_and_validation() {
     assert_eq!(created.recovery_csv_blocks, 144);
     assert!(!created.treasury_address.is_empty());
     assert!(!created.treasury_internal_key_hex.is_empty());
-    let expected_treasury =
-        vtxorun_core::derive_treasury(h.recovery_pk, h.recovery_pk, 144, bitcoin::Network::Signet)
-            .unwrap();
+    let expected_treasury = vtxorun_core::derive_treasury(
+        h.agent_recovery_pk,
+        h.recovery_pk,
+        144,
+        bitcoin::Network::Signet,
+    )
+    .unwrap();
     assert_eq!(created.treasury_address, expected_treasury.treasury_address);
     assert_eq!(
         created.treasury_internal_key_hex,
