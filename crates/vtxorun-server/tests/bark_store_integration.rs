@@ -202,7 +202,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
                 recovery_pubkey: signer.recovery_pubkey(),
                 csv_delay_blocks: 144,
             },
-            treasury_destination: treasury.clone(),
+            treasury_destination: Destination(String::new()),
             cap_sats: 50_000,
             allowlisted_destinations: vec![payee.clone()],
             expires_at: tip.unix_time + 10_000,

@@ -71,16 +71,16 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
     };
     let lock_hex = lock.canonical_lock_hex();
 
-    let make_session = |expires_at: i64, treasury: &str| CreateSessionCommand {
+    let make_session = |expires_at: i64| CreateSessionCommand {
         policy_lock: lock.clone(),
-        treasury_destination: Destination(treasury.to_string()),
+        treasury_destination: Destination(String::new()),
         cap_sats: 50_000,
         allowlisted_destinations: vec![Destination("tark1-smoke-payee".to_string())],
         expires_at,
     };
 
     let spend_session = manager
-        .create_session(make_session(1_800_000_000, "tark1-smoke-treasury"))
+        .create_session(make_session(1_800_000_000))
         .await
         .unwrap();
     let spend_vtxo = backend.fund_session_vtxo(
@@ -95,7 +95,7 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
         .unwrap();
 
     let recover_session = manager
-        .create_session(make_session(1_700_001_000, "tark1-smoke-treasury"))
+        .create_session(make_session(1_700_001_000))
         .await
         .unwrap();
     let recover_vtxo = backend.fund_session_vtxo(

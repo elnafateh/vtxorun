@@ -348,7 +348,7 @@ impl ControlPlane for ControlPlaneService {
                         recovery_pubkey,
                         csv_delay_blocks: req.csv_delay_blocks,
                     },
-                    treasury_destination: Destination(String::new()),
+                    treasury_destination: Destination(req.treasury_destination),
                     cap_sats: req.cap_sats,
                     allowlisted_destinations: req
                         .allowlisted_destinations
@@ -361,11 +361,7 @@ impl ControlPlane for ControlPlaneService {
                 idempotency_key,
                 agent_recovery_pubkey,
                 server_recovery_pubkey,
-                if req.recovery_csv_blocks == 0 {
-                    None
-                } else {
-                    Some(req.recovery_csv_blocks)
-                },
+                req.recovery_csv_blocks,
             )
             .await
             .map_err(arkgate_status)?;

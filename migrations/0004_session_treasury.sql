@@ -8,3 +8,14 @@ CREATE TABLE IF NOT EXISTS session_treasury (
     treasury_address            TEXT NOT NULL,
     treasury_internal_key_hex   TEXT NOT NULL
 );
+
+-- Backfill legacy sessions with explicit legacy treasury_destination handling.
+INSERT OR IGNORE INTO session_treasury (
+    session_id, agent_recovery_pubkey, server_recovery_pubkey,
+    recovery_csv_blocks, treasury_address, treasury_internal_key_hex
+)
+SELECT
+    session_id, recovery_pubkey, recovery_pubkey,
+    csv_delay_blocks, treasury_destination, ''
+FROM sessions;
+

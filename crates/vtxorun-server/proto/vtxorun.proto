@@ -72,7 +72,7 @@ message CreateSessionRequest {
   string idempotency_key = 10;
   string agent_recovery_pubkey_hex = 11;
   string server_recovery_pubkey_hex = 12;
-  uint32 recovery_csv_blocks = 13;
+  optional uint32 recovery_csv_blocks = 13;
 }
 
 message GetSessionRequest {

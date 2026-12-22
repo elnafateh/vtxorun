@@ -235,7 +235,7 @@ async fn create_session(
                     recovery_pubkey,
                     csv_delay_blocks: req.csv_delay_blocks,
                 },
-                treasury_destination: Destination(String::new()),
+                treasury_destination: Destination(req.treasury_destination),
                 cap_sats: req.cap_sats,
                 allowlisted_destinations: req
                     .allowlisted_destinations

@@ -249,16 +249,51 @@ impl SessionManager {
             }
         }
 
-        let agent_recovery_pubkey =
-            agent_recovery_pubkey.unwrap_or(cmd.policy_lock.recovery_pubkey);
-        let server_recovery_pubkey =
-            server_recovery_pubkey.unwrap_or(cmd.policy_lock.recovery_pubkey);
-        let recovery_csv_blocks = recovery_csv_blocks.unwrap_or(cmd.policy_lock.csv_delay_blocks);
-        if recovery_csv_blocks == 0 {
+        if !cmd.treasury_destination.0.trim().is_empty() {
             return Err(ArkgateError::InvalidRequest(
-                "recovery_csv_blocks must be greater than zero".to_string(),
+                "treasury_destination override is not supported; treasury is derived from recovery keys"
+                    .to_string(),
             ));
         }
+        let server_recovery_pubkey = match (server_recovery_pubkey, self.signer.recovery_pubkey()) {
+            (Some(provided), Some(active)) if provided != active => {
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "server_recovery_pubkey_hex {} does not match active signer recovery_pubkey_hex {}",
+                    provided, active
+                )));
+            }
+            (Some(provided), _) => provided,
+            (None, Some(active)) => active,
+            (None, None) => cmd.policy_lock.recovery_pubkey,
+        };
+        let agent_recovery_pubkey =
+            agent_recovery_pubkey.unwrap_or(cmd.policy_lock.recovery_pubkey);
+        let recovery_csv_blocks = match recovery_csv_blocks {
+            Some(csv) => {
+                if csv == 0 {
+                    return Err(ArkgateError::InvalidRequest(
+                        "recovery_csv_blocks must be greater than zero".to_string(),
+                    ));
+                }
+                if cmd.policy_lock.csv_delay_blocks != 0
+                    && cmd.policy_lock.csv_delay_blocks != csv
+                {
+                    return Err(ArkgateError::InvalidRequest(format!(
+                        "csv_delay_blocks {} conflicts with recovery_csv_blocks {}",
+                        cmd.policy_lock.csv_delay_blocks, csv
+                    )));
+                }
+                csv
+            }
+            None => {
+                if cmd.policy_lock.csv_delay_blocks == 0 {
+                    return Err(ArkgateError::InvalidRequest(
+                        "csv_delay_blocks must be greater than zero".to_string(),
+                    ));
+                }
+                cmd.policy_lock.csv_delay_blocks
+            }
+        };
         cmd.policy_lock.csv_delay_blocks = recovery_csv_blocks;
         let treasury = derive_treasury(
             agent_recovery_pubkey,

@@ -206,7 +206,7 @@ fn create_request(h: &Harness, expires_at: i64, idempotency_key: &str) -> proto:
         agent_pubkey_hex: h.agent_pk.to_string(),
         policy_pubkey_hex: h.policy_pk.to_string(),
         recovery_pubkey_hex: h.recovery_pk.to_string(),
-        treasury_destination: h.treasury.0.clone(),
+        treasury_destination: String::new(),
         csv_delay_blocks: 144,
         cap_sats: 10_000,
         allowlisted_destinations: vec![h.payee.0.clone()],
@@ -215,7 +215,7 @@ fn create_request(h: &Harness, expires_at: i64, idempotency_key: &str) -> proto:
         idempotency_key: idempotency_key.to_string(),
         agent_recovery_pubkey_hex: h.recovery_pk.to_string(),
         server_recovery_pubkey_hex: h.recovery_pk.to_string(),
-        recovery_csv_blocks: 144,
+        recovery_csv_blocks: Some(144),
     }
 }
 
@@ -259,6 +259,31 @@ async fn grpc_session_binding_roundtrip_and_validation() {
     let mut missing = create_request(&h, 1_700_010_000, "");
     missing.agent_pubkey_hex = String::new();
     let err = client.create_session(missing).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let secp = Secp256k1::new();
+    let other_recovery_sk = SecretKey::from_slice(&[0x0b; 32]).unwrap();
+    let other_recovery_pk = PublicKey::from_secret_key(&secp, &other_recovery_sk);
+
+    let mut bad_server_recovery = create_request(&h, 1_700_010_000, "");
+    bad_server_recovery.server_recovery_pubkey_hex = other_recovery_pk.to_string();
+    let err = client.create_session(bad_server_recovery).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let mut conflicting_csv = create_request(&h, 1_700_010_000, "");
+    conflicting_csv.recovery_csv_blocks = Some(200);
+    let err = client.create_session(conflicting_csv).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let mut zero_csv = create_request(&h, 1_700_010_000, "");
+    zero_csv.csv_delay_blocks = 0;
+    zero_csv.recovery_csv_blocks = Some(0);
+    let err = client.create_session(zero_csv).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let mut legacy_destination = create_request(&h, 1_700_010_000, "");
+    legacy_destination.treasury_destination = h.treasury.0.clone();
+    let err = client.create_session(legacy_destination).await.unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
 
     let created = client

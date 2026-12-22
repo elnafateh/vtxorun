@@ -259,6 +259,19 @@ mod tests {
     }
 
     #[test]
+    fn treasury_address_tracks_explicit_network_without_signet_fallback() {
+        let agent = key(0x41);
+        let server = key(0x42);
+        let signet = derive_treasury(agent, server, 144, Network::Signet).unwrap();
+        let regtest = derive_treasury(agent, server, 144, Network::Regtest).unwrap();
+        assert_eq!(signet.treasury_internal_key_hex, regtest.treasury_internal_key_hex);
+        assert_eq!(signet.merkle_root_hex, regtest.merkle_root_hex);
+        assert!(signet.treasury_address.starts_with("tb1p"));
+        assert!(regtest.treasury_address.starts_with("bcrt1p"));
+        assert_ne!(signet.treasury_address, regtest.treasury_address);
+    }
+
+    #[test]
     fn treasury_leaf_scripts_enforce_symmetric_csv_spending_conditions() {
         let agent = key(0x31);
         let server = key(0x32);

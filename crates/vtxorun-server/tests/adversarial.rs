@@ -256,7 +256,7 @@ async fn create_funded_session(
         .manager
         .create_session(CreateSessionCommand {
             policy_lock,
-            treasury_destination: h.treasury.clone(),
+            treasury_destination: Destination(String::new()),
             cap_sats,
             allowlisted_destinations: vec![h.payee_ok.clone()],
             expires_at,
@@ -835,7 +835,7 @@ async fn http_api_create_get_spend_and_close_session() {
         "agent_pubkey_hex": h.agent_pk.to_string(),
         "policy_pubkey_hex": h.policy_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
-        "treasury_destination": h.treasury.0,
+        "treasury_destination": "",
         "csv_delay_blocks": 144,
         "cap_sats": 15_000,
         "allowlisted_destinations": [h.payee_ok.0],
@@ -966,7 +966,7 @@ async fn http_funding_address_and_sync_activate_session() {
                 recovery_pubkey: h.recovery_pk,
                 csv_delay_blocks: 144,
             },
-            treasury_destination: h.treasury.clone(),
+            treasury_destination: Destination(String::new()),
             cap_sats: 15_000,
             allowlisted_destinations: vec![h.payee_ok.clone()],
             expires_at: 1_700_010_000,
@@ -1075,7 +1075,7 @@ async fn http_create_session_rejects_mismatched_policy_pubkey() {
         "agent_pubkey_hex": h.agent_pk.to_string(),
         "policy_pubkey_hex": wrong_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
-        "treasury_destination": h.treasury.0,
+        "treasury_destination": "",
         "csv_delay_blocks": 144,
         "cap_sats": 15_000,
         "allowlisted_destinations": [h.payee_ok.0],
@@ -1210,6 +1210,113 @@ async fn idempotency_keys_are_scoped_per_session() {
 }
 
 #[tokio::test]
+async fn http_create_session_rejects_override_and_csv_conflicts() {
+    let h = setup_harness().await;
+    let app = router(h.manager.clone());
+    let secp = Secp256k1::new();
+    let other_recovery_sk = SecretKey::from_slice(&[0x0b; 32]).unwrap();
+    let other_recovery_pk = PublicKey::from_secret_key(&secp, &other_recovery_sk);
+
+    let base = serde_json::json!({
+        "agent_pubkey_hex": h.agent_pk.to_string(),
+        "policy_pubkey_hex": h.policy_pk.to_string(),
+        "recovery_pubkey_hex": h.recovery_pk.to_string(),
+        "treasury_destination": "",
+        "csv_delay_blocks": 144,
+        "cap_sats": 10_000,
+        "allowlisted_destinations": [h.payee_ok.0],
+        "expires_at": 1_700_010_000
+    });
+
+    // Non-empty legacy treasury_destination override is rejected.
+    let mut body = base.clone();
+    body["treasury_destination"] = serde_json::Value::String(h.treasury.0.clone());
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Provided server recovery key must be pinned to the active signer recovery key.
+    let mut body = base.clone();
+    body["server_recovery_pubkey_hex"] =
+        serde_json::Value::String(other_recovery_pk.to_string());
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Conflicting csv_delay_blocks and recovery_csv_blocks are rejected.
+    let mut body = base.clone();
+    body["recovery_csv_blocks"] = serde_json::json!(200);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Explicit zero recovery_csv_blocks is rejected rather than silently ignored.
+    let mut body = base.clone();
+    body["csv_delay_blocks"] = serde_json::json!(0);
+    body["recovery_csv_blocks"] = serde_json::json!(0);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // recovery_csv_blocks alone is accepted when it is non-zero.
+    let mut body = base;
+    body["csv_delay_blocks"] = serde_json::json!(0);
+    body["recovery_csv_blocks"] = serde_json::json!(200);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn http_create_session_rejects_past_expires_at() {
     let h = setup_harness().await;
     let app = router(h.manager.clone());
@@ -1217,7 +1324,7 @@ async fn http_create_session_rejects_past_expires_at() {
         "agent_pubkey_hex": h.agent_pk.to_string(),
         "policy_pubkey_hex": h.policy_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
-        "treasury_destination": h.treasury.0,
+        "treasury_destination": "",
         "csv_delay_blocks": 144,
         "cap_sats": 15_000,
         "allowlisted_destinations": [h.payee_ok.0],
@@ -1591,7 +1698,7 @@ async fn clock_driven_expiry_recovery_replay_and_conflict() {
         .manager
         .create_session(CreateSessionCommand {
             policy_lock,
-            treasury_destination: h.treasury.clone(),
+            treasury_destination: Destination(String::new()),
             cap_sats: 10_000,
             allowlisted_destinations: vec![h.payee_ok.clone()],
             expires_at: 1_700_005_000,
@@ -1774,7 +1881,7 @@ async fn clock_driven_multi_vtxo_recovery_transitions_states() {
         .manager
         .create_session(CreateSessionCommand {
             policy_lock,
-            treasury_destination: h.treasury.clone(),
+            treasury_destination: Destination(String::new()),
             cap_sats: 30_000,
             allowlisted_destinations: vec![h.payee_ok.clone()],
             expires_at: 1_700_005_000,
@@ -1984,7 +2091,7 @@ async fn http_recovery_observes_sweeping_transition_and_surfaces_metadata() {
     let session = manager
         .create_session(CreateSessionCommand {
             policy_lock,
-            treasury_destination: h.treasury.clone(),
+            treasury_destination: Destination(String::new()),
             cap_sats: 10_000,
             allowlisted_destinations: vec![h.payee_ok.clone()],
             expires_at: 1_700_001_000,
@@ -2086,7 +2193,7 @@ async fn recovery_sweeping_retry_is_scoped_to_the_same_intent() {
     let session = manager
         .create_session(CreateSessionCommand {
             policy_lock,
-            treasury_destination: h.treasury.clone(),
+            treasury_destination: Destination(String::new()),
             cap_sats: 10_000,
             allowlisted_destinations: vec![h.payee_ok.clone()],
             expires_at: 1_700_001_000,
@@ -2251,7 +2358,7 @@ async fn http_session_agent_binding_valid_invalid_and_round_trip() {
         "agent_pubkey_hex": h.agent_pk.to_string(),
         "policy_pubkey_hex": h.policy_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
-        "treasury_destination": h.treasury.0,
+        "treasury_destination": "",
         "csv_delay_blocks": 144,
         "cap_sats": 15_000,
         "allowlisted_destinations": [h.payee_ok.0],
@@ -2602,7 +2709,7 @@ async fn http_treasury_derivation_metadata_and_recovery_role_separation() {
                         "policy_pubkey_hex": h.policy_pk.to_string(),
                         "recovery_pubkey_hex": h.recovery_pk.to_string(),
                         "server_recovery_pubkey_hex": h.recovery_pk.to_string(),
-                        "treasury_destination": h.treasury.0,
+                        "treasury_destination": "",
                         "csv_delay_blocks": 144,
                         "recovery_csv_blocks": 144,
                         "cap_sats": 10_000,
@@ -2789,7 +2896,7 @@ async fn http_session_creation_idempotency_conflict_returns_409() {
         "agent_pubkey_hex": h.agent_pk.to_string(),
         "policy_pubkey_hex": h.policy_pk.to_string(),
         "recovery_pubkey_hex": h.recovery_pk.to_string(),
-        "treasury_destination": h.treasury.0,
+        "treasury_destination": "",
         "csv_delay_blocks": 144,
         "cap_sats": 15_000,
         "allowlisted_destinations": [h.payee_ok.0],

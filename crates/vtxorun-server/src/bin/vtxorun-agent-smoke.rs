@@ -179,7 +179,7 @@ async fn main() -> SmokeResult<()> {
             agent_pubkey_hex: agent_pk.to_string(),
             policy_pubkey_hex: policy_pk.to_string(),
             recovery_pubkey_hex: recovery_pk.to_string(),
-            treasury_destination: "bcrt1q-agent-smoke-treasury".to_string(),
+            treasury_destination: String::new(),
             csv_delay_blocks: 144,
             cap_sats: 50_000,
             allowlisted_destinations: vec!["tark1-agent-smoke-payee".to_string()],
@@ -188,7 +188,7 @@ async fn main() -> SmokeResult<()> {
             idempotency_key: create_key,
             agent_recovery_pubkey_hex: recovery_pk.to_string(),
             server_recovery_pubkey_hex: recovery_pk.to_string(),
-            recovery_csv_blocks: 144,
+            recovery_csv_blocks: Some(144),
         })
         .await?
         .into_inner();

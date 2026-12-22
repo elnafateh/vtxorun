@@ -2,12 +2,11 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use vtxorun_core::{
-    derive_treasury, ArkgateError, DecisionId, DecisionOutcome, Destination, PolicyAction,
-    PolicyDecision, PolicyError, PolicyLock, Session, SessionId, SessionStatus, VtxoId,
-    VtxoRecord, VtxoStatus,
+    ArkgateError, DecisionId, DecisionOutcome, Destination, PolicyAction, PolicyDecision,
+    PolicyError, PolicyLock, Session, SessionId, SessionStatus, VtxoId, VtxoRecord, VtxoStatus,
 };
 use async_trait::async_trait;
-use bitcoin::{Network, OutPoint};
+use bitcoin::OutPoint;
 use rusqlite::{params, Connection, OptionalExtension};
 use secp256k1::PublicKey;
 
@@ -277,15 +276,12 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> Result<Session, ArkgateError> {
                 let agent = agent_recovery_pubkey.unwrap_or(recovery_pubkey);
                 let server = server_recovery_pubkey.unwrap_or(recovery_pubkey);
                 let csv = stored_recovery_csv_blocks.unwrap_or(csv_delay_blocks);
-                let derived = derive_treasury(agent, server, csv, Network::Signet)
-                    .map_err(|e| ArkgateError::Storage(format!("treasury fallback failed: {e}")))?;
                 (
                     agent,
                     server,
                     csv,
-                    stored_treasury_address.unwrap_or(derived.treasury_address),
-                    stored_treasury_internal_key_hex
-                        .unwrap_or(derived.treasury_internal_key_hex),
+                    stored_treasury_address.unwrap_or_else(|| treasury_destination.0.clone()),
+                    stored_treasury_internal_key_hex.unwrap_or_default(),
                 )
             }
         };
@@ -1102,5 +1098,121 @@ impl SessionStore for SqliteStore {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secp256k1::{Secp256k1, SecretKey};
+
+    #[tokio::test]
+    async fn migration_0004_keeps_legacy_destination_without_signet_fallback() {
+        let secp = Secp256k1::new();
+        let agent_pk = secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &SecretKey::from_slice(&[0x01; 32]).unwrap(),
+        );
+        let policy_pk = secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &SecretKey::from_slice(&[0x02; 32]).unwrap(),
+        );
+        let recovery_pk = secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &SecretKey::from_slice(&[0x03; 32]).unwrap(),
+        );
+        let agent_pk_hex = agent_pk.to_string();
+        let policy_pk_hex = policy_pk.to_string();
+        let recovery_pk_hex = recovery_pk.to_string();
+        let policy_lock_hex = PolicyLock {
+            agent_pubkey: agent_pk,
+            policy_pubkey: policy_pk,
+            recovery_pubkey: recovery_pk,
+            csv_delay_blocks: 144,
+        }
+        .canonical_lock_hex();
+
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .with_conn(move |conn| {
+                conn.execute_batch(INIT_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute(
+                    "INSERT INTO sessions (
+                        session_id, status, agent_pubkey, policy_pubkey, recovery_pubkey,
+                        treasury_destination, policy_lock_hex, csv_delay_blocks,
+                        cap_sats, spent_sats, reserved_sats, allowlist_json,
+                        expires_at, created_at, updated_at
+                    ) VALUES (?1, 'ACTIVE', ?2, ?3, ?4, ?5, ?6, 144, 50000, 0, 0, '[]', 2000, 1000, 1000)",
+                    params![
+                        "legacy-session",
+                        agent_pk_hex,
+                        policy_pk_hex,
+                        recovery_pk_hex,
+                        "bc1qlegacytreasury",
+                        policy_lock_hex,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Upgrade an existing pre-0004 database and ensure rerunning migrations is safe.
+        store.migrate().await.unwrap();
+        store.migrate().await.unwrap();
+
+        let loaded = store
+            .get_session(&SessionId("legacy-session".to_string()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.treasury_destination.0, "bc1qlegacytreasury");
+        assert_eq!(loaded.treasury_address, "bc1qlegacytreasury");
+        assert_eq!(loaded.treasury_internal_key_hex, "");
+        assert_eq!(loaded.agent_recovery_pubkey, recovery_pk);
+        assert_eq!(loaded.server_recovery_pubkey, recovery_pk);
+        assert_eq!(loaded.recovery_csv_blocks, 144);
+
+        let treasury_rows: i64 = store
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM session_treasury", [], |row| row.get(0))
+                    .map_err(map_sqlite_err)
+            })
+            .await
+            .unwrap();
+        assert_eq!(treasury_rows, 1);
+
+        let backfilled = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT agent_recovery_pubkey, server_recovery_pubkey,
+                            recovery_csv_blocks, treasury_address, treasury_internal_key_hex
+                     FROM session_treasury WHERE session_id = 'legacy-session'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .map_err(map_sqlite_err)
+            })
+            .await
+            .unwrap();
+        assert_eq!(backfilled.0, recovery_pk.to_string());
+        assert_eq!(backfilled.1, recovery_pk.to_string());
+        assert_eq!(backfilled.2, 144);
+        assert_eq!(backfilled.3, "bc1qlegacytreasury");
+        assert_eq!(backfilled.4, "");
     }
 }
