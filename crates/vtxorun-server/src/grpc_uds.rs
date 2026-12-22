@@ -153,6 +153,8 @@ fn policy_lock_message(policy_lock: &PolicyLock) -> proto::PolicyLockMessage {
 
 fn session_message(session: Session) -> proto::SessionMessage {
     let agent_pubkey_hex = session.agent_pubkey_hex();
+    let agent_recovery_pubkey_hex = session.agent_recovery_pubkey_hex();
+    let server_recovery_pubkey_hex = session.server_recovery_pubkey_hex();
     proto::SessionMessage {
         session_id: session.session_id.0,
         status: session.status.as_str().to_string(),
@@ -170,6 +172,11 @@ fn session_message(session: Session) -> proto::SessionMessage {
         expires_at: session.expires_at,
         created_at: session.created_at,
         updated_at: session.updated_at,
+        agent_recovery_pubkey_hex,
+        server_recovery_pubkey_hex,
+        recovery_csv_blocks: session.recovery_csv_blocks,
+        treasury_address: session.treasury_address,
+        treasury_internal_key_hex: session.treasury_internal_key_hex,
     }
 }
 
@@ -287,10 +294,40 @@ impl ControlPlane for ControlPlaneService {
         let agent_pubkey =
             parse_compressed_pubkey_hex("agent_pubkey_hex", &req.agent_pubkey_hex)
                 .map_err(arkgate_status)?;
+        let agent_recovery_pubkey = if req.agent_recovery_pubkey_hex.trim().is_empty() {
+            None
+        } else {
+            Some(
+                parse_compressed_pubkey_hex(
+                    "agent_recovery_pubkey_hex",
+                    &req.agent_recovery_pubkey_hex,
+                )
+                .map_err(arkgate_status)?,
+            )
+        };
         let policy_pubkey = secp256k1::PublicKey::from_str(&req.policy_pubkey_hex)
             .map_err(|e| Status::invalid_argument(format!("invalid policy_pubkey_hex: {e}")))?;
-        let recovery_pubkey = secp256k1::PublicKey::from_str(&req.recovery_pubkey_hex)
-            .map_err(|e| Status::invalid_argument(format!("invalid recovery_pubkey_hex: {e}")))?;
+        let server_recovery_pubkey = if req.server_recovery_pubkey_hex.trim().is_empty() {
+            None
+        } else {
+            Some(
+                parse_compressed_pubkey_hex(
+                    "server_recovery_pubkey_hex",
+                    &req.server_recovery_pubkey_hex,
+                )
+                .map_err(arkgate_status)?,
+            )
+        };
+        let recovery_pubkey = if req.recovery_pubkey_hex.trim().is_empty() {
+            server_recovery_pubkey.ok_or_else(|| {
+                Status::invalid_argument(
+                    "recovery_pubkey_hex or server_recovery_pubkey_hex is required",
+                )
+            })?
+        } else {
+            secp256k1::PublicKey::from_str(&req.recovery_pubkey_hex)
+                .map_err(|e| Status::invalid_argument(format!("invalid recovery_pubkey_hex: {e}")))?
+        };
         let session_id = if req.session_id.trim().is_empty() {
             None
         } else {
@@ -303,7 +340,7 @@ impl ControlPlane for ControlPlaneService {
         };
         let session = self
             .manager
-            .create_session_idempotent(
+            .create_session_idempotent_with_treasury(
                 CreateSessionCommand {
                     policy_lock: PolicyLock {
                         agent_pubkey,
@@ -311,7 +348,7 @@ impl ControlPlane for ControlPlaneService {
                         recovery_pubkey,
                         csv_delay_blocks: req.csv_delay_blocks,
                     },
-                    treasury_destination: Destination(req.treasury_destination),
+                    treasury_destination: Destination(String::new()),
                     cap_sats: req.cap_sats,
                     allowlisted_destinations: req
                         .allowlisted_destinations
@@ -322,6 +359,13 @@ impl ControlPlane for ControlPlaneService {
                 },
                 session_id,
                 idempotency_key,
+                agent_recovery_pubkey,
+                server_recovery_pubkey,
+                if req.recovery_csv_blocks == 0 {
+                    None
+                } else {
+                    Some(req.recovery_csv_blocks)
+                },
             )
             .await
             .map_err(arkgate_status)?;
@@ -401,11 +445,7 @@ impl ControlPlane for ControlPlaneService {
             .await
             .map_err(arkgate_status)?
             .session;
-        let destination = if req.destination.is_empty() {
-            session.treasury_destination.clone()
-        } else {
-            Destination(req.destination)
-        };
+        let destination = Destination(session.treasury_address.clone());
         let vtxo_id = VtxoId(req.vtxo_id);
         let digest = compute_recovery_intent_digest(
             &session_id,
@@ -415,21 +455,21 @@ impl ControlPlane for ControlPlaneService {
             &req.idempotency_key,
         );
         if let Err(err) = verify_recovery_intent_signature(
-            &session.policy_lock.recovery_pubkey,
+            &session.agent_recovery_pubkey,
             digest,
-            &req.recovery_signature_hex,
+            &req.agent_recovery_signature_hex,
         ) {
-            if session.policy_lock.agent_pubkey != session.policy_lock.recovery_pubkey
+            if session.policy_lock.agent_pubkey != session.agent_recovery_pubkey
                 && verify_secp256k1_signature(
                     &session.policy_lock.agent_pubkey,
                     digest,
-                    &req.recovery_signature_hex,
+                    &req.agent_recovery_signature_hex,
                     "agent_signature_hex",
                 )
                 .is_ok()
             {
                 return Err(Status::invalid_argument(
-                    "agent signature cannot authorize recovery; recovery key signature required",
+                    "agent signature cannot authorize recovery; agent recovery key signature required",
                 ));
             }
             return Err(arkgate_status(err));
@@ -437,10 +477,9 @@ impl ControlPlane for ControlPlaneService {
 
         let auth = self
             .manager
-            .recover_expired_vtxo(
+            .recover_expired_vtxo_bound(
                 &session_id,
                 &vtxo_id,
-                destination,
                 req.fee_sats,
                 req.idempotency_key,
             )

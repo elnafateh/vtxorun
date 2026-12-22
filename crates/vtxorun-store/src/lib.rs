@@ -2,11 +2,12 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use vtxorun_core::{
-    ArkgateError, DecisionId, DecisionOutcome, Destination, PolicyAction, PolicyDecision,
-    PolicyError, PolicyLock, Session, SessionId, SessionStatus, VtxoId, VtxoRecord, VtxoStatus,
+    derive_treasury, ArkgateError, DecisionId, DecisionOutcome, Destination, PolicyAction,
+    PolicyDecision, PolicyError, PolicyLock, Session, SessionId, SessionStatus, VtxoId,
+    VtxoRecord, VtxoStatus,
 };
 use async_trait::async_trait;
-use bitcoin::OutPoint;
+use bitcoin::{Network, OutPoint};
 use rusqlite::{params, Connection, OptionalExtension};
 use secp256k1::PublicKey;
 
@@ -18,6 +19,9 @@ pub const SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL: &str =
 /// Embedded in-flight recovery intent migration SQL.
 pub const RECOVERY_INTENTS_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0003_recovery_intents.sql");
+/// Embedded session treasury metadata migration SQL.
+pub const SESSION_TREASURY_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0004_session_treasury.sql");
 
 /// Atomic reservation returned when reserving a vTXO and session budget for a spend.
 #[derive(Debug, Clone)]
@@ -226,6 +230,66 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> Result<Session, ArkgateError> {
     let allowlisted_destinations: Vec<Destination> = serde_json::from_str(&allowlist_json)
         .map_err(|e| ArkgateError::Storage(format!("invalid allowlist_json: {e}")))?;
 
+    let agent_recovery_pubkey = match row
+        .get::<_, Option<String>>(15)
+        .map_err(map_sqlite_err)?
+    {
+        Some(hex) => Some(
+            PublicKey::from_str(&hex)
+                .map_err(|e| ArkgateError::Storage(format!("invalid agent_recovery_pubkey: {e}")))?,
+        ),
+        None => None,
+    };
+    let server_recovery_pubkey = match row
+        .get::<_, Option<String>>(16)
+        .map_err(map_sqlite_err)?
+    {
+        Some(hex) => Some(
+            PublicKey::from_str(&hex).map_err(|e| {
+                ArkgateError::Storage(format!("invalid server_recovery_pubkey: {e}"))
+            })?,
+        ),
+        None => None,
+    };
+    let stored_recovery_csv_blocks = match row
+        .get::<_, Option<i64>>(17)
+        .map_err(map_sqlite_err)?
+    {
+        Some(value) => Some(i64_to_u32(value, "recovery_csv_blocks")?),
+        None => None,
+    };
+    let stored_treasury_address = row.get::<_, Option<String>>(18).map_err(map_sqlite_err)?;
+    let stored_treasury_internal_key_hex =
+        row.get::<_, Option<String>>(19).map_err(map_sqlite_err)?;
+
+    let (agent_recovery_pubkey, server_recovery_pubkey, recovery_csv_blocks, treasury_address, treasury_internal_key_hex) =
+        match (
+            agent_recovery_pubkey,
+            server_recovery_pubkey,
+            stored_recovery_csv_blocks,
+            stored_treasury_address.clone(),
+            stored_treasury_internal_key_hex.clone(),
+        ) {
+            (Some(agent), Some(server), Some(csv), Some(address), Some(internal)) => {
+                (agent, server, csv, address, internal)
+            }
+            _ => {
+                let agent = agent_recovery_pubkey.unwrap_or(recovery_pubkey);
+                let server = server_recovery_pubkey.unwrap_or(recovery_pubkey);
+                let csv = stored_recovery_csv_blocks.unwrap_or(csv_delay_blocks);
+                let derived = derive_treasury(agent, server, csv, Network::Signet)
+                    .map_err(|e| ArkgateError::Storage(format!("treasury fallback failed: {e}")))?;
+                (
+                    agent,
+                    server,
+                    csv,
+                    stored_treasury_address.unwrap_or(derived.treasury_address),
+                    stored_treasury_internal_key_hex
+                        .unwrap_or(derived.treasury_internal_key_hex),
+                )
+            }
+        };
+
     Ok(Session {
         session_id,
         status,
@@ -235,6 +299,11 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> Result<Session, ArkgateError> {
             recovery_pubkey,
             csv_delay_blocks,
         },
+        agent_recovery_pubkey,
+        server_recovery_pubkey,
+        recovery_csv_blocks,
+        treasury_address,
+        treasury_internal_key_hex,
         treasury_destination,
         cap_sats,
         spent_sats,
@@ -334,12 +403,15 @@ fn row_to_decision(row: &rusqlite::Row<'_>) -> Result<PolicyDecision, ArkgateErr
 fn query_session(conn: &Connection, session_id: &str) -> Result<Option<Session>, ArkgateError> {
     let mut stmt = conn
         .prepare(
-            "SELECT session_id, status, agent_pubkey, policy_pubkey, recovery_pubkey,
-                    treasury_destination, policy_lock_hex, csv_delay_blocks,
-                    cap_sats, spent_sats, reserved_sats, allowlist_json,
-                    expires_at, created_at, updated_at
-             FROM sessions
-             WHERE session_id = ?1",
+            "SELECT s.session_id, s.status, s.agent_pubkey, s.policy_pubkey, s.recovery_pubkey,
+                    s.treasury_destination, s.policy_lock_hex, s.csv_delay_blocks,
+                    s.cap_sats, s.spent_sats, s.reserved_sats, s.allowlist_json,
+                    s.expires_at, s.created_at, s.updated_at,
+                    t.agent_recovery_pubkey, t.server_recovery_pubkey, t.recovery_csv_blocks,
+                    t.treasury_address, t.treasury_internal_key_hex
+             FROM sessions s
+             LEFT JOIN session_treasury t ON t.session_id = s.session_id
+             WHERE s.session_id = ?1",
         )
         .map_err(map_sqlite_err)?;
     let mut rows = stmt.query(params![session_id]).map_err(map_sqlite_err)?;
@@ -435,6 +507,8 @@ impl SessionStore for SqliteStore {
                 .map_err(map_sqlite_err)?;
             conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
                 .map_err(map_sqlite_err)?;
+            conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
+                .map_err(map_sqlite_err)?;
             Ok(())
         })
         .await
@@ -447,6 +521,11 @@ impl SessionStore for SqliteStore {
                 .map_err(map_sqlite_err)?;
             if let Some(existing) = query_session(&tx, &session.session_id.0)? {
                 let same_binding = existing.policy_lock == session.policy_lock
+                    && existing.agent_recovery_pubkey == session.agent_recovery_pubkey
+                    && existing.server_recovery_pubkey == session.server_recovery_pubkey
+                    && existing.recovery_csv_blocks == session.recovery_csv_blocks
+                    && existing.treasury_address == session.treasury_address
+                    && existing.treasury_internal_key_hex == session.treasury_internal_key_hex
                     && existing.treasury_destination == session.treasury_destination
                     && existing.cap_sats == session.cap_sats
                     && existing.allowlisted_destinations == session.allowlisted_destinations
@@ -484,6 +563,21 @@ impl SessionStore for SqliteStore {
                     session.expires_at,
                     session.created_at,
                     session.updated_at,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute(
+                "INSERT INTO session_treasury (
+                    session_id, agent_recovery_pubkey, server_recovery_pubkey,
+                    recovery_csv_blocks, treasury_address, treasury_internal_key_hex
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    session.session_id.0,
+                    session.agent_recovery_pubkey.to_string(),
+                    session.server_recovery_pubkey.to_string(),
+                    i64::from(session.recovery_csv_blocks),
+                    session.treasury_address,
+                    session.treasury_internal_key_hex,
                 ],
             )
             .map_err(map_sqlite_err)?;

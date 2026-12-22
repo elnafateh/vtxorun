@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use bitcoin::OutPoint;
+use bitcoin::{Network, OutPoint};
 use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +71,11 @@ pub trait ArkBackend: Send + Sync {
     async fn chain_tip(&self) -> Result<ChainTip, BackendError>;
 
     async fn estimate_l1_fee_rate(&self) -> Result<u64, BackendError>;
+
+    /// Bitcoin network used for deterministic treasury address derivation.
+    fn network(&self) -> Network {
+        Network::Signet
+    }
 
     /// Returns an Ark receive address for funding wallet vTXOs.
     async fn funding_address(&self) -> Result<String, BackendError> {

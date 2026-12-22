@@ -186,6 +186,9 @@ async fn main() -> SmokeResult<()> {
             expires_at,
             session_id: String::new(),
             idempotency_key: create_key,
+            agent_recovery_pubkey_hex: recovery_pk.to_string(),
+            server_recovery_pubkey_hex: recovery_pk.to_string(),
+            recovery_csv_blocks: 144,
         })
         .await?
         .into_inner();
@@ -375,11 +378,11 @@ async fn main() -> SmokeResult<()> {
         .await?
         .into_inner();
     print_details("GetSession(recover)", &recover_details);
-    let recover_session = recover_details
+    let recovery_session = recover_details
         .session
         .as_ref()
         .ok_or("recover session missing")?;
-    let treasury = recover_session.treasury_destination.clone();
+    let treasury = recovery_session.treasury_address.clone();
     let recover_vtxo = recover_details
         .vtxos
         .iter()
@@ -400,10 +403,9 @@ async fn main() -> SmokeResult<()> {
             .recover(proto::RecoverRequest {
                 session_id: recover_session_id.clone(),
                 vtxo_id: recover_vtxo.vtxo_id.clone(),
-                destination: String::new(),
                 fee_sats: recover_fee,
                 idempotency_key: recover_idem.to_string(),
-                recovery_signature_hex: agent_as_recovery_sig,
+                agent_recovery_signature_hex: agent_as_recovery_sig,
             })
             .await,
         Code::InvalidArgument,
@@ -414,10 +416,9 @@ async fn main() -> SmokeResult<()> {
     let recover_request = proto::RecoverRequest {
         session_id: recover_session_id.clone(),
         vtxo_id: recover_vtxo.vtxo_id.clone(),
-        destination: String::new(),
         fee_sats: recover_fee,
         idempotency_key: recover_idem.to_string(),
-        recovery_signature_hex: recover_sig,
+        agent_recovery_signature_hex: recover_sig,
     };
     let recovery = client.recover(recover_request.clone()).await?.into_inner();
     print_recovery("Recover(positive)", &recovery);
@@ -446,10 +447,9 @@ async fn main() -> SmokeResult<()> {
             .recover(proto::RecoverRequest {
                 session_id: recover_session_id.clone(),
                 vtxo_id: recover_vtxo.vtxo_id.clone(),
-                destination: String::new(),
                 fee_sats: recover_fee - 100,
                 idempotency_key: recover_idem.to_string(),
-                recovery_signature_hex: conflict_recover_sig,
+                agent_recovery_signature_hex: conflict_recover_sig,
             })
             .await,
         Code::Aborted,

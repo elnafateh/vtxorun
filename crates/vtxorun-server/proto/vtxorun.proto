@@ -29,6 +29,11 @@ message SessionMessage {
   int64 expires_at = 10;
   int64 created_at = 11;
   int64 updated_at = 12;
+  string agent_recovery_pubkey_hex = 13;
+  string server_recovery_pubkey_hex = 14;
+  uint32 recovery_csv_blocks = 15;
+  string treasury_address = 16;
+  string treasury_internal_key_hex = 17;
 }
 
 message VtxoMessage {
@@ -65,6 +70,9 @@ message CreateSessionRequest {
   int64 expires_at = 8;
   string session_id = 9;
   string idempotency_key = 10;
+  string agent_recovery_pubkey_hex = 11;
+  string server_recovery_pubkey_hex = 12;
+  uint32 recovery_csv_blocks = 13;
 }
 
 message GetSessionRequest {
@@ -122,10 +130,10 @@ message SpendResponse {
 message RecoverRequest {
   string session_id = 1;
   string vtxo_id = 2;
-  string destination = 3;
+  reserved 3;
   uint64 fee_sats = 4;
   string idempotency_key = 5;
-  string recovery_signature_hex = 6;
+  string agent_recovery_signature_hex = 6;
 }
 
 message RecoveryResponse {

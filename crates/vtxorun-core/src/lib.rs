@@ -5,6 +5,7 @@ pub mod error;
 pub mod in_process_signer;
 pub mod mock_backend;
 pub mod signer;
+pub mod treasury;
 pub mod types;
 
 pub use backend::{
@@ -27,6 +28,10 @@ pub use signer::{
     ForfeitTxSpec, PolicySigner, RecoverySweepSignature, ReplacementRoundProof,
     RoundTreeCosignature, RoundTreeLeaf, SignArkoorSpendRequest, SignForfeitTxRequest,
     SignRecoverySweepRequest,
+};
+pub use treasury::{
+    derive_treasury, derive_treasury_address, recovery_leaf_script, TreasuryDerivation,
+    TreasuryError,
 };
 pub use types::{
     DecisionId, DecisionOutcome, Destination, ExitFloorPolicy, PolicyAction, PolicyDecision,

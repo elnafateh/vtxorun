@@ -4,7 +4,7 @@ use std::str::FromStr;
 use bitcoin::OutPoint;
 use secp256k1::PublicKey;
 use serde::ser::SerializeStruct;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -198,11 +198,16 @@ impl FromStr for SessionStatus {
 }
 
 /// Agent payment session with cumulative spending bounds, TTL, allowlist, and policy keys.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub session_id: SessionId,
     pub status: SessionStatus,
     pub policy_lock: PolicyLock,
+    pub agent_recovery_pubkey: PublicKey,
+    pub server_recovery_pubkey: PublicKey,
+    pub recovery_csv_blocks: u32,
+    pub treasury_address: String,
+    pub treasury_internal_key_hex: String,
     pub treasury_destination: Destination,
     pub cap_sats: u64,
     pub spent_sats: u64,
@@ -218,11 +223,22 @@ impl Serialize for Session {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("Session", 12)?;
+        let mut state = serializer.serialize_struct("Session", 17)?;
         state.serialize_field("session_id", &self.session_id)?;
         state.serialize_field("status", &self.status)?;
         state.serialize_field("policy_lock", &self.policy_lock)?;
         state.serialize_field("agent_pubkey_hex", &self.agent_pubkey_hex())?;
+        state.serialize_field(
+            "agent_recovery_pubkey_hex",
+            &self.agent_recovery_pubkey.to_string(),
+        )?;
+        state.serialize_field(
+            "server_recovery_pubkey_hex",
+            &self.server_recovery_pubkey.to_string(),
+        )?;
+        state.serialize_field("recovery_csv_blocks", &self.recovery_csv_blocks)?;
+        state.serialize_field("treasury_address", &self.treasury_address)?;
+        state.serialize_field("treasury_internal_key_hex", &self.treasury_internal_key_hex)?;
         state.serialize_field("treasury_destination", &self.treasury_destination)?;
         state.serialize_field("cap_sats", &self.cap_sats)?;
         state.serialize_field("spent_sats", &self.spent_sats)?;
@@ -235,9 +251,89 @@ impl Serialize for Session {
     }
 }
 
+impl<'de> Deserialize<'de> for Session {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct SessionWire {
+            session_id: SessionId,
+            status: SessionStatus,
+            policy_lock: PolicyLock,
+            treasury_destination: Destination,
+            cap_sats: u64,
+            spent_sats: u64,
+            reserved_sats: u64,
+            allowlisted_destinations: Vec<Destination>,
+            expires_at: i64,
+            created_at: i64,
+            updated_at: i64,
+            #[serde(default)]
+            agent_recovery_pubkey_hex: Option<String>,
+            #[serde(default)]
+            server_recovery_pubkey_hex: Option<String>,
+            #[serde(default)]
+            recovery_csv_blocks: Option<u32>,
+            #[serde(default)]
+            treasury_address: Option<String>,
+            #[serde(default)]
+            treasury_internal_key_hex: Option<String>,
+        }
+
+        let wire = SessionWire::deserialize(deserializer)?;
+        let agent_recovery_pubkey = match wire.agent_recovery_pubkey_hex {
+            Some(value) => PublicKey::from_str(&value).map_err(serde::de::Error::custom)?,
+            None => wire.policy_lock.recovery_pubkey,
+        };
+        let server_recovery_pubkey = match wire.server_recovery_pubkey_hex {
+            Some(value) => PublicKey::from_str(&value).map_err(serde::de::Error::custom)?,
+            None => wire.policy_lock.recovery_pubkey,
+        };
+        let recovery_csv_blocks = wire
+            .recovery_csv_blocks
+            .unwrap_or(wire.policy_lock.csv_delay_blocks);
+        let derived = crate::treasury::derive_treasury(
+            agent_recovery_pubkey,
+            server_recovery_pubkey,
+            recovery_csv_blocks,
+            bitcoin::Network::Signet,
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(Session {
+            session_id: wire.session_id,
+            status: wire.status,
+            policy_lock: wire.policy_lock,
+            agent_recovery_pubkey,
+            server_recovery_pubkey,
+            recovery_csv_blocks,
+            treasury_address: wire.treasury_address.unwrap_or(derived.treasury_address),
+            treasury_internal_key_hex: wire
+                .treasury_internal_key_hex
+                .unwrap_or(derived.treasury_internal_key_hex),
+            treasury_destination: wire.treasury_destination,
+            cap_sats: wire.cap_sats,
+            spent_sats: wire.spent_sats,
+            reserved_sats: wire.reserved_sats,
+            allowlisted_destinations: wire.allowlisted_destinations,
+            expires_at: wire.expires_at,
+            created_at: wire.created_at,
+            updated_at: wire.updated_at,
+        })
+    }
+}
+
 impl Session {
     pub fn agent_pubkey_hex(&self) -> String {
         self.policy_lock.agent_pubkey.to_string()
+    }
+
+    pub fn agent_recovery_pubkey_hex(&self) -> String {
+        self.agent_recovery_pubkey.to_string()
+    }
+
+    pub fn server_recovery_pubkey_hex(&self) -> String {
+        self.server_recovery_pubkey.to_string()
     }
 
     pub fn remaining_cap_sats(&self) -> u64 {

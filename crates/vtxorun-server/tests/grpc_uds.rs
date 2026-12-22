@@ -213,6 +213,9 @@ fn create_request(h: &Harness, expires_at: i64, idempotency_key: &str) -> proto:
         expires_at,
         session_id: String::new(),
         idempotency_key: idempotency_key.to_string(),
+        agent_recovery_pubkey_hex: h.recovery_pk.to_string(),
+        server_recovery_pubkey_hex: h.recovery_pk.to_string(),
+        recovery_csv_blocks: 144,
     }
 }
 
@@ -264,6 +267,25 @@ async fn grpc_session_binding_roundtrip_and_validation() {
         .unwrap()
         .into_inner();
     assert_eq!(created.agent_pubkey_hex, h.agent_pk.to_string());
+    assert_eq!(
+        created.agent_recovery_pubkey_hex,
+        h.recovery_pk.to_string()
+    );
+    assert_eq!(
+        created.server_recovery_pubkey_hex,
+        h.recovery_pk.to_string()
+    );
+    assert_eq!(created.recovery_csv_blocks, 144);
+    assert!(!created.treasury_address.is_empty());
+    assert!(!created.treasury_internal_key_hex.is_empty());
+    let expected_treasury =
+        vtxorun_core::derive_treasury(h.recovery_pk, h.recovery_pk, 144, bitcoin::Network::Signet)
+            .unwrap();
+    assert_eq!(created.treasury_address, expected_treasury.treasury_address);
+    assert_eq!(
+        created.treasury_internal_key_hex,
+        expected_treasury.treasury_internal_key_hex
+    );
     let details = client
         .get_session(proto::GetSessionRequest {
             session_id: created.session_id.clone(),
@@ -273,6 +295,7 @@ async fn grpc_session_binding_roundtrip_and_validation() {
         .into_inner();
     let session = details.session.unwrap();
     assert_eq!(session.agent_pubkey_hex, h.agent_pk.to_string());
+    assert_eq!(session.treasury_address, expected_treasury.treasury_address);
     assert_eq!(details.recovery_status, "NONE");
     assert!(details.sweep_txid.is_none());
     assert!(!details.exit_maturing);
@@ -490,6 +513,7 @@ async fn grpc_recovery_sweeping_retry_conflict_replay_and_eligibility() {
         .unwrap()
         .into_inner();
     let session_id = session.session_id;
+    let treasury = Destination(session.treasury_address.clone());
     let lock_hex = h.policy_lock(144).canonical_lock_hex();
     let discovered = h.backend.fund_session_vtxo(
         SessionId(session_id.clone()),
@@ -504,15 +528,14 @@ async fn grpc_recovery_sweeping_retry_conflict_replay_and_eligibility() {
     let vtxo_id = details.vtxos[0].vtxo_id.0.clone();
 
     // Recovery before expiry is rejected.
-    let early_sig = h.sign_recovery(&session_id, &vtxo_id, &h.treasury, 500, "grpc-early");
+    let early_sig = h.sign_recovery(&session_id, &vtxo_id, &treasury, 500, "grpc-early");
     let early = client
         .recover(proto::RecoverRequest {
             session_id: session_id.clone(),
             vtxo_id: vtxo_id.clone(),
-            destination: String::new(),
             fee_sats: 500,
             idempotency_key: "grpc-early".to_string(),
-            recovery_signature_hex: early_sig,
+            agent_recovery_signature_hex: early_sig,
         })
         .await
         .unwrap_err();
@@ -520,14 +543,33 @@ async fn grpc_recovery_sweeping_retry_conflict_replay_and_eligibility() {
 
     h.advance(144, 56_400);
 
-    let original_sig = h.sign_recovery(&session_id, &vtxo_id, &h.treasury, 500, "grpc-recover-1");
+    let agent_recovery_digest = compute_recovery_intent_digest(
+        &SessionId(session_id.clone()),
+        &vtxorun_core::VtxoId(vtxo_id.clone()),
+        &treasury,
+        500,
+        "grpc-agent-recovery",
+    );
+    let agent_as_recovery_sig = h.sign_digest(&h.agent_sk, agent_recovery_digest);
+    let agent_attempt = client
+        .recover(proto::RecoverRequest {
+            session_id: session_id.clone(),
+            vtxo_id: vtxo_id.clone(),
+            fee_sats: 500,
+            idempotency_key: "grpc-agent-recovery".to_string(),
+            agent_recovery_signature_hex: agent_as_recovery_sig,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(agent_attempt.code(), Code::InvalidArgument);
+
+    let original_sig = h.sign_recovery(&session_id, &vtxo_id, &treasury, 500, "grpc-recover-1");
     let original_req = proto::RecoverRequest {
         session_id: session_id.clone(),
         vtxo_id: vtxo_id.clone(),
-        destination: String::new(),
         fee_sats: 500,
         idempotency_key: "grpc-recover-1".to_string(),
-        recovery_signature_hex: original_sig,
+        agent_recovery_signature_hex: original_sig,
     };
     let failed = client.recover(original_req.clone()).await.unwrap_err();
     assert_eq!(failed.code(), Code::Internal);
@@ -543,30 +585,28 @@ async fn grpc_recovery_sweeping_retry_conflict_replay_and_eligibility() {
     assert_eq!(stuck.recovery_status, "SWEEPING");
     assert!(stuck.exit_maturing);
 
-    let different_sig = h.sign_recovery(&session_id, &vtxo_id, &h.treasury, 500, "grpc-recover-2");
+    let different_sig = h.sign_recovery(&session_id, &vtxo_id, &treasury, 500, "grpc-recover-2");
     let different = client
         .recover(proto::RecoverRequest {
             session_id: session_id.clone(),
             vtxo_id: vtxo_id.clone(),
-            destination: String::new(),
             fee_sats: 500,
             idempotency_key: "grpc-recover-2".to_string(),
-            recovery_signature_hex: different_sig,
+            agent_recovery_signature_hex: different_sig,
         })
         .await
         .unwrap_err();
     assert_eq!(different.code(), Code::Aborted);
 
     let conflicting_sig =
-        h.sign_recovery(&session_id, &vtxo_id, &h.treasury, 400, "grpc-recover-1");
+        h.sign_recovery(&session_id, &vtxo_id, &treasury, 400, "grpc-recover-1");
     let conflicting = client
         .recover(proto::RecoverRequest {
             session_id: session_id.clone(),
             vtxo_id: vtxo_id.clone(),
-            destination: String::new(),
             fee_sats: 400,
             idempotency_key: "grpc-recover-1".to_string(),
-            recovery_signature_hex: conflicting_sig,
+            agent_recovery_signature_hex: conflicting_sig,
         })
         .await
         .unwrap_err();

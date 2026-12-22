@@ -926,6 +926,10 @@ impl ArkBackend for BarkBackend {
         checked_fee_rate_sat_vb(rates.regular.to_sat_per_kwu())
     }
 
+    fn network(&self) -> Network {
+        self.network
+    }
+
     async fn funding_address(&self) -> Result<String, BackendError> {
         BarkBackend::funding_address(self).await
     }
@@ -1298,6 +1302,18 @@ mod tests {
             session_id: session_id.clone(),
             status: SessionStatus::ExpiredRecovery,
             policy_lock,
+            agent_recovery_pubkey: recovery_pk,
+            server_recovery_pubkey: recovery_pk,
+            recovery_csv_blocks: 144,
+            treasury_address: destination_str.clone(),
+            treasury_internal_key_hex: crate::treasury::derive_treasury(
+                recovery_pk,
+                recovery_pk,
+                144,
+                Network::Regtest,
+            )
+            .unwrap()
+            .treasury_internal_key_hex,
             treasury_destination: Destination(destination_str.clone()),
             cap_sats: 50_000,
             spent_sats: 0,

@@ -3,12 +3,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vtxorun_core::{
-    compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, ArkBackend,
-    ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, DecisionId, DecisionOutcome,
-    Destination, DiscoveredVtxo, ExitFloorPolicy, PolicyAction, PolicyDecision, PolicyError,
-    PolicyLock, PolicySigner, RecoverySweepSubmission, Session, SessionId, SessionStatus,
-    SignArkoorSpendRequest, SignRecoverySweepRequest, VtxoId, VtxoRecord, VtxoStatus,
+    compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, derive_treasury,
+    ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, DecisionId,
+    DecisionOutcome, Destination, DiscoveredVtxo, ExitFloorPolicy, PolicyAction, PolicyDecision,
+    PolicyError, PolicyLock, PolicySigner, RecoverySweepSubmission, Session, SessionId,
+    SessionStatus, SignArkoorSpendRequest, SignRecoverySweepRequest, VtxoId, VtxoRecord,
+    VtxoStatus,
 };
+use secp256k1::PublicKey;
 use vtxorun_store::{ReserveOutcome, SessionStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -200,7 +202,8 @@ impl SessionManager {
     }
 
     pub async fn create_session(&self, cmd: CreateSessionCommand) -> Result<Session, ArkgateError> {
-        self.create_session_idempotent(cmd, None, None).await
+        self.create_session_idempotent_with_treasury(cmd, None, None, None, None, None)
+            .await
     }
 
     /// Creates a session, optionally deduplicating retries by client session id or idempotency key.
@@ -209,6 +212,27 @@ impl SessionManager {
         cmd: CreateSessionCommand,
         requested_session_id: Option<SessionId>,
         idempotency_key: Option<String>,
+    ) -> Result<Session, ArkgateError> {
+        self.create_session_idempotent_with_treasury(
+            cmd,
+            requested_session_id,
+            idempotency_key,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a session with explicit recovery keys and CSV binding for treasury derivation.
+    pub async fn create_session_idempotent_with_treasury(
+        &self,
+        mut cmd: CreateSessionCommand,
+        requested_session_id: Option<SessionId>,
+        idempotency_key: Option<String>,
+        agent_recovery_pubkey: Option<PublicKey>,
+        server_recovery_pubkey: Option<PublicKey>,
+        recovery_csv_blocks: Option<u32>,
     ) -> Result<Session, ArkgateError> {
         if let Some(key) = &idempotency_key {
             if key.trim().is_empty() {
@@ -225,6 +249,26 @@ impl SessionManager {
             }
         }
 
+        let agent_recovery_pubkey =
+            agent_recovery_pubkey.unwrap_or(cmd.policy_lock.recovery_pubkey);
+        let server_recovery_pubkey =
+            server_recovery_pubkey.unwrap_or(cmd.policy_lock.recovery_pubkey);
+        let recovery_csv_blocks = recovery_csv_blocks.unwrap_or(cmd.policy_lock.csv_delay_blocks);
+        if recovery_csv_blocks == 0 {
+            return Err(ArkgateError::InvalidRequest(
+                "recovery_csv_blocks must be greater than zero".to_string(),
+            ));
+        }
+        cmd.policy_lock.csv_delay_blocks = recovery_csv_blocks;
+        let treasury = derive_treasury(
+            agent_recovery_pubkey,
+            server_recovery_pubkey,
+            recovery_csv_blocks,
+            self.backend.network(),
+        )
+        .map_err(|err| ArkgateError::InvalidRequest(format!("treasury derivation failed: {err}")))?;
+        let treasury_destination = Destination(treasury.treasury_address.clone());
+
         let dedupe = requested_session_id.is_some() || idempotency_key.is_some();
         let target_session_id = if let Some(session_id) = requested_session_id {
             session_id
@@ -236,7 +280,15 @@ impl SessionManager {
 
         if dedupe {
             if let Some(existing) = self.store.get_session(&target_session_id).await? {
-                if !session_matches_create_command(&existing, &cmd) {
+                if !session_matches_create_command(
+                    &existing,
+                    &cmd,
+                    agent_recovery_pubkey,
+                    server_recovery_pubkey,
+                    recovery_csv_blocks,
+                    &treasury.treasury_address,
+                    &treasury.treasury_internal_key_hex,
+                ) {
                     return Err(ArkgateError::IdempotencyConflict(target_session_id.0));
                 }
                 return Ok(existing);
@@ -260,12 +312,6 @@ impl SessionManager {
             }
         }
 
-        if cmd.policy_lock.csv_delay_blocks == 0 {
-            return Err(ArkgateError::InvalidRequest(
-                "csv_delay_blocks must be greater than zero".to_string(),
-            ));
-        }
-
         let _ = self.backend.chain_tip().await?;
         let now = self.clock.now_unix_secs();
         if cmd.expires_at <= now {
@@ -278,7 +324,12 @@ impl SessionManager {
             session_id: target_session_id,
             status: SessionStatus::PendingFunding,
             policy_lock: cmd.policy_lock,
-            treasury_destination: cmd.treasury_destination,
+            agent_recovery_pubkey,
+            server_recovery_pubkey,
+            recovery_csv_blocks,
+            treasury_address: treasury.treasury_address,
+            treasury_internal_key_hex: treasury.treasury_internal_key_hex,
+            treasury_destination,
             cap_sats: cmd.cap_sats,
             spent_sats: 0,
             reserved_sats: 0,
@@ -740,7 +791,19 @@ impl SessionManager {
         &self,
         session_id: &SessionId,
         vtxo_id: &VtxoId,
-        sweep_destination: Destination,
+        _sweep_destination: Destination,
+        sweep_fee_sats: u64,
+        idempotency_key: String,
+    ) -> Result<RecoverySweepAuthorization, ArkgateError> {
+        self.recover_expired_vtxo_bound(session_id, vtxo_id, sweep_fee_sats, idempotency_key)
+            .await
+    }
+
+    /// Recovery sweep bound strictly to the session's derived treasury address.
+    pub async fn recover_expired_vtxo_bound(
+        &self,
+        session_id: &SessionId,
+        vtxo_id: &VtxoId,
         sweep_fee_sats: u64,
         idempotency_key: String,
     ) -> Result<RecoverySweepAuthorization, ArkgateError> {
@@ -750,6 +813,12 @@ impl SessionManager {
             ));
         }
 
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        let sweep_destination = Destination(session.treasury_address.clone());
         let request_hash = compute_recovery_request_hash(
             session_id,
             vtxo_id,
@@ -790,11 +859,6 @@ impl SessionManager {
             };
         }
 
-        let session = self
-            .store
-            .get_session(session_id)
-            .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
         if let Some(active_recovery_pubkey) = self.signer.recovery_pubkey() {
             if session.policy_lock.recovery_pubkey != active_recovery_pubkey {
                 return Err(ArkgateError::InvalidRequest(format!(
@@ -901,9 +965,21 @@ impl SessionManager {
     }
 }
 
-fn session_matches_create_command(session: &Session, cmd: &CreateSessionCommand) -> bool {
+fn session_matches_create_command(
+    session: &Session,
+    cmd: &CreateSessionCommand,
+    agent_recovery_pubkey: PublicKey,
+    server_recovery_pubkey: PublicKey,
+    recovery_csv_blocks: u32,
+    treasury_address: &str,
+    treasury_internal_key_hex: &str,
+) -> bool {
     session.policy_lock == cmd.policy_lock
-        && session.treasury_destination == cmd.treasury_destination
+        && session.agent_recovery_pubkey == agent_recovery_pubkey
+        && session.server_recovery_pubkey == server_recovery_pubkey
+        && session.recovery_csv_blocks == recovery_csv_blocks
+        && session.treasury_address == treasury_address
+        && session.treasury_internal_key_hex == treasury_internal_key_hex
         && session.cap_sats == cmd.cap_sats
         && session.allowlisted_destinations == cmd.allowlisted_destinations
         && session.expires_at == cmd.expires_at

@@ -38,10 +38,18 @@ pub use manager::{
 pub struct CreateSessionRequest {
     #[serde(default)]
     pub agent_pubkey_hex: String,
+    #[serde(default)]
+    pub agent_recovery_pubkey_hex: String,
     pub policy_pubkey_hex: String,
+    #[serde(default)]
     pub recovery_pubkey_hex: String,
+    #[serde(default)]
+    pub server_recovery_pubkey_hex: String,
+    #[serde(default)]
     pub treasury_destination: String,
     pub csv_delay_blocks: u32,
+    #[serde(default)]
+    pub recovery_csv_blocks: Option<u32>,
     pub cap_sats: u64,
     pub allowlisted_destinations: Vec<String>,
     pub expires_at: i64,
@@ -79,17 +87,16 @@ pub struct CloseSessionRequest {
 pub struct RecoverSessionRequest {
     pub vtxo_id: String,
     #[serde(default)]
-    pub destination: Option<String>,
-    #[serde(default)]
     pub fee_sats: u64,
     pub idempotency_key: String,
     #[serde(
         default,
+        alias = "recovery_signature_hex",
         alias = "recovery_signature",
         alias = "signature_hex",
         alias = "signature"
     )]
-    pub recovery_signature_hex: String,
+    pub agent_recovery_signature_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,10 +191,34 @@ async fn create_session(
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<vtxorun_core::Session>), ApiError> {
     let agent_pubkey = parse_compressed_pubkey_hex("agent_pubkey_hex", &req.agent_pubkey_hex)?;
+    let agent_recovery_pubkey = if req.agent_recovery_pubkey_hex.trim().is_empty() {
+        None
+    } else {
+        Some(parse_compressed_pubkey_hex(
+            "agent_recovery_pubkey_hex",
+            &req.agent_recovery_pubkey_hex,
+        )?)
+    };
     let policy_pubkey = PublicKey::from_str(&req.policy_pubkey_hex)
         .map_err(|e| ArkgateError::InvalidRequest(format!("invalid policy_pubkey_hex: {e}")))?;
-    let recovery_pubkey = PublicKey::from_str(&req.recovery_pubkey_hex)
-        .map_err(|e| ArkgateError::InvalidRequest(format!("invalid recovery_pubkey_hex: {e}")))?;
+    let server_recovery_pubkey = if req.server_recovery_pubkey_hex.trim().is_empty() {
+        None
+    } else {
+        Some(parse_compressed_pubkey_hex(
+            "server_recovery_pubkey_hex",
+            &req.server_recovery_pubkey_hex,
+        )?)
+    };
+    let recovery_pubkey = if req.recovery_pubkey_hex.trim().is_empty() {
+        server_recovery_pubkey.ok_or_else(|| {
+            ArkgateError::InvalidRequest(
+                "recovery_pubkey_hex or server_recovery_pubkey_hex is required".to_string(),
+            )
+        })?
+    } else {
+        PublicKey::from_str(&req.recovery_pubkey_hex)
+            .map_err(|e| ArkgateError::InvalidRequest(format!("invalid recovery_pubkey_hex: {e}")))?
+    };
     let idempotency_key = req.idempotency_key.or_else(|| {
         headers
             .get("idempotency-key")
@@ -196,7 +227,7 @@ async fn create_session(
     });
 
     let session = mgr
-        .create_session_idempotent(
+        .create_session_idempotent_with_treasury(
             CreateSessionCommand {
                 policy_lock: PolicyLock {
                     agent_pubkey,
@@ -204,7 +235,7 @@ async fn create_session(
                     recovery_pubkey,
                     csv_delay_blocks: req.csv_delay_blocks,
                 },
-                treasury_destination: Destination(req.treasury_destination),
+                treasury_destination: Destination(String::new()),
                 cap_sats: req.cap_sats,
                 allowlisted_destinations: req
                     .allowlisted_destinations
@@ -215,6 +246,9 @@ async fn create_session(
             },
             req.session_id.map(SessionId),
             idempotency_key,
+            agent_recovery_pubkey,
+            server_recovery_pubkey,
+            req.recovery_csv_blocks,
         )
         .await?;
 
@@ -378,10 +412,7 @@ async fn recover_session(
 ) -> Result<Json<RecoverySweepAuthorization>, ApiError> {
     let session_id = SessionId(session_id);
     let session = mgr.get_session(&session_id).await?.session;
-    let sweep_destination = match req.destination {
-        Some(destination) => Destination(destination),
-        None => session.treasury_destination.clone(),
-    };
+    let sweep_destination = Destination(session.treasury_address.clone());
     let vtxo_id = VtxoId(req.vtxo_id);
     let digest = compute_recovery_intent_digest(
         &session_id,
@@ -391,21 +422,21 @@ async fn recover_session(
         &req.idempotency_key,
     );
     if let Err(err) = verify_recovery_intent_signature(
-        &session.policy_lock.recovery_pubkey,
+        &session.agent_recovery_pubkey,
         digest,
-        &req.recovery_signature_hex,
+        &req.agent_recovery_signature_hex,
     ) {
-        if session.policy_lock.agent_pubkey != session.policy_lock.recovery_pubkey
+        if session.policy_lock.agent_pubkey != session.agent_recovery_pubkey
             && verify_secp256k1_signature(
                 &session.policy_lock.agent_pubkey,
                 digest,
-                &req.recovery_signature_hex,
+                &req.agent_recovery_signature_hex,
                 "agent_signature_hex",
             )
             .is_ok()
         {
             return Err(ArkgateError::InvalidRequest(
-                "agent signature cannot authorize recovery; recovery key signature required"
+                "agent signature cannot authorize recovery; agent recovery key signature required"
                     .to_string(),
             )
             .into());
@@ -413,10 +444,9 @@ async fn recover_session(
         return Err(err.into());
     }
     let auth = mgr
-        .recover_expired_vtxo(
+        .recover_expired_vtxo_bound(
             &session_id,
             &vtxo_id,
-            sweep_destination,
             req.fee_sats,
             req.idempotency_key,
         )
