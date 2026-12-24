@@ -39,6 +39,8 @@ pub struct SignArkoorSpendRequest {
     pub exit_floor_policy: ExitFloorPolicy,
     pub l1_fee_rate_sat_vb: u64,
     pub current_time: i64,
+    #[serde(default)]
+    pub allow_dust_change: bool,
 }
 
 /// Policy signer response for an approved arkoor spend.
@@ -144,6 +146,7 @@ pub fn compute_spend_intent_digest(
     fee_sats: u64,
     idempotency_key: &str,
     explicit_outputs: Option<&[ArkOutputSpec]>,
+    allow_dust_change: bool,
 ) -> [u8; 32] {
     fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
         hasher.update((bytes.len() as u64).to_be_bytes());
@@ -156,6 +159,7 @@ pub fn compute_spend_intent_digest(
     hash_bytes(&mut hasher, destination.0.as_bytes());
     hasher.update(amount_sats.to_be_bytes());
     hasher.update(fee_sats.to_be_bytes());
+    hasher.update([u8::from(allow_dust_change)]);
     hash_bytes(&mut hasher, idempotency_key.as_bytes());
     match explicit_outputs {
         None => hasher.update([0u8]),
@@ -188,6 +192,7 @@ pub fn compute_spend_intent_digest_hex(
     fee_sats: u64,
     idempotency_key: &str,
     explicit_outputs: Option<&[ArkOutputSpec]>,
+    allow_dust_change: bool,
 ) -> String {
     bytes_to_hex(&compute_spend_intent_digest(
         session_id,
@@ -196,6 +201,7 @@ pub fn compute_spend_intent_digest_hex(
         fee_sats,
         idempotency_key,
         explicit_outputs,
+        allow_dust_change,
     ))
 }
 

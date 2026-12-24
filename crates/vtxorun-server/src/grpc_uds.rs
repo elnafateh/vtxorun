@@ -190,10 +190,26 @@ fn vtxo_message(vtxo: VtxoRecord) -> proto::VtxoMessage {
         policy_lock_hex: vtxo.policy_lock_hex,
         anchor_height: vtxo.anchor_height,
         expiry_height: vtxo.expiry_height,
+        exit_depth: vtxo.exit_depth.into(),
         reserved_by_decision_id: vtxo.reserved_by_decision_id.map(|id| id.0),
         spent_by_txid: vtxo.spent_by_txid,
         created_at: vtxo.created_at,
         updated_at: vtxo.updated_at,
+    }
+}
+
+fn unassigned_funding_message(late: vtxorun_core::UnassignedFunding) -> proto::UnassignedFundingMessage {
+    proto::UnassignedFundingMessage {
+        outpoint: late.outpoint.to_string(),
+        session_id: late.session_id.0,
+        address: late.address,
+        user_pubkey_hex: late.user_pubkey.to_string(),
+        amount_sats: late.amount_sats,
+        anchor_height: late.anchor_height,
+        expiry_height: late.expiry_height,
+        exit_depth: late.exit_depth.into(),
+        reason: late.reason,
+        discovered_at: late.discovered_at,
     }
 }
 
@@ -204,6 +220,12 @@ fn session_details_message(details: SessionDetails) -> proto::SessionDetailsMess
         recovery_status: details.recovery_status,
         sweep_txid: details.sweep_txid,
         exit_maturing: details.exit_maturing,
+        funding_address: details.funding_address.unwrap_or_default(),
+        late_vtxos: details
+            .late_vtxos
+            .into_iter()
+            .map(unassigned_funding_message)
+            .collect(),
     }
 }
 
@@ -233,6 +255,10 @@ fn spend_response(auth: SpendAuthorization) -> proto::SpendResponse {
         replayed: auth.replayed,
         spend_intent_digest_hex: auth.spend_intent_digest_hex,
         policy_cosign: Some(co_sign_message(auth.policy_cosign)),
+        allow_dust_change: auth.allow_dust_change,
+        change_below_exit_floor: auth.change_below_exit_floor,
+        dust_change_warning: auth.dust_change_warning.is_some(),
+        exit_floor_sats: auth.exit_floor_sats,
     }
 }
 
@@ -406,6 +432,7 @@ impl ControlPlane for ControlPlaneService {
             req.fee_sats,
             &req.idempotency_key,
             explicit_outputs.as_deref(),
+            req.allow_dust_change,
         );
         verify_agent_spend_signature(
             &session.policy_lock.agent_pubkey,
@@ -423,6 +450,7 @@ impl ControlPlane for ControlPlaneService {
                 amount_sats: req.amount_sats,
                 fee_sats: req.fee_sats,
                 explicit_outputs,
+                allow_dust_change: req.allow_dust_change,
             })
             .await
             .map_err(arkgate_status)?;

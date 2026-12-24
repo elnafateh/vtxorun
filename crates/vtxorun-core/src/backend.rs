@@ -13,6 +13,14 @@ pub struct ChainTip {
     pub unix_time: i64,
 }
 
+/// Funding address allocated by the backend for a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingAddress {
+    pub address: String,
+    pub key_index: u32,
+    pub user_pubkey: PublicKey,
+}
+
 /// vTXO discovered or created on the Ark backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredVtxo {
@@ -21,6 +29,8 @@ pub struct DiscoveredVtxo {
     pub policy_lock_hex: String,
     pub anchor_height: u32,
     pub expiry_height: u32,
+    pub exit_depth: u16,
+    pub user_pubkey: PublicKey,
 }
 
 /// Submission of a policy-signed arkoor spend to the Ark backend.
@@ -87,6 +97,41 @@ pub trait ArkBackend: Send + Sync {
     /// Best-effort wallet sync so newly received vTXOs become discoverable.
     async fn sync_wallet(&self) -> Result<(), BackendError> {
         Ok(())
+    }
+
+    /// Allocates a fresh, session-bound Ark funding address.
+    async fn allocate_funding_address(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<FundingAddress, BackendError> {
+        Err(BackendError::Unavailable(
+            "backend does not support allocating session funding addresses".to_string(),
+        ))
+    }
+
+    /// Lists wallet vTXOs owned by the session's funding address user pubkey.
+    async fn list_funding_vtxos(
+        &self,
+        session_id: &SessionId,
+        _funding_address: &str,
+        policy_lock_hex: &str,
+        user_pubkey: &PublicKey,
+    ) -> Result<Vec<DiscoveredVtxo>, BackendError> {
+        let vtxos = self
+            .list_session_vtxos(session_id, policy_lock_hex)
+            .await?;
+        Ok(vtxos
+            .into_iter()
+            .filter(|vtxo| &vtxo.user_pubkey == user_pubkey)
+            .collect())
+    }
+
+    /// Lists the outpoints the backend wallet still considers unspent.
+    ///
+    /// Returns `Ok(None)` when the backend cannot enumerate wallet state; callers
+    /// skip refresh/outpoint-replacement detection in that case.
+    async fn list_wallet_outpoints(&self) -> Result<Option<Vec<OutPoint>>, BackendError> {
+        Ok(None)
     }
 
     async fn list_session_vtxos(

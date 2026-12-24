@@ -1,19 +1,25 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vtxorun_core::{
     compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, derive_treasury,
-    ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, DecisionId,
-    DecisionOutcome, Destination, DiscoveredVtxo, ExitFloorPolicy, PolicyAction, PolicyDecision,
-    PolicyError, PolicyLock, PolicySigner, RecoverySweepSubmission, Session, SessionId,
-    SessionStatus, SignArkoorSpendRequest, SignRecoverySweepRequest, VtxoId, VtxoRecord,
+    ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, BackendError,
+    DecisionId, DecisionOutcome, Destination, DiscoveredVtxo, DustChangeWarning, ExitFloorPolicy,
+    PolicyAction, PolicyDecision, PolicyError, PolicyLock, PolicySigner,
+    RecoverySweepSubmission, Session, SessionFunding, SessionId, SessionStatus,
+    SignArkoorSpendRequest, SignRecoverySweepRequest, UnassignedFunding, VtxoId, VtxoRecord,
     VtxoStatus,
 };
+use bitcoin::OutPoint;
 use secp256k1::PublicKey;
 use vtxorun_store::{ReserveOutcome, SessionStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Expiry headroom required for a funding vTXO to be bound or spent.
+/// A vTXO is eligible only when `expiry_height > chain_tip + margin`.
+pub const DEFAULT_VTXO_EXPIRY_SAFETY_MARGIN_BLOCKS: u32 = 1;
 
 /// Source of the current unix timestamp used for expiry checks and sweep state changes.
 pub trait Clock: Send + Sync {
@@ -59,6 +65,8 @@ pub struct AuthorizeSpendCommand {
     /// Optional explicit output list (used when callers/agents supply an arkoor tx layout;
     /// `PolicySigner` always enforces that change stays under the session's 2-of-2 + CSV lock).
     pub explicit_outputs: Option<Vec<ArkOutputSpec>>,
+    /// Opt-in to persist a below-exit-floor change vTXO with an explicit warning.
+    pub allow_dust_change: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -88,6 +96,14 @@ pub struct SpendAuthorization {
     pub spend_intent_digest_hex: String,
     #[serde(default)]
     pub policy_cosign: PolicyCoSignArtifact,
+    #[serde(default)]
+    pub allow_dust_change: bool,
+    #[serde(default)]
+    pub change_below_exit_floor: bool,
+    #[serde(default)]
+    pub dust_change_warning: Option<DustChangeWarning>,
+    #[serde(default)]
+    pub exit_floor_sats: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,9 +132,22 @@ pub struct SessionDetails {
     pub sweep_txid: Option<String>,
     #[serde(default)]
     pub exit_maturing: bool,
+    #[serde(default)]
+    pub funding_address: Option<String>,
+    #[serde(default)]
+    pub funding_address_key_index: Option<u32>,
+    #[serde(default)]
+    pub funding_user_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub late_vtxos: Vec<UnassignedFunding>,
 }
 
-fn build_session_details(session: Session, vtxos: Vec<VtxoRecord>) -> SessionDetails {
+fn build_session_details(
+    session: Session,
+    vtxos: Vec<VtxoRecord>,
+    funding: Option<SessionFunding>,
+    late_vtxos: Vec<UnassignedFunding>,
+) -> SessionDetails {
     let sweep_txid = vtxos
         .iter()
         .filter(|vtxo| vtxo.status == VtxoStatus::Settled)
@@ -149,12 +178,24 @@ fn build_session_details(session: Session, vtxos: Vec<VtxoRecord>) -> SessionDet
     } else {
         "NONE"
     };
+    let (funding_address, funding_address_key_index, funding_user_pubkey_hex) = match funding {
+        Some(f) => (
+            Some(f.address),
+            Some(f.key_index),
+            Some(f.user_pubkey.to_string()),
+        ),
+        None => (None, None, None),
+    };
     SessionDetails {
         session,
         vtxos,
         recovery_status: recovery_status.to_string(),
         sweep_txid,
         exit_maturing: has_sweeping,
+        funding_address,
+        funding_address_key_index,
+        funding_user_pubkey_hex,
+        late_vtxos,
     }
 }
 
@@ -164,7 +205,9 @@ pub struct SessionManager {
     signer: Arc<dyn PolicySigner>,
     backend: Arc<dyn ArkBackend>,
     exit_floor_policy: ExitFloorPolicy,
+    expiry_safety_margin_blocks: u32,
     clock: Arc<dyn Clock>,
+    session_locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl SessionManager {
@@ -178,7 +221,9 @@ impl SessionManager {
             signer,
             backend,
             exit_floor_policy: ExitFloorPolicy::default(),
+            expiry_safety_margin_blocks: DEFAULT_VTXO_EXPIRY_SAFETY_MARGIN_BLOCKS,
             clock: Arc::new(SystemClock::new()),
+            session_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -199,6 +244,83 @@ impl SessionManager {
     pub fn with_exit_floor_policy(mut self, policy: ExitFloorPolicy) -> Self {
         self.exit_floor_policy = policy;
         self
+    }
+
+    /// Overrides the documented expiry safety margin used at sync and spend time.
+    pub fn with_expiry_safety_margin_blocks(mut self, margin: u32) -> Self {
+        self.expiry_safety_margin_blocks = margin;
+        self
+    }
+
+    fn session_lock(&self, session_id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .session_locks
+            .lock()
+            .expect("session lock map poisoned");
+        Arc::clone(
+            locks
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn non_bindable_reason(status: SessionStatus) -> &'static str {
+        match status {
+            SessionStatus::PendingFunding => "PENDING_FUNDING",
+            SessionStatus::Active => "SESSION_ACTIVE_TOPUP_UNASSIGNED",
+            SessionStatus::Paused => "SESSION_PAUSED_UNASSIGNED",
+            SessionStatus::Closing => "SESSION_CLOSING_UNASSIGNED",
+            SessionStatus::Closed => "SESSION_CLOSED_UNASSIGNED",
+            SessionStatus::ExpiredRecovery => "SESSION_EXPIRED_RECOVERY_UNASSIGNED",
+        }
+    }
+
+    async fn ensure_session_funding_locked(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionFunding, ArkgateError> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        if let Some(existing) = self.store.get_session_funding(&session.session_id).await? {
+            return Ok(existing);
+        }
+        let allocated = self
+            .backend
+            .allocate_funding_address(&session.session_id)
+            .await?;
+        let now = self.clock.now_unix_secs();
+        let funding = SessionFunding {
+            session_id: session.session_id.clone(),
+            address: allocated.address,
+            key_index: allocated.key_index,
+            user_pubkey: allocated.user_pubkey,
+            created_at: now,
+        };
+        match self.store.insert_session_funding(funding.clone()).await {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
+                if let Some(existing) =
+                    self.store.get_session_funding(&session.session_id).await?
+                {
+                    Ok(existing)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Returns (creating once, idempotently) the stable funding address record for a session.
+    pub async fn session_funding_address(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionFunding, ArkgateError> {
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().await;
+        self.ensure_session_funding_locked(session_id).await
     }
 
     pub async fn create_session(&self, cmd: CreateSessionCommand) -> Result<Session, ArkgateError> {
@@ -380,18 +502,85 @@ impl SessionManager {
         self.store.create_session(session).await
     }
 
-    /// Registers a discovered funding vTXO for the session and transitions `PENDING_FUNDING -> ACTIVE`.
-    pub async fn fund_and_activate_session(
+    async fn load_session_details(
         &self,
         session_id: &SessionId,
-        discovered: DiscoveredVtxo,
     ) -> Result<SessionDetails, ArkgateError> {
         let session = self
             .store
             .get_session(session_id)
             .await?
             .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
+        let funding = self.store.get_session_funding(session_id).await?;
+        let late_vtxos = self
+            .store
+            .list_unassigned_funding(Some(session_id))
+            .await?;
+        Ok(build_session_details(session, vtxos, funding, late_vtxos))
+    }
 
+    async fn record_late_funding(
+        &self,
+        session_id: &SessionId,
+        funding: &SessionFunding,
+        discovered: &DiscoveredVtxo,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), ArkgateError> {
+        if let Some(existing) = self
+            .store
+            .get_vtxo_by_outpoint(&discovered.outpoint)
+            .await?
+        {
+            if matches!(
+                existing.status,
+                VtxoStatus::Reserved | VtxoStatus::SpentOffchain | VtxoStatus::Sweeping
+            ) {
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "refusing to bind outpoint {} currently in status {}",
+                    discovered.outpoint, existing.status
+                )));
+            }
+            if existing.session_id != *session_id {
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "outpoint {} is already bound to session {}",
+                    discovered.outpoint, existing.session_id
+                )));
+            }
+            return Ok(());
+        }
+        self.store
+            .record_unassigned_funding(UnassignedFunding {
+                outpoint: discovered.outpoint,
+                session_id: session_id.clone(),
+                address: funding.address.clone(),
+                user_pubkey: discovered.user_pubkey,
+                amount_sats: discovered.amount_sats,
+                anchor_height: discovered.anchor_height,
+                expiry_height: discovered.expiry_height,
+                exit_depth: discovered.exit_depth,
+                reason: reason.to_string(),
+                discovered_at: now,
+            })
+            .await
+    }
+
+    /// Registers a discovered funding vTXO for the session, enforcing the same
+    /// funding-address and PENDING_FUNDING binding rules as [`Self::sync_session`].
+    pub async fn fund_and_activate_session(
+        &self,
+        session_id: &SessionId,
+        discovered: DiscoveredVtxo,
+    ) -> Result<SessionDetails, ArkgateError> {
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().await;
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        let funding = self.ensure_session_funding_locked(session_id).await?;
         let expected_lock = session.policy_lock.canonical_lock_hex();
         if discovered.policy_lock_hex != expected_lock {
             return Err(PolicyError::InvalidChangePolicyLock {
@@ -400,54 +589,53 @@ impl SessionManager {
             }
             .into());
         }
-
-        let _ = self.backend.chain_tip().await?;
+        if discovered.user_pubkey != funding.user_pubkey {
+            return Err(ArkgateError::InvalidRequest(format!(
+                "vtxo {} does not belong to session funding address pubkey",
+                discovered.outpoint
+            )));
+        }
+        let tip = self.backend.chain_tip().await?;
         let now = self.clock.now_unix_secs();
-        let vtxo = VtxoRecord {
-            vtxo_id: VtxoId::new(),
-            session_id: session_id.clone(),
-            outpoint: discovered.outpoint,
-            amount_sats: discovered.amount_sats,
-            status: VtxoStatus::Available,
-            policy_lock_hex: discovered.policy_lock_hex,
-            anchor_height: discovered.anchor_height,
-            expiry_height: discovered.expiry_height,
-            reserved_by_decision_id: None,
-            spent_by_txid: None,
-            created_at: now,
-            updated_at: now,
-        };
-        self.store.insert_vtxo(vtxo).await?;
-
-        let updated_session = if session.status == SessionStatus::PendingFunding {
-            self.store
-                .update_session_status(
+        let min_expiry = tip
+            .height
+            .saturating_add(self.expiry_safety_margin_blocks);
+        if session.status == SessionStatus::PendingFunding {
+            if discovered.expiry_height <= min_expiry {
+                self.record_late_funding(
                     session_id,
-                    SessionStatus::PendingFunding,
-                    SessionStatus::Active,
+                    &funding,
+                    &discovered,
+                    "EXPIRY_TOO_CLOSE_AT_SYNC",
                     now,
                 )
-                .await?
+                .await?;
+            } else {
+                self.store
+                    .bind_pending_funding_vtxos(
+                        session_id,
+                        &funding.user_pubkey,
+                        &expected_lock,
+                        vec![discovered],
+                        now,
+                    )
+                    .await?;
+            }
         } else {
-            session
-        };
-
-        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
-        Ok(build_session_details(updated_session, vtxos))
+            self.record_late_funding(
+                session_id,
+                &funding,
+                &discovered,
+                Self::non_bindable_reason(session.status),
+                now,
+            )
+            .await?;
+        }
+        self.load_session_details(session_id).await
     }
 
     pub async fn get_session(&self, session_id: &SessionId) -> Result<SessionDetails, ArkgateError> {
-        let session = self
-            .store
-            .get_session(session_id)
-            .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
-        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
-        Ok(build_session_details(session, vtxos))
-    }
-
-    pub async fn funding_address(&self) -> Result<String, ArkgateError> {
-        Ok(self.backend.funding_address().await?)
+        self.load_session_details(session_id).await
     }
 
     pub fn policy_pubkey_hex(&self) -> Option<String> {
@@ -458,30 +646,27 @@ impl SessionManager {
         self.signer.recovery_pubkey().map(|pk| pk.to_string())
     }
 
-    /// Syncs the backend wallet, registers newly discovered vTXOs, and activates a
-    /// `PENDING_FUNDING` session once it has at least one funding vTXO.
+    /// Syncs the backend wallet, binds eligible funding vTXOs only while the session is
+    /// `PENDING_FUNDING`, and records late/unassigned funding for every other lifecycle state.
     ///
-    /// Closing and terminal sessions are rejected without mutating `vtxo_inventory`, and
-    /// sessions past their `expires_at` timestamp are rejected with `SessionExpired`.
+    /// Funding vTXOs must match the persisted session funding address user pubkey and satisfy
+    /// `expiry_height > chain_tip + expiry_safety_margin_blocks`. Closing/terminal sessions still
+    /// persist newly observed matching vTXOs as late funding before returning an error, and never
+    /// bind them. Sessions past `expires_at` are rejected with `SessionExpired`.
     pub async fn sync_session(&self, session_id: &SessionId) -> Result<SessionDetails, ArkgateError> {
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().await;
         let session = self
             .store
             .get_session(session_id)
             .await?
             .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
-        if matches!(
+        let terminal = matches!(
             session.status,
             SessionStatus::Closing | SessionStatus::Closed | SessionStatus::ExpiredRecovery
-        ) {
-            return Err(ArkgateError::InvalidRequest(format!(
-                "cannot sync session {} in status {}",
-                session.session_id, session.status
-            )));
-        }
-
-        let _ = self.backend.chain_tip().await?;
+        );
         let now = self.clock.now_unix_secs();
-        if session.is_expired_at(now) {
+        if session.is_expired_at(now) && !terminal {
             return Err(PolicyError::SessionExpired(
                 session.session_id.0.clone(),
                 session.expires_at,
@@ -489,66 +674,127 @@ impl SessionManager {
             )
             .into());
         }
+
+        let tip = self.backend.chain_tip().await?;
+        let min_expiry = tip
+            .height
+            .saturating_add(self.expiry_safety_margin_blocks);
         let expected_lock = session.policy_lock.canonical_lock_hex();
+        let funding = self.ensure_session_funding_locked(session_id).await?;
+
+        let existing = self.store.list_session_vtxos(session_id, None).await?;
+        let bound_available: Vec<OutPoint> = existing
+            .iter()
+            .filter(|vtxo| vtxo.status == VtxoStatus::Available)
+            .map(|vtxo| vtxo.outpoint)
+            .collect();
 
         self.backend.sync_wallet().await?;
-        let discovered = self
-            .backend
-            .list_session_vtxos(session_id, &expected_lock)
-            .await?;
-        let existing = self.store.list_session_vtxos(session_id, None).await?;
-        let mut known_outpoints: HashSet<_> =
-            existing.iter().map(|vtxo| vtxo.outpoint).collect();
 
-        for discovered_vtxo in discovered {
-            if known_outpoints.contains(&discovered_vtxo.outpoint)
-                || self
-                    .store
-                    .vtxo_exists_by_outpoint(&discovered_vtxo.outpoint)
-                    .await?
-            {
-                continue;
-            }
-            if discovered_vtxo.policy_lock_hex != expected_lock {
-                return Err(PolicyError::InvalidChangePolicyLock {
-                    expected: expected_lock,
-                    actual: discovered_vtxo.policy_lock_hex,
+        // Detect refresh/outpoint replacement for already-bound vTXOs. Bark's AutoRefreshStrategy
+        // is pinned to Disabled, but scheduled delegated refreshes may still exist on older data.
+        if let Some(wallet_outpoints) = self.backend.list_wallet_outpoints().await? {
+            let wallet_set: HashSet<OutPoint> = wallet_outpoints.into_iter().collect();
+            for bound in &bound_available {
+                if !wallet_set.contains(bound) {
+                    return Err(ArkgateError::Backend(BackendError::TxRejected(format!(
+                        "session-bound vtxo {bound} disappeared or was replaced by backend refresh"
+                    ))));
                 }
-                .into());
             }
-            let vtxo = VtxoRecord {
-                vtxo_id: VtxoId::new(),
-                session_id: session_id.clone(),
-                outpoint: discovered_vtxo.outpoint,
-                amount_sats: discovered_vtxo.amount_sats,
-                status: VtxoStatus::Available,
-                policy_lock_hex: discovered_vtxo.policy_lock_hex,
-                anchor_height: discovered_vtxo.anchor_height,
-                expiry_height: discovered_vtxo.expiry_height,
-                reserved_by_decision_id: None,
-                spent_by_txid: None,
-                created_at: now,
-                updated_at: now,
-            };
-            self.store.insert_vtxo(vtxo).await?;
-            known_outpoints.insert(discovered_vtxo.outpoint);
         }
 
-        let updated_session =
-            if session.status == SessionStatus::PendingFunding && !known_outpoints.is_empty() {
-                self.store
-                    .update_session_status(
-                        session_id,
-                        SessionStatus::PendingFunding,
-                        SessionStatus::Active,
-                        now,
-                    )
-                    .await?
+        let discovered = self
+            .backend
+            .list_funding_vtxos(
+                session_id,
+                &funding.address,
+                &expected_lock,
+                &funding.user_pubkey,
+            )
+            .await?;
+
+        let mut bind_candidates = Vec::new();
+        let mut late_candidates: Vec<(DiscoveredVtxo, &'static str)> = Vec::new();
+        for discovered_vtxo in discovered {
+            if discovered_vtxo.user_pubkey != funding.user_pubkey {
+                continue;
+            }
+            if let Some(existing_vtxo) = self
+                .store
+                .get_vtxo_by_outpoint(&discovered_vtxo.outpoint)
+                .await?
+            {
+                if matches!(
+                    existing_vtxo.status,
+                    VtxoStatus::Reserved | VtxoStatus::SpentOffchain | VtxoStatus::Sweeping
+                ) {
+                    return Err(ArkgateError::InvalidRequest(format!(
+                        "refusing to bind outpoint {} currently in status {}",
+                        discovered_vtxo.outpoint, existing_vtxo.status
+                    )));
+                }
+                if existing_vtxo.session_id != *session_id {
+                    return Err(ArkgateError::InvalidRequest(format!(
+                        "outpoint {} is already bound to session {}",
+                        discovered_vtxo.outpoint, existing_vtxo.session_id
+                    )));
+                }
+                continue;
+            }
+
+            if session.status == SessionStatus::PendingFunding {
+                if discovered_vtxo.policy_lock_hex != expected_lock {
+                    return Err(PolicyError::InvalidChangePolicyLock {
+                        expected: expected_lock,
+                        actual: discovered_vtxo.policy_lock_hex,
+                    }
+                    .into());
+                }
+                if discovered_vtxo.expiry_height <= min_expiry {
+                    late_candidates.push((discovered_vtxo, "EXPIRY_TOO_CLOSE_AT_SYNC"));
+                    continue;
+                }
+                bind_candidates.push(discovered_vtxo);
             } else {
-                session
-            };
-        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
-        Ok(build_session_details(updated_session, vtxos))
+                late_candidates.push((
+                    discovered_vtxo,
+                    Self::non_bindable_reason(session.status),
+                ));
+            }
+        }
+
+        if session.status == SessionStatus::PendingFunding && !bind_candidates.is_empty() {
+            self.store
+                .bind_pending_funding_vtxos(
+                    session_id,
+                    &funding.user_pubkey,
+                    &expected_lock,
+                    bind_candidates,
+                    now,
+                )
+                .await?;
+        }
+
+        for (discovered_vtxo, reason) in late_candidates {
+            self.record_late_funding(
+                session_id,
+                &funding,
+                &discovered_vtxo,
+                reason,
+                now,
+            )
+            .await?;
+        }
+
+        if terminal {
+            return Err(ArkgateError::InvalidRequest(format!(
+                "cannot sync session {} in status {}",
+                session.session_id, session.status
+            )));
+        }
+
+        self.load_session_details(session_id).await
     }
 
     /// Requests session closure.
@@ -590,6 +836,11 @@ impl SessionManager {
                 "idempotency_key must not be empty".to_string(),
             ));
         }
+        if cmd.fee_sats != 0 {
+            return Err(ArkgateError::InvalidRequest(
+                "non-zero fee_sats is not supported".to_string(),
+            ));
+        }
 
         let existing_session = self
             .store
@@ -601,9 +852,12 @@ impl SessionManager {
         }
 
         let request_hash = compute_spend_request_hash(&cmd);
-        let _ = self.backend.chain_tip().await?;
+        let tip = self.backend.chain_tip().await?;
         let now = self.clock.now_unix_secs();
         let l1_fee_rate_sat_vb = self.backend.estimate_l1_fee_rate().await?;
+        let min_expiry = tip
+            .height
+            .saturating_add(self.expiry_safety_margin_blocks);
 
         let reservation = match self
             .store
@@ -613,6 +867,7 @@ impl SessionManager {
                 &request_hash,
                 cmd.amount_sats,
                 cmd.fee_sats,
+                min_expiry,
                 now,
             )
             .await?
@@ -681,6 +936,7 @@ impl SessionManager {
             exit_floor_policy: self.exit_floor_policy,
             l1_fee_rate_sat_vb,
             current_time: now,
+            allow_dust_change: cmd.allow_dust_change,
         };
 
         let signature = match self.signer.sign_arkoor_spend(&sign_req).await {
@@ -757,6 +1013,7 @@ impl SessionManager {
             policy_lock_hex: dv.policy_lock_hex,
             anchor_height: dv.anchor_height,
             expiry_height: dv.expiry_height,
+            exit_depth: dv.exit_depth,
             reserved_by_decision_id: None,
             spent_by_txid: None,
             created_at: now,
@@ -775,6 +1032,16 @@ impl SessionManager {
                 .to_string(),
             policy_signature_hex: signature.policy_signature_hex.clone(),
         };
+        let change_below_exit_floor = signature.change_output_sats > 0
+            && signature.change_output_sats < signature.exit_floor_sats;
+        let dust_change_warning = if change_below_exit_floor && cmd.allow_dust_change {
+            Some(DustChangeWarning {
+                change_sats: signature.change_output_sats,
+                exit_floor_sats: signature.exit_floor_sats,
+            })
+        } else {
+            None
+        };
         let auth = SpendAuthorization {
             decision_id: reservation.decision_id.clone(),
             session_id: cmd.session_id.clone(),
@@ -789,6 +1056,10 @@ impl SessionManager {
             replayed: false,
             spend_intent_digest_hex: request_hash.clone(),
             policy_cosign,
+            allow_dust_change: cmd.allow_dust_change,
+            change_below_exit_floor,
+            dust_change_warning,
+            exit_floor_sats: signature.exit_floor_sats,
         };
 
         let payload_json =
@@ -1075,5 +1346,6 @@ fn compute_spend_request_hash(cmd: &AuthorizeSpendCommand) -> String {
         cmd.fee_sats,
         &cmd.idempotency_key,
         cmd.explicit_outputs.as_deref(),
+        cmd.allow_dust_change,
     )
 }

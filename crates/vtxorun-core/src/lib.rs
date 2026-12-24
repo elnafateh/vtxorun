@@ -9,8 +9,8 @@ pub mod treasury;
 pub mod types;
 
 pub use backend::{
-    ArkBackend, ArkoorReceipt, ArkoorSubmission, ChainTip, DiscoveredVtxo, RecoverySweepReceipt,
-    RecoverySweepSubmission,
+    ArkBackend, ArkoorReceipt, ArkoorSubmission, ChainTip, DiscoveredVtxo, FundingAddress,
+    RecoverySweepReceipt, RecoverySweepSubmission,
 };
 #[cfg(feature = "bark")]
 pub use bark::{Config as BarkConfig, ImportVtxoArgs as BarkImportVtxoArgs, WalletSeed as BarkWalletSeed};
@@ -34,6 +34,7 @@ pub use treasury::{
     TreasuryError,
 };
 pub use types::{
-    DecisionId, DecisionOutcome, Destination, ExitFloorPolicy, PolicyAction, PolicyDecision,
-    PolicyLock, RoundId, Session, SessionId, SessionStatus, VtxoId, VtxoRecord, VtxoStatus,
+    DecisionId, DecisionOutcome, Destination, DustChangeWarning, ExitFloorPolicy, PolicyAction,
+    PolicyDecision, PolicyLock, RoundId, Session, SessionFunding, SessionId, SessionStatus,
+    UnassignedFunding, VtxoId, VtxoRecord, VtxoStatus,
 };

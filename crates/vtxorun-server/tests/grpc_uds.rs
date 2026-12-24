@@ -103,6 +103,7 @@ impl Harness {
             fee_sats,
             idempotency_key,
             None,
+            false,
         );
         self.sign_digest(&self.agent_sk, digest)
     }
@@ -379,6 +380,7 @@ async fn grpc_spend_cosign_replay_conflict_and_signature_checks() {
         fee_sats: 0,
         agent_signature_hex: signature.clone(),
         explicit_outputs: Vec::new(),
+        allow_dust_change: false,
     };
     let auth = client.spend(spend_req.clone()).await.unwrap().into_inner();
     assert!(!auth.replayed);
@@ -395,6 +397,32 @@ async fn grpc_spend_cosign_replay_conflict_and_signature_checks() {
     assert_eq!(replay.decision_id, auth.decision_id);
     assert_eq!(replay.arkoor_txid, auth.arkoor_txid);
 
+    // allow_dust_change is part of the canonical spend digest/idempotency hash.
+    let allow_digest = compute_spend_intent_digest(
+        &SessionId(session_id.clone()),
+        &h.payee,
+        2_000,
+        0,
+        "grpc-spend-1",
+        None,
+        true,
+    );
+    let allow_sig = h.sign_digest(&h.agent_sk, allow_digest);
+    let allow_conflict = client
+        .spend(proto::SpendRequest {
+            session_id: session_id.clone(),
+            idempotency_key: "grpc-spend-1".to_string(),
+            destination: h.payee.0.clone(),
+            amount_sats: 2_000,
+            fee_sats: 0,
+            agent_signature_hex: allow_sig,
+            explicit_outputs: Vec::new(),
+            allow_dust_change: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(allow_conflict.code(), Code::Aborted);
+
     let wrong_sk = SecretKey::from_slice(&[0x09; 32]).unwrap();
     let digest = compute_spend_intent_digest(
         &SessionId(session_id.clone()),
@@ -403,6 +431,7 @@ async fn grpc_spend_cosign_replay_conflict_and_signature_checks() {
         0,
         "grpc-spend-1",
         None,
+        false,
     );
     let conflict_sig = h.sign_digest(&h.agent_sk, digest);
     let conflict = client
@@ -414,6 +443,7 @@ async fn grpc_spend_cosign_replay_conflict_and_signature_checks() {
             fee_sats: 0,
             agent_signature_hex: conflict_sig,
             explicit_outputs: Vec::new(),
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -428,6 +458,7 @@ async fn grpc_spend_cosign_replay_conflict_and_signature_checks() {
             fee_sats: 0,
             agent_signature_hex: String::new(),
             explicit_outputs: Vec::new(),
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -440,6 +471,7 @@ async fn grpc_spend_cosign_replay_conflict_and_signature_checks() {
         0,
         "grpc-spend-wrong",
         None,
+        false,
     );
     let wrong_sig = h.sign_digest(&wrong_sk, wrong_digest);
     let wrong = client
@@ -451,6 +483,7 @@ async fn grpc_spend_cosign_replay_conflict_and_signature_checks() {
             fee_sats: 0,
             agent_signature_hex: wrong_sig,
             explicit_outputs: Vec::new(),
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -466,6 +499,7 @@ async fn grpc_spend_cosign_replay_conflict_and_signature_checks() {
             fee_sats: 0,
             agent_signature_hex: recovery_sig,
             explicit_outputs: Vec::new(),
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -501,6 +535,29 @@ impl ArkBackend for FlakyBackend {
 
     async fn funding_address(&self) -> Result<String, BackendError> {
         self.inner.funding_address().await
+    }
+
+    async fn allocate_funding_address(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<vtxorun_core::FundingAddress, BackendError> {
+        self.inner.allocate_funding_address(session_id).await
+    }
+
+    async fn list_funding_vtxos(
+        &self,
+        session_id: &SessionId,
+        funding_address: &str,
+        policy_lock_hex: &str,
+        user_pubkey: &PublicKey,
+    ) -> Result<Vec<DiscoveredVtxo>, BackendError> {
+        self.inner
+            .list_funding_vtxos(session_id, funding_address, policy_lock_hex, user_pubkey)
+            .await
+    }
+
+    async fn list_wallet_outpoints(&self) -> Result<Option<Vec<bitcoin::OutPoint>>, BackendError> {
+        self.inner.list_wallet_outpoints().await
     }
 
     async fn sync_wallet(&self) -> Result<(), BackendError> {

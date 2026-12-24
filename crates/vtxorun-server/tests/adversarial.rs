@@ -8,11 +8,12 @@ use vtxorun_core::{
     ArkgateError, BackendError, ChainTip, CosignRoundTreeRequest, Destination, DiscoveredVtxo,
     ForfeitTxSpec, InProcessPolicySigner, MockArkBackend, PolicyError, PolicyLock, PolicySigner,
     RecoverySweepReceipt, RecoverySweepSubmission, ReplacementRoundProof, RoundId, RoundTreeLeaf,
-    SessionId, SessionStatus, SignForfeitTxRequest, VtxoStatus,
+    SessionFunding, SessionId, SessionStatus, SignForfeitTxRequest, VtxoStatus,
 };
 use vtxorun_server::{
     router, AuthorizeSpendCommand, Clock, CreateSessionCommand, RecoverySweepAuthorization,
-    SessionDetails, SessionManager, SpendAuthorization, WalletAddressResponse,
+    SessionDetails, SessionFundingAddressResponse, SessionManager, SpendAuthorization,
+    WalletAddressResponse,
 };
 use vtxorun_store::{SessionStore, SqliteStore};
 use axum::body::Body;
@@ -50,6 +51,29 @@ impl ArkBackend for ObservingBackend {
 
     async fn funding_address(&self) -> Result<String, BackendError> {
         self.inner.funding_address().await
+    }
+
+    async fn allocate_funding_address(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<vtxorun_core::FundingAddress, BackendError> {
+        self.inner.allocate_funding_address(session_id).await
+    }
+
+    async fn list_funding_vtxos(
+        &self,
+        session_id: &SessionId,
+        funding_address: &str,
+        policy_lock_hex: &str,
+        user_pubkey: &PublicKey,
+    ) -> Result<Vec<DiscoveredVtxo>, BackendError> {
+        self.inner
+            .list_funding_vtxos(session_id, funding_address, policy_lock_hex, user_pubkey)
+            .await
+    }
+
+    async fn list_wallet_outpoints(&self) -> Result<Option<Vec<OutPoint>>, BackendError> {
+        self.inner.list_wallet_outpoints().await
     }
 
     async fn sync_wallet(&self) -> Result<(), BackendError> {
@@ -180,6 +204,28 @@ impl TestHarness {
         idempotency_key: &str,
         explicit_outputs: Option<&[ArkOutputSpec]>,
     ) -> String {
+        self.sign_spend_with_dust(
+            session_id,
+            destination,
+            amount_sats,
+            fee_sats,
+            idempotency_key,
+            explicit_outputs,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_spend_with_dust(
+        &self,
+        session_id: &vtxorun_core::SessionId,
+        destination: &Destination,
+        amount_sats: u64,
+        fee_sats: u64,
+        idempotency_key: &str,
+        explicit_outputs: Option<&[ArkOutputSpec]>,
+        allow_dust_change: bool,
+    ) -> String {
         let digest = compute_spend_intent_digest(
             session_id,
             destination,
@@ -187,6 +233,7 @@ impl TestHarness {
             fee_sats,
             idempotency_key,
             explicit_outputs,
+            allow_dust_change,
         );
         let secp = Secp256k1::new();
         let keypair = Keypair::from_secret_key(&secp, &self.agent_sk);
@@ -289,20 +336,16 @@ async fn create_funded_session(
     assert_eq!(session.status, SessionStatus::PendingFunding);
 
     for &amount in vtxo_amounts {
-        let discovered = h.backend.fund_session_vtxo(
+        h.backend.fund_session_vtxo(
             session.session_id.clone(),
             amount,
             lock_hex.clone(),
             900_000,
         );
-        h.manager
-            .fund_and_activate_session(&session.session_id, discovered)
-            .await
-            .unwrap();
     }
 
     h.manager
-        .get_session(&session.session_id)
+        .sync_session(&session.session_id)
         .await
         .unwrap()
         .session
@@ -324,6 +367,7 @@ async fn adversarial_1_overspend_cap_by_1_sat_rejected_without_mutating_spent_sa
             amount_sats: 6_000,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap();
@@ -340,6 +384,7 @@ async fn adversarial_1_overspend_cap_by_1_sat_rejected_without_mutating_spent_sa
             amount_sats: 4_001,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -383,6 +428,7 @@ async fn adversarial_2_non_allowlisted_payee_is_rejected() {
             amount_sats: 2_000,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -431,6 +477,7 @@ async fn adversarial_3_redirecting_change_output_away_from_session_policy_lock_i
                     },
                 },
             ]),
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -466,6 +513,7 @@ async fn adversarial_3_redirecting_change_output_away_from_session_policy_lock_i
                     },
                 },
             ]),
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -497,6 +545,7 @@ async fn adversarial_4_replaying_idempotency_key_returns_cached_decision_without
         amount_sats: 3_000,
         fee_sats: 0,
         explicit_outputs: None,
+        allow_dust_change: false,
     };
 
     let first = h.manager.authorize_spend(cmd.clone()).await.unwrap();
@@ -524,6 +573,7 @@ async fn adversarial_4_replaying_idempotency_key_returns_cached_decision_without
             amount_sats: 4_000,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -549,6 +599,7 @@ async fn adversarial_5_concurrent_authorize_spend_cannot_race_or_double_spend_vt
                 amount_sats: 10_000,
                 fee_sats: 0,
                 explicit_outputs: None,
+                allow_dust_change: false,
             })
             .await
         }));
@@ -611,6 +662,7 @@ async fn adversarial_5_concurrent_authorize_spend_cannot_race_or_double_spend_vt
                 amount_sats: 3_000,
                 fee_sats: 0,
                 explicit_outputs: None,
+                allow_dust_change: false,
             })
             .await
         }));
@@ -658,6 +710,7 @@ async fn adversarial_6_expired_sessions_reject_spends_and_allow_recovery_sweep_a
             amount_sats: 2_000,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -817,6 +870,7 @@ async fn dynamic_l1_exit_floor_scales_with_feerate_and_blocks_dust_vtxos() {
             amount_sats: 5_000,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -841,6 +895,7 @@ async fn dynamic_l1_exit_floor_scales_with_feerate_and_blocks_dust_vtxos() {
             amount_sats: 10_000,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap();
@@ -976,7 +1031,6 @@ async fn http_funding_address_and_sync_activate_session() {
         .await
         .unwrap();
     let address: WalletAddressResponse = serde_json::from_slice(&addr_bytes).unwrap();
-    assert!(address.address.starts_with("ark1"));
     assert_eq!(address.policy_pubkey_hex, h.policy_pk.to_string());
     assert_eq!(address.recovery_pubkey_hex, h.recovery_pk.to_string());
 
@@ -1015,9 +1069,37 @@ async fn http_funding_address_and_sync_activate_session() {
     let session_addr_bytes = axum::body::to_bytes(session_addr_resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let session_address: WalletAddressResponse =
+    let session_address: SessionFundingAddressResponse =
         serde_json::from_slice(&session_addr_bytes).unwrap();
-    assert_eq!(session_address.address, address.address);
+    assert_eq!(session_address.session_id, session.session_id.0);
+    assert!(session_address.address.starts_with("ark1"));
+    assert!(!session_address.user_pubkey_hex.is_empty());
+    assert_eq!(session_address.policy_pubkey_hex, h.policy_pk.to_string());
+    assert_eq!(session_address.recovery_pubkey_hex, h.recovery_pk.to_string());
+
+    let repeat_addr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/v1/sessions/{}/funding-address",
+                    session.session_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeat_addr_resp.status(), StatusCode::OK);
+    let repeat_bytes = axum::body::to_bytes(repeat_addr_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let repeat_address: SessionFundingAddressResponse =
+        serde_json::from_slice(&repeat_bytes).unwrap();
+    assert_eq!(repeat_address.address, session_address.address);
+    assert_eq!(repeat_address.key_index, session_address.key_index);
+    assert_eq!(repeat_address.user_pubkey_hex, session_address.user_pubkey_hex);
 
     let pending_sync_resp = app
         .clone()
@@ -1217,6 +1299,7 @@ async fn idempotency_keys_are_scoped_per_session() {
             amount_sats: 2_000,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap();
@@ -1229,6 +1312,7 @@ async fn idempotency_keys_are_scoped_per_session() {
             amount_sats: 2_000,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap();
@@ -2596,6 +2680,7 @@ async fn http_agent_signed_spend_cosign_replay_and_conflict() {
         0,
         "agent-signed-1",
         None,
+        false,
     );
     assert!(!auth.replayed);
     assert_eq!(auth.requested_sats, 2_000);
@@ -2687,6 +2772,7 @@ async fn http_agent_spend_rejects_missing_or_invalid_signature_without_mutation(
         0,
         "bad-agent-sig",
         None,
+        false,
     );
     let secp = Secp256k1::new();
     let wrong_sk = SecretKey::from_slice(&[0x09; 32]).unwrap();
@@ -3055,5 +3141,880 @@ async fn http_session_creation_idempotency_conflict_returns_409() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+}
+
+fn pending_session_command(
+    h: &TestHarness,
+    cap_sats: u64,
+    expires_at: i64,
+) -> CreateSessionCommand {
+    CreateSessionCommand {
+        policy_lock: PolicyLock {
+            agent_pubkey: h.agent_pk,
+            policy_pubkey: h.policy_pk,
+            recovery_pubkey: h.recovery_pk,
+            csv_delay_blocks: 144,
+        },
+        treasury_destination: Destination(String::new()),
+        cap_sats,
+        allowlisted_destinations: vec![h.payee_ok.clone()],
+        expires_at,
+    }
+}
+
+#[tokio::test]
+async fn funding_address_is_idempotent_race_safe_and_survives_restart() {
+    let h = setup_harness().await;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "vtxorun-funding-restart-{}-{nonce}.sqlite",
+        std::process::id()
+    ));
+    let db_str = db_path.to_string_lossy().to_string();
+
+    let store1 = Arc::new(SqliteStore::open(db_str.as_str()).unwrap());
+    store1.migrate().await.unwrap();
+    let backend1 = Arc::new(MockArkBackend::new(850_000, 1_700_000_000, 2));
+    let mgr1 = Arc::new(SessionManager::new_with_clock(
+        store1.clone(),
+        h.signer.clone(),
+        backend1,
+        h.clock.clone(),
+    ));
+    let session = mgr1
+        .create_session_idempotent_with_treasury(
+            pending_session_command(&h, 10_000, 1_700_010_000),
+            None,
+            None,
+            Some(h.agent_recovery_pk),
+            Some(h.recovery_pk),
+            Some(144),
+        )
+        .await
+        .unwrap();
+    let first = mgr1
+        .session_funding_address(&session.session_id)
+        .await
+        .unwrap();
+    assert!(first.address.starts_with("ark1"));
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let manager = mgr1.clone();
+        let sid = session.session_id.clone();
+        handles.push(tokio::spawn(async move {
+            manager.session_funding_address(&sid).await.unwrap()
+        }));
+    }
+    for handle in handles {
+        assert_eq!(handle.await.unwrap(), first);
+    }
+
+    drop(mgr1);
+    drop(store1);
+
+    let store2 = Arc::new(SqliteStore::open(db_str.as_str()).unwrap());
+    store2.migrate().await.unwrap();
+    let backend2 = Arc::new(MockArkBackend::new(850_000, 1_700_000_000, 2));
+    let mgr2 = Arc::new(SessionManager::new_with_clock(
+        store2.clone(),
+        h.signer.clone(),
+        backend2,
+        h.clock.clone(),
+    ));
+    let reloaded = mgr2
+        .session_funding_address(&session.session_id)
+        .await
+        .unwrap();
+    assert_eq!(reloaded, first);
+    let details = mgr2.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.funding_address, Some(first.address.clone()));
+    assert_eq!(details.funding_address_key_index, Some(first.key_index));
+    assert_eq!(
+        details.funding_user_pubkey_hex,
+        Some(first.user_pubkey.to_string())
+    );
+
+    drop(mgr2);
+    drop(store2);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_str}-wal"));
+    let _ = std::fs::remove_file(format!("{db_str}-shm"));
+}
+
+#[tokio::test]
+async fn funding_address_uniqueness_and_cross_session_outpoint_binding_rejected() {
+    let h = setup_harness().await;
+    let session_a = h
+        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
+        .await
+        .unwrap();
+    let session_b = h
+        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
+        .await
+        .unwrap();
+    let session_c = h
+        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
+        .await
+        .unwrap();
+    let funding_a = h
+        .manager
+        .session_funding_address(&session_a.session_id)
+        .await
+        .unwrap();
+    let funding_b = h
+        .manager
+        .session_funding_address(&session_b.session_id)
+        .await
+        .unwrap();
+    assert_ne!(funding_a.address, funding_b.address);
+
+    // One funding address per session.
+    let duplicate_session = h
+        .store
+        .insert_session_funding(SessionFunding {
+            session_id: session_a.session_id.clone(),
+            address: "ark1duplicate-session-address".to_string(),
+            key_index: 999,
+            user_pubkey: funding_a.user_pubkey,
+            created_at: 1_700_000_000,
+        })
+        .await;
+    assert!(duplicate_session.is_err());
+
+    // Globally unique address.
+    let duplicate_address = h
+        .store
+        .insert_session_funding(SessionFunding {
+            session_id: session_c.session_id.clone(),
+            address: funding_a.address.clone(),
+            key_index: 1000,
+            user_pubkey: funding_a.user_pubkey,
+            created_at: 1_700_000_000,
+        })
+        .await;
+    assert!(duplicate_address.is_err());
+
+    let lock_a = session_a.policy_lock.canonical_lock_hex();
+    let discovered = h.backend.fund_session_vtxo(
+        session_a.session_id.clone(),
+        10_000,
+        lock_a,
+        900_000,
+    );
+    h.manager
+        .sync_session(&session_a.session_id)
+        .await
+        .unwrap();
+    let bound = h
+        .store
+        .get_vtxo_by_outpoint(&discovered.outpoint)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.session_id, session_a.session_id);
+
+    // Attempt to bind the same outpoint to another session with that session's valid pubkey.
+    let cross_session_candidate = DiscoveredVtxo {
+        outpoint: bound.outpoint,
+        amount_sats: bound.amount_sats,
+        policy_lock_hex: session_b.policy_lock.canonical_lock_hex(),
+        anchor_height: bound.anchor_height,
+        expiry_height: bound.expiry_height,
+        exit_depth: bound.exit_depth,
+        user_pubkey: funding_b.user_pubkey,
+    };
+    let err = h
+        .store
+        .bind_pending_funding_vtxos(
+            &session_b.session_id,
+            &funding_b.user_pubkey,
+            &session_b.policy_lock.canonical_lock_hex(),
+            vec![cross_session_candidate],
+            1_700_000_001,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ArkgateError::InvalidRequest(_)), "{err:?}");
+    assert!(h
+        .store
+        .list_session_vtxos(&session_b.session_id, None)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn funding_address_policy_pubkey_matching_ignores_unrelated_wallet_vtxos() {
+    let h = setup_harness().await;
+    let session = h
+        .create_session_with_treasury(pending_session_command(&h, 20_000, 1_700_010_000))
+        .await
+        .unwrap();
+    let funding = h
+        .manager
+        .session_funding_address(&session.session_id)
+        .await
+        .unwrap();
+    let lock_hex = session.policy_lock.canonical_lock_hex();
+    let secp = Secp256k1::new();
+    let other_pubkey = PublicKey::from_secret_key(
+        &secp,
+        &SecretKey::from_slice(&[0x77; 32]).unwrap(),
+    );
+    let unrelated = h.backend.fund_wallet_vtxo(
+        None,
+        Some(funding.address.clone()),
+        other_pubkey,
+        10_000,
+        lock_hex.clone(),
+        900_000,
+        0,
+    );
+    let wrong_address = h.backend.fund_wallet_vtxo(
+        None,
+        Some("ark1different-funding-address".to_string()),
+        funding.user_pubkey,
+        9_000,
+        lock_hex.clone(),
+        900_000,
+        0,
+    );
+
+    let synced = h.manager.sync_session(&session.session_id).await.unwrap();
+    assert_eq!(synced.session.status, SessionStatus::PendingFunding);
+    assert!(synced.vtxos.is_empty());
+    assert!(synced.late_vtxos.is_empty());
+
+    let matching = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        15_000,
+        lock_hex,
+        900_000,
+    );
+    let synced = h.manager.sync_session(&session.session_id).await.unwrap();
+    assert_eq!(synced.session.status, SessionStatus::Active);
+    assert_eq!(synced.vtxos.len(), 1);
+    assert_eq!(synced.vtxos[0].outpoint, matching.outpoint);
+    assert!(synced.vtxos.iter().all(|v| v.outpoint != unrelated.outpoint));
+    assert!(synced.vtxos.iter().all(|v| v.outpoint != wrong_address.outpoint));
+}
+
+#[tokio::test]
+async fn expiry_safety_margin_boundary_enforced_at_sync_and_spend_time() {
+    let h = setup_harness().await;
+    // tip = 850_000, default margin = 1 => require expiry_height > 850_001.
+    let s1 = h
+        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
+        .await
+        .unwrap();
+    let lock1 = s1.policy_lock.canonical_lock_hex();
+    let rejected = h.backend.fund_session_vtxo_with_options(
+        s1.session_id.clone(),
+        10_000,
+        lock1,
+        850_001,
+        0,
+    );
+    let synced = h.manager.sync_session(&s1.session_id).await.unwrap();
+    assert_eq!(synced.session.status, SessionStatus::PendingFunding);
+    assert!(synced.vtxos.is_empty());
+    assert_eq!(synced.late_vtxos.len(), 1);
+    assert_eq!(synced.late_vtxos[0].outpoint, rejected.outpoint);
+    assert!(synced.late_vtxos[0].reason.contains("EXPIRY"));
+
+    let s2 = h
+        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
+        .await
+        .unwrap();
+    let s3 = h
+        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
+        .await
+        .unwrap();
+    for session in [&s2, &s3] {
+        h.backend.fund_session_vtxo_with_options(
+            session.session_id.clone(),
+            10_000,
+            session.policy_lock.canonical_lock_hex(),
+            850_002,
+            0,
+        );
+        let synced = h.manager.sync_session(&session.session_id).await.unwrap();
+        assert_eq!(synced.session.status, SessionStatus::Active);
+        assert_eq!(synced.vtxos.len(), 1);
+    }
+
+    // At tip 850_000, expiry 850_002 is above 850_001 and spendable.
+    let ok = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: s2.session_id.clone(),
+            idempotency_key: "expiry-ok-at-boundary".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 5_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok.requested_sats, 5_000);
+
+    // Advance to tip 850_001: min exclusive = 850_002, so expiry 850_002 is now rejected.
+    h.advance(1, 600);
+    let err = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: s3.session_id.clone(),
+            idempotency_key: "expiry-rejected-at-spend".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 5_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ArkgateError::NoSpendableVtxo(5_000)),
+        "unexpected error: {err:?}"
+    );
+    let details = h.manager.get_session(&s3.session_id).await.unwrap();
+    assert_eq!(details.session.spent_sats, 0);
+    assert_eq!(details.vtxos[0].status, VtxoStatus::Available);
+}
+
+#[tokio::test]
+async fn active_topup_and_closed_funding_are_recorded_late_and_never_spendable() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 100_000, &[10_000], 144, 1_700_010_000).await;
+    let funding = h
+        .manager
+        .session_funding_address(&session.session_id)
+        .await
+        .unwrap();
+    let lock_hex = session.policy_lock.canonical_lock_hex();
+
+    let late_topup = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        20_000,
+        lock_hex.clone(),
+        900_000,
+    );
+    let synced = h.manager.sync_session(&session.session_id).await.unwrap();
+    assert_eq!(synced.session.status, SessionStatus::Active);
+    assert_eq!(synced.vtxos.len(), 1);
+    assert_eq!(synced.late_vtxos.len(), 1);
+    assert_eq!(synced.late_vtxos[0].outpoint, late_topup.outpoint);
+    assert_eq!(synced.late_vtxos[0].address, funding.address);
+    assert!(synced.late_vtxos[0].reason.contains("ACTIVE"));
+
+    let err = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "spend-late-topup".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 15_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ArkgateError::NoSpendableVtxo(15_000)),
+        "late funding must never become spendable: {err:?}"
+    );
+
+    h.manager.close_session(&session.session_id).await.unwrap();
+    let late_closing = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        30_000,
+        lock_hex.clone(),
+        900_000,
+    );
+    let err = h
+        .manager
+        .sync_session(&session.session_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ArkgateError::InvalidRequest(_)));
+
+    h.manager.close_session(&session.session_id).await.unwrap();
+    let late_closed = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        40_000,
+        lock_hex,
+        900_000,
+    );
+    let err = h
+        .manager
+        .sync_session(&session.session_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ArkgateError::InvalidRequest(_)));
+
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.status, SessionStatus::Closed);
+    assert_eq!(details.vtxos.len(), 1);
+    assert_eq!(details.late_vtxos.len(), 3);
+    let late_outpoints: Vec<_> = details
+        .late_vtxos
+        .iter()
+        .map(|late| late.outpoint)
+        .collect();
+    assert!(late_outpoints.contains(&late_topup.outpoint));
+    assert!(late_outpoints.contains(&late_closing.outpoint));
+    assert!(late_outpoints.contains(&late_closed.outpoint));
+    assert!(details
+        .vtxos
+        .iter()
+        .all(|v| !late_outpoints.contains(&v.outpoint)));
+}
+
+#[tokio::test]
+async fn single_input_spend_rejects_split_balance_and_matches_backend_consumed_input() {
+    let h = setup_harness().await;
+    let split = create_funded_session(&h, 12_000, &[6_000, 6_000], 144, 1_700_010_000).await;
+    let err = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: split.session_id.clone(),
+            idempotency_key: "split-balance".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 10_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ArkgateError::NoSpendableVtxo(10_000)),
+        "multiple small vtxos must not be combined: {err:?}"
+    );
+    assert!(h.backend.spent_outpoints().is_empty());
+
+    let session = h
+        .create_session_with_treasury(pending_session_command(&h, 100_000, 1_700_010_000))
+        .await
+        .unwrap();
+    let lock_hex = session.policy_lock.canonical_lock_hex();
+    // Same expiry: Bark orders deepest exit depth first.
+    let shallow = h.backend.fund_session_vtxo_with_options(
+        session.session_id.clone(),
+        5_000,
+        lock_hex.clone(),
+        900_000,
+        2,
+    );
+    let deep = h.backend.fund_session_vtxo_with_options(
+        session.session_id.clone(),
+        10_000,
+        lock_hex,
+        900_000,
+        5,
+    );
+    let synced = h.manager.sync_session(&session.session_id).await.unwrap();
+    assert_eq!(synced.session.status, SessionStatus::Active);
+    assert_eq!(synced.vtxos.len(), 2);
+    let deep_record = synced
+        .vtxos
+        .iter()
+        .find(|v| v.outpoint == deep.outpoint)
+        .unwrap()
+        .clone();
+
+    let auth = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "single-input-parity".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 4_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(auth.input_vtxo_id, deep_record.vtxo_id);
+    assert_eq!(auth.change_sats, 6_000);
+    assert_eq!(h.backend.spent_outpoints(), vec![deep.outpoint]);
+
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    let deep_after = details
+        .vtxos
+        .iter()
+        .find(|v| v.vtxo_id == deep_record.vtxo_id)
+        .unwrap();
+    assert_eq!(deep_after.status, VtxoStatus::SpentOffchain);
+    let shallow_after = details
+        .vtxos
+        .iter()
+        .find(|v| v.outpoint == shallow.outpoint)
+        .unwrap();
+    assert_eq!(shallow_after.status, VtxoStatus::Available);
+}
+
+#[tokio::test]
+async fn dust_change_opt_in_persists_warning_replays_and_zero_change_is_allowed() {
+    let h = setup_harness().await;
+    h.backend.set_l1_fee_rate(20); // floor = 250 * 20 * 1.5 = 7_500 sats
+    let session = create_funded_session(&h, 50_000, &[20_000], 144, 1_700_010_000).await;
+
+    let rejected = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "dust-default-reject".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 15_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            rejected,
+            ArkgateError::Policy(PolicyError::BelowExitFloor {
+                amount_sats: 5_000,
+                exit_floor_sats: 7_500,
+            })
+        ),
+        "unexpected error: {rejected:?}"
+    );
+
+    let cmd = AuthorizeSpendCommand {
+        session_id: session.session_id.clone(),
+        idempotency_key: "dust-opt-in".to_string(),
+        destination: h.payee_ok.clone(),
+        amount_sats: 15_000,
+        fee_sats: 0,
+        explicit_outputs: None,
+        allow_dust_change: true,
+    };
+    let auth = h.manager.authorize_spend(cmd.clone()).await.unwrap();
+    assert!(auth.allow_dust_change);
+    assert!(auth.change_below_exit_floor);
+    assert_eq!(
+        auth.dust_change_warning,
+        Some(vtxorun_core::DustChangeWarning {
+            change_sats: 5_000,
+            exit_floor_sats: 7_500,
+        })
+    );
+    assert_eq!(auth.exit_floor_sats, 7_500);
+    assert_eq!(auth.change_sats, 5_000);
+
+    let replay = h.manager.authorize_spend(cmd.clone()).await.unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.decision_id, auth.decision_id);
+    assert!(replay.allow_dust_change);
+    assert_eq!(replay.dust_change_warning, auth.dust_change_warning);
+    assert_eq!(replay.exit_floor_sats, auth.exit_floor_sats);
+
+    let persisted = h
+        .store
+        .get_decision_by_idempotency_key(&session.session_id, "dust-opt-in")
+        .await
+        .unwrap()
+        .unwrap();
+    let payload: SpendAuthorization =
+        serde_json::from_str(persisted.decision_payload_json.as_deref().unwrap()).unwrap();
+    assert!(payload.allow_dust_change);
+    assert_eq!(payload.dust_change_warning, auth.dust_change_warning);
+
+    let mut conflicting = cmd;
+    conflicting.allow_dust_change = false;
+    let conflict = h.manager.authorize_spend(conflicting).await.unwrap_err();
+    assert!(
+        matches!(conflict, ArkgateError::IdempotencyConflict(_)),
+        "unexpected error: {conflict:?}"
+    );
+
+    let zero_change_session =
+        create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+    let zero = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: zero_change_session.session_id.clone(),
+            idempotency_key: "zero-change".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 10_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(zero.change_sats, 0);
+    assert!(!zero.change_below_exit_floor);
+    assert!(zero.dust_change_warning.is_none());
+    assert!(zero.change_vtxo_id.is_none());
+}
+
+#[tokio::test]
+async fn http_dust_change_opt_in_and_flag_conflict() {
+    let h = setup_harness().await;
+    h.backend.set_l1_fee_rate(20);
+    let session = create_funded_session(&h, 50_000, &[20_000], 144, 1_700_010_000).await;
+    let app = router(h.manager.clone());
+    let destination = Destination(h.payee_ok.0.clone());
+    let signature = h.sign_spend_with_dust(
+        &session.session_id,
+        &destination,
+        15_000,
+        0,
+        "http-dust-1",
+        None,
+        true,
+    );
+    let body = serde_json::json!({
+        "idempotency_key": "http-dust-1",
+        "destination": h.payee_ok.0,
+        "amount_sats": 15_000,
+        "fee_sats": 0,
+        "allow_dust_change": true,
+        "agent_signature_hex": signature
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let auth: SpendAuthorization = serde_json::from_slice(&bytes).unwrap();
+    assert!(auth.change_below_exit_floor);
+    assert_eq!(
+        auth.dust_change_warning,
+        Some(vtxorun_core::DustChangeWarning {
+            change_sats: 5_000,
+            exit_floor_sats: 7_500,
+        })
+    );
+
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    let replay_bytes = axum::body::to_bytes(replay_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let replay: SpendAuthorization = serde_json::from_slice(&replay_bytes).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.dust_change_warning, auth.dust_change_warning);
+
+    let conflict_sig = h.sign_spend_with_dust(
+        &session.session_id,
+        &destination,
+        15_000,
+        0,
+        "http-dust-1",
+        None,
+        false,
+    );
+    let conflict_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "idempotency_key": "http-dust-1",
+                        "destination": h.payee_ok.0,
+                        "amount_sats": 15_000,
+                        "fee_sats": 0,
+                        "allow_dust_change": false,
+                        "agent_signature_hex": conflict_sig
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn sync_detects_refresh_replacement_and_preserves_bound_outpoints() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 10_000, &[10_000], 144, 1_700_010_000).await;
+    let bound_outpoint = h
+        .manager
+        .get_session(&session.session_id)
+        .await
+        .unwrap()
+        .vtxos[0]
+        .outpoint;
+
+    let again = h.manager.sync_session(&session.session_id).await.unwrap();
+    assert_eq!(again.vtxos.len(), 1);
+    assert_eq!(again.vtxos[0].outpoint, bound_outpoint);
+
+    let replacement = h
+        .backend
+        .simulate_refresh_replace(bound_outpoint)
+        .unwrap();
+    assert_ne!(replacement.outpoint, bound_outpoint);
+    let err = h
+        .manager
+        .sync_session(&session.session_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ArkgateError::Backend(BackendError::TxRejected(_))),
+        "unexpected error: {err:?}"
+    );
+
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.vtxos.len(), 1);
+    assert_eq!(details.vtxos[0].outpoint, bound_outpoint);
+    assert_eq!(details.vtxos[0].status, VtxoStatus::Available);
+    assert!(details
+        .vtxos
+        .iter()
+        .all(|v| v.outpoint != replacement.outpoint));
+}
+
+#[tokio::test]
+async fn expired_recovery_session_records_late_funding_without_binding() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 20_000, &[10_000, 10_000], 144, 1_700_001_000).await;
+    let vtxo_id = h
+        .store
+        .list_session_vtxos(&session.session_id, Some(VtxoStatus::Available))
+        .await
+        .unwrap()[0]
+        .vtxo_id
+        .clone();
+    h.advance(144, 56_400);
+    h.manager
+        .recover_expired_vtxo(
+            &session.session_id,
+            &vtxo_id,
+            h.treasury.clone(),
+            500,
+            "late-expired-recovery".to_string(),
+        )
+        .await
+        .unwrap();
+    let before = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(before.session.status, SessionStatus::ExpiredRecovery);
+
+    let late = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        30_000,
+        session.policy_lock.canonical_lock_hex(),
+        900_000,
+    );
+    let err = h
+        .manager
+        .sync_session(&session.session_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ArkgateError::InvalidRequest(_)));
+
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.status, SessionStatus::ExpiredRecovery);
+    assert_eq!(details.vtxos.len(), 2);
+    assert_eq!(details.late_vtxos.len(), 1);
+    assert_eq!(details.late_vtxos[0].outpoint, late.outpoint);
+    assert!(details.vtxos.iter().all(|v| v.outpoint != late.outpoint));
+}
+
+#[tokio::test]
+async fn binding_rejects_outpoints_in_active_spend_or_sweep_states() {
+    let h = setup_harness().await;
+    let session = h
+        .create_session_with_treasury(pending_session_command(&h, 30_000, 1_700_010_000))
+        .await
+        .unwrap();
+    let funding = h
+        .manager
+        .session_funding_address(&session.session_id)
+        .await
+        .unwrap();
+    let lock_hex = session.policy_lock.canonical_lock_hex();
+    let statuses = [
+        VtxoStatus::Reserved,
+        VtxoStatus::SpentOffchain,
+        VtxoStatus::Sweeping,
+    ];
+    for (idx, status) in statuses.into_iter().enumerate() {
+        let outpoint: OutPoint = format!(
+            "{:064x}:0",
+            0xabc0u32 + idx as u32
+        )
+        .parse()
+        .unwrap();
+        let record = vtxorun_core::VtxoRecord {
+            vtxo_id: vtxorun_core::VtxoId::new(),
+            session_id: session.session_id.clone(),
+            outpoint,
+            amount_sats: 1_000,
+            status,
+            policy_lock_hex: lock_hex.clone(),
+            anchor_height: 850_000,
+            expiry_height: 900_000,
+            exit_depth: 0,
+            reserved_by_decision_id: None,
+            spent_by_txid: None,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        };
+        h.store.insert_vtxo(record).await.unwrap();
+        let candidate = DiscoveredVtxo {
+            outpoint,
+            amount_sats: 1_000,
+            policy_lock_hex: lock_hex.clone(),
+            anchor_height: 850_000,
+            expiry_height: 900_000,
+            exit_depth: 0,
+            user_pubkey: funding.user_pubkey,
+        };
+        let err = h
+            .store
+            .bind_pending_funding_vtxos(
+                &session.session_id,
+                &funding.user_pubkey,
+                &lock_hex,
+                vec![candidate],
+                1_700_000_001,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ArkgateError::InvalidRequest(_)),
+            "status {status} should reject binding: {err:?}"
+        );
     }
 }

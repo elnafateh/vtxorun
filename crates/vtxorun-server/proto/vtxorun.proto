@@ -49,6 +49,20 @@ message VtxoMessage {
   optional string spent_by_txid = 10;
   int64 created_at = 11;
   int64 updated_at = 12;
+  uint32 exit_depth = 13;
+}
+
+message UnassignedFundingMessage {
+  string outpoint = 1;
+  string session_id = 2;
+  string address = 3;
+  string user_pubkey_hex = 4;
+  uint64 amount_sats = 5;
+  uint32 anchor_height = 6;
+  uint32 expiry_height = 7;
+  uint32 exit_depth = 8;
+  string reason = 9;
+  int64 discovered_at = 10;
 }
 
 message SessionDetailsMessage {
@@ -57,6 +71,8 @@ message SessionDetailsMessage {
   string recovery_status = 3;
   optional string sweep_txid = 4;
   bool exit_maturing = 5;
+  string funding_address = 6;
+  repeated UnassignedFundingMessage late_vtxos = 7;
 }
 
 message CreateSessionRequest {
@@ -101,6 +117,7 @@ message SpendRequest {
   uint64 fee_sats = 5;
   string agent_signature_hex = 6;
   repeated ArkOutputSpecMessage explicit_outputs = 7;
+  bool allow_dust_change = 8;
 }
 
 message PolicyCoSignArtifactMessage {
@@ -126,6 +143,10 @@ message SpendResponse {
   bool replayed = 11;
   string spend_intent_digest_hex = 12;
   PolicyCoSignArtifactMessage policy_cosign = 13;
+  bool allow_dust_change = 14;
+  bool change_below_exit_floor = 15;
+  bool dust_change_warning = 16;
+  uint64 exit_floor_sats = 17;
 }
 
 message RecoverRequest {

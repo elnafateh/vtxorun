@@ -443,10 +443,47 @@ pub struct VtxoRecord {
     pub policy_lock_hex: String,
     pub anchor_height: u32,
     pub expiry_height: u32,
+    #[serde(default)]
+    pub exit_depth: u16,
     pub reserved_by_decision_id: Option<DecisionId>,
     pub spent_by_txid: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+
+/// Persisted 1:1 binding between a session and its stable Ark funding address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFunding {
+    pub session_id: SessionId,
+    pub address: String,
+    pub key_index: u32,
+    pub user_pubkey: PublicKey,
+    pub created_at: i64,
+}
+
+/// Funding vTXO that arrived for an address/session that could not accept it
+/// (for example a top-up to an ACTIVE session or funding arriving after close).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnassignedFunding {
+    pub outpoint: OutPoint,
+    pub session_id: SessionId,
+    pub address: String,
+    pub user_pubkey: PublicKey,
+    pub amount_sats: u64,
+    pub anchor_height: u32,
+    pub expiry_height: u32,
+    #[serde(default)]
+    pub exit_depth: u16,
+    pub reason: String,
+    pub discovered_at: i64,
+}
+
+/// Advisory warning attached to a spend that opted into below-exit-floor change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DustChangeWarning {
+    pub change_sats: u64,
+    pub exit_floor_sats: u64,
 }
 
 /// Kind of signing or authorization action evaluated by the policy engine.

@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ark::vtxo::policy::signing::VtxoSigner;
 use ark::Address as ArkAddress;
 use async_trait::async_trait;
-use bark::vtxo::VtxoStateKind;
-use bark::{Config, OpenWalletArgs, Wallet, WalletSeed};
+use bark::vtxo::{VtxoLockHolder, VtxoStateKind};
+use bark::{AutoRefreshStrategy, Config, OpenWalletArgs, Wallet, WalletSeed};
 use bitcoin::absolute::LockTime;
 use bitcoin::sighash::{self, SighashCache};
 use bitcoin::{
@@ -17,8 +17,8 @@ use secp256k1::schnorr::Signature as SchnorrSignature;
 use secp256k1::{Message, Secp256k1};
 
 use crate::backend::{
-    ArkBackend, ArkoorReceipt, ArkoorSubmission, ChainTip, DiscoveredVtxo, RecoverySweepReceipt,
-    RecoverySweepSubmission,
+    ArkBackend, ArkoorReceipt, ArkoorSubmission, ChainTip, DiscoveredVtxo, FundingAddress,
+    RecoverySweepReceipt, RecoverySweepSubmission,
 };
 use crate::error::BackendError;
 use crate::signer::compute_recovery_sweep_digest;
@@ -693,6 +693,10 @@ impl BarkBackend {
             ))
         })?;
         config.change_vtxo_split_factor = 1;
+        // Session-bound funding vTXOs must never be automatically refreshed/replaced by Bark.
+        // Bark still documents a scheduled delegated refresh path when reachable; detection in
+        // `SessionManager::sync_session` rejects any outpoint replacement.
+        config.auto_refresh_strategy = AutoRefreshStrategy::Disabled;
 
         let wallet = Wallet::open(
             network,
@@ -738,7 +742,28 @@ impl BarkBackend {
         self.network
     }
 
-    /// Derives a fresh Ark receive address (`ark1...`/`tark1...`) for funding the wallet.
+    /// Allocates a fresh session-bound Ark funding address using `new_address_with_index()`.
+    pub async fn allocate_session_funding_address(&self) -> Result<FundingAddress, BackendError> {
+        let (address, key_index) = self.wallet.new_address_with_index().await.map_err(|e| {
+            BackendError::Unavailable(format!(
+                "bark failed to derive indexed Ark receive address: {e:#}"
+            ))
+        })?;
+        let user_pubkey = address.policy().user_pubkey().ok_or_else(|| {
+            BackendError::Internal(
+                "bark Ark address policy does not expose a single user pubkey".to_string(),
+            )
+        })?;
+        Ok(FundingAddress {
+            address: address.to_string(),
+            key_index,
+            user_pubkey,
+        })
+    }
+
+    /// Deprecated: mints an unbound Ark receive address. Funding addresses must be allocated per
+    /// session through [`ArkBackend::allocate_funding_address`].
+    #[deprecated(note = "use allocate_funding_address for session-bound funding addresses")]
     pub async fn funding_address(&self) -> Result<String, BackendError> {
         self.wallet
             .new_address()
@@ -899,12 +924,21 @@ fn discovered_from_wallet_vtxo(
         )));
     }
 
+    let user_pubkey = vtxo.policy().user_pubkey().ok_or_else(|| {
+        BackendError::Internal(format!(
+            "bark vtxo {} has no single policy user pubkey",
+            vtxo.id()
+        ))
+    })?;
+
     Ok(DiscoveredVtxo {
         outpoint: vtxo.point(),
         amount_sats: vtxo.amount().to_sat(),
         policy_lock_hex: policy_lock_hex.to_string(),
         anchor_height,
         expiry_height: vtxo.expiry_height().to_u32(),
+        exit_depth: vtxo.exit_depth,
+        user_pubkey,
     })
 }
 
@@ -930,12 +964,29 @@ impl ArkBackend for BarkBackend {
         self.network
     }
 
+    #[allow(deprecated)]
     async fn funding_address(&self) -> Result<String, BackendError> {
         BarkBackend::funding_address(self).await
     }
 
+    async fn allocate_funding_address(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<FundingAddress, BackendError> {
+        self.allocate_session_funding_address().await
+    }
+
     async fn sync_wallet(&self) -> Result<(), BackendError> {
         BarkBackend::sync_wallet(self).await
+    }
+
+    async fn list_wallet_outpoints(&self) -> Result<Option<Vec<bitcoin::OutPoint>>, BackendError> {
+        let vtxos = self
+            .wallet
+            .vtxos()
+            .await
+            .map_err(|e| BackendError::Internal(format!("bark vtxo listing failed: {e:#}")))?;
+        Ok(Some(vtxos.into_iter().map(|vtxo| vtxo.point()).collect()))
     }
 
     /// Lists spendable Bark vTXOs under the wallet's configured policy lock.
@@ -1019,31 +1070,82 @@ impl ArkBackend for BarkBackend {
             .await
             .map_err(|e| BackendError::TxRejected(format!("invalid arkoor destination: {e}")))?;
 
+        // Bark 0.9.1 has no public explicit-input arkoor entry point. Lock every other
+        // spendable wallet vTXO so Bark's internal selector can only consume the exact
+        // outpoint vtxorun reserved and signed.
+        let spendable = self.wallet.spendable_vtxos().await.map_err(|e| {
+            BackendError::Internal(format!("bark spendable vtxo lookup failed: {e:#}"))
+        })?;
+        if !spendable.iter().any(|vtxo| vtxo.id() == input_vtxo_id) {
+            return Err(BackendError::TxRejected(format!(
+                "bark vtxo {} is not spendable for arkoor payment",
+                submission.input_outpoint
+            )));
+        }
+        let guarded_ids: Vec<ark::VtxoId> = spendable
+            .iter()
+            .filter(|vtxo| vtxo.id() != input_vtxo_id)
+            .map(|vtxo| vtxo.id())
+            .collect();
+        let guard_holder = VtxoLockHolder::Action {
+            id: format!(
+                "vtxorun-arkoor-guard-{}-{}",
+                submission.session_id, submission.input_outpoint
+            ),
+        };
+        if !guarded_ids.is_empty() {
+            self.wallet
+                .lock_vtxos(&guarded_ids, Some(guard_holder.clone()))
+                .await
+                .map_err(|e| {
+                    BackendError::TxRejected(format!(
+                        "failed to isolate arkoor input {}: {e:#}",
+                        submission.input_outpoint
+                    ))
+                })?;
+        }
+
         let change_anchor_height = if submission.change_sats > 0 {
             Some(self.chain_height("recording arkoor change vtxo").await?)
         } else {
             None
         };
 
-        let movement_id = self
+        let payment_result = self
             .wallet
             .send_arkoor_payment(&address, Amount::from_sat(submission.requested_sats))
-            .await
+            .await;
+
+        if !guarded_ids.is_empty() {
+            let _ = self
+                .wallet
+                .unlock_vtxos(&guarded_ids, Some(guard_holder))
+                .await;
+        }
+
+        let movement_id = payment_result
             .map_err(|e| BackendError::TxRejected(format!("bark arkoor payment failed: {e:#}")))?;
 
-        let change_vtxo = if let Some(anchor_height) = change_anchor_height {
-            let history = self.wallet.history().await.map_err(|e| {
-                BackendError::Internal(format!("bark history lookup failed: {e:#}"))
+        let history = self.wallet.history().await.map_err(|e| {
+            BackendError::Internal(format!("bark history lookup failed: {e:#}"))
+        })?;
+        let movement = history
+            .iter()
+            .find(|movement| movement.id == movement_id)
+            .ok_or_else(|| {
+                BackendError::Internal(format!(
+                    "bark movement {} missing after arkoor payment",
+                    movement_id.0
+                ))
             })?;
-            let movement = history
-                .iter()
-                .find(|movement| movement.id == movement_id)
-                .ok_or_else(|| {
-                    BackendError::Internal(format!(
-                        "bark movement {} missing after arkoor payment",
-                        movement_id.0
-                    ))
-                })?;
+        if movement.input_vtxos.len() != 1 || movement.input_vtxos[0] != input_vtxo_id {
+            return Err(BackendError::TxRejected(format!(
+                "bark arkoor payment consumed inputs {:?}, expected only {}",
+                movement.input_vtxos, submission.input_outpoint
+            )));
+        }
+
+        let change_vtxo = if let Some(anchor_height) = change_anchor_height {
             let change_id = movement.output_vtxos.first().copied().ok_or_else(|| {
                 BackendError::Internal(format!(
                     "bark movement {} produced no change vtxo for expected {} sats",
@@ -1332,6 +1434,7 @@ mod tests {
             policy_lock_hex: session.policy_lock.canonical_lock_hex(),
             anchor_height: 850_000,
             expiry_height: 900_000,
+            exit_depth: 0,
             reserved_by_decision_id: None,
             spent_by_txid: None,
             created_at: 100,

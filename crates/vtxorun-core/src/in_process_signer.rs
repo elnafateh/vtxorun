@@ -277,7 +277,10 @@ impl PolicySigner for InProcessPolicySigner {
                 exit_floor_sats,
             });
         }
-        if expected_change_sats > 0 && expected_change_sats < exit_floor_sats {
+        if expected_change_sats > 0
+            && expected_change_sats < exit_floor_sats
+            && !req.allow_dust_change
+        {
             return Err(PolicyError::BelowExitFloor {
                 amount_sats: expected_change_sats,
                 exit_floor_sats,

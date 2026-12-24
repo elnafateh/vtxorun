@@ -32,6 +32,7 @@ pub use grpc_uds::{
 pub use manager::{
     AuthorizeSpendCommand, Clock, CreateSessionCommand, PolicyCoSignArtifact,
     RecoverySweepAuthorization, SessionDetails, SessionManager, SpendAuthorization, SystemClock,
+    DEFAULT_VTXO_EXPIRY_SAFETY_MARGIN_BLOCKS,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +71,9 @@ pub struct AuthorizeSpendRequest {
     pub fee_sats: u64,
     #[serde(default)]
     pub explicit_outputs: Option<Vec<ArkOutputSpec>>,
+    /// Opt-in to allow change below the dynamic exit floor with a persisted warning.
+    #[serde(default)]
+    pub allow_dust_change: bool,
     #[serde(
         default,
         alias = "agent_signature",
@@ -107,9 +111,22 @@ pub struct HealthResponse {
     pub status: &'static str,
 }
 
+/// Wallet policy/recovery key discovery response.
+///
+/// Unbound funding addresses are intentionally not minted here. Use
+/// `GET /v1/sessions/{id}/funding-address` as the sole funding-address path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalletAddressResponse {
+    pub policy_pubkey_hex: String,
+    pub recovery_pubkey_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionFundingAddressResponse {
+    pub session_id: String,
     pub address: String,
+    pub key_index: u32,
+    pub user_pubkey_hex: String,
     pub policy_pubkey_hex: String,
     pub recovery_pubkey_hex: String,
 }
@@ -159,9 +176,7 @@ async fn health() -> Json<HealthResponse> {
 async fn wallet_address(
     State(mgr): State<Arc<SessionManager>>,
 ) -> Result<Json<WalletAddressResponse>, ApiError> {
-    let address = mgr.funding_address().await?;
     Ok(Json(WalletAddressResponse {
-        address,
         policy_pubkey_hex: mgr.policy_pubkey_hex().unwrap_or_default(),
         recovery_pubkey_hex: mgr.recovery_pubkey_hex().unwrap_or_default(),
     }))
@@ -170,11 +185,14 @@ async fn wallet_address(
 async fn session_funding_address(
     State(mgr): State<Arc<SessionManager>>,
     Path(session_id): Path<String>,
-) -> Result<Json<WalletAddressResponse>, ApiError> {
-    let _ = mgr.get_session(&SessionId(session_id)).await?;
-    let address = mgr.funding_address().await?;
-    Ok(Json(WalletAddressResponse {
-        address,
+) -> Result<Json<SessionFundingAddressResponse>, ApiError> {
+    let session_id = SessionId(session_id);
+    let funding = mgr.session_funding_address(&session_id).await?;
+    Ok(Json(SessionFundingAddressResponse {
+        session_id: funding.session_id.0,
+        address: funding.address,
+        key_index: funding.key_index,
+        user_pubkey_hex: funding.user_pubkey.to_string(),
         policy_pubkey_hex: mgr.policy_pubkey_hex().unwrap_or_default(),
         recovery_pubkey_hex: mgr.recovery_pubkey_hex().unwrap_or_default(),
     }))
@@ -297,6 +315,7 @@ async fn authorize_spend(
         req.fee_sats,
         &req.idempotency_key,
         req.explicit_outputs.as_deref(),
+        req.allow_dust_change,
     );
     verify_agent_spend_signature(
         &session.policy_lock.agent_pubkey,
@@ -312,6 +331,7 @@ async fn authorize_spend(
             amount_sats: req.amount_sats,
             fee_sats: req.fee_sats,
             explicit_outputs: req.explicit_outputs,
+            allow_dust_change: req.allow_dust_change,
         })
         .await?;
     Ok(Json(auth))
@@ -531,6 +551,7 @@ mod tests {
             0,
             "idem-1",
             None,
+            false,
         );
         let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
         let signature_hex = hex(signature.as_ref());
@@ -552,6 +573,7 @@ mod tests {
             0,
             "idem-1",
             None,
+            false,
         );
         assert_ne!(digest, altered_digest);
         assert!(verify_agent_spend_signature(&pk, altered_digest, &signature_hex).is_err());

@@ -17,7 +17,7 @@ use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use vtxorun_core::{
     ArkBackend, ArkgateError, BarkImportVtxoArgs, DefaultBarkRecoverySweepDriver, Destination,
     DiscoveredVtxo, InProcessPolicySigner, PolicyAction, PolicyDecision, PolicyLock,
-    SessionStatus, VtxoStatus,
+    SessionFunding, SessionStatus, VtxoStatus,
 };
 use vtxorun_server::{
     AuthorizeSpendCommand, BarkBackendConfig, CreateSessionCommand, SessionManager,
@@ -140,37 +140,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         skip_recovery: true,
     };
     let backend = Arc::new(config.open().await.unwrap());
-
-    // Seed a spendable, wallet-owned VTXO into Bark so the default recovery driver can start
-    // its unilateral exit path without any live Ark server or chain access beyond fake Esplora.
-    let (user_keypair, _) = backend
-        .wallet()
-        .derive_store_next_keypair()
-        .await
-        .unwrap();
-    let spec = DummyTestVtxoSpec {
-        amount: Amount::from_sat(20_000),
-        fee: Amount::from_sat(330),
-        user_keypair,
-        ..Default::default()
-    };
-    let (funding_tx, bark_vtxo) = spec.build();
-    {
-        let mut txs = esplora_state.txs.lock().unwrap();
-        txs.insert(funding_tx.compute_txid(), funding_tx.clone());
-        txs.insert(bark_vtxo.chain_anchor().txid, funding_tx);
-    }
-    backend
-        .wallet()
-        .import_vtxos(
-            std::slice::from_ref(&bark_vtxo),
-            BarkImportVtxoArgs {
-                skip_status_check: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    assert_eq!(backend.wallet().config().auto_refresh_strategy.to_string(), "disabled");
 
     let store = Arc::new(SqliteStore::in_memory().unwrap());
     store.migrate().await.unwrap();
@@ -221,6 +191,48 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         .await
         .unwrap();
 
+    // The offline test has no reachable Ark server, so seed the persisted funding record
+    // directly from a wallet-derived keypair instead of calling new_address_with_index().
+    let (user_keypair, funding_key_index) = backend
+        .wallet()
+        .derive_store_next_keypair()
+        .await
+        .unwrap();
+    let funding_pubkey = user_keypair.public_key();
+    let funding = store
+        .insert_session_funding(SessionFunding {
+            session_id: session.session_id.clone(),
+            address: format!("tark1offlinefunding{:055}", funding_key_index),
+            key_index: funding_key_index,
+            user_pubkey: funding_pubkey,
+            created_at: tip.unix_time,
+        })
+        .await
+        .unwrap();
+    let spec = DummyTestVtxoSpec {
+        amount: Amount::from_sat(20_000),
+        fee: Amount::from_sat(330),
+        user_keypair,
+        ..Default::default()
+    };
+    let (funding_tx, bark_vtxo) = spec.build();
+    {
+        let mut txs = esplora_state.txs.lock().unwrap();
+        txs.insert(funding_tx.compute_txid(), funding_tx.clone());
+        txs.insert(bark_vtxo.chain_anchor().txid, funding_tx);
+    }
+    backend
+        .wallet()
+        .import_vtxos(
+            std::slice::from_ref(&bark_vtxo),
+            BarkImportVtxoArgs {
+                skip_status_check: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
     let bark_vtxo_amount = bark_vtxo.amount().to_sat();
     let lock_hex = session.policy_lock.canonical_lock_hex();
     let bark_discovered = DiscoveredVtxo {
@@ -228,27 +240,33 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         amount_sats: bark_vtxo_amount,
         policy_lock_hex: lock_hex.clone(),
         anchor_height: 850_000,
-        expiry_height: 900_000,
+        expiry_height: 900_001,
+        exit_depth: bark_vtxo.exit_depth(),
+        user_pubkey: funding.user_pubkey,
     };
-    manager
-        .fund_and_activate_session(&session.session_id, bark_discovered)
-        .await
-        .unwrap();
 
     // Second store-only vTXO is used to verify store reservation + idempotency bookkeeping
-    // alongside the same Bark-backed session.
+    // alongside the same Bark-backed session. Bind both transactionally while PENDING_FUNDING.
     let store_only_outpoint: bitcoin::OutPoint =
         format!("{}:1", "bb".repeat(32)).parse().unwrap();
-    manager
-        .fund_and_activate_session(
+    store
+        .bind_pending_funding_vtxos(
             &session.session_id,
-            DiscoveredVtxo {
-                outpoint: store_only_outpoint,
-                amount_sats: 5_000,
-                policy_lock_hex: lock_hex,
-                anchor_height: 850_000,
-                expiry_height: 900_000,
-            },
+            &funding.user_pubkey,
+            &lock_hex,
+            vec![
+                bark_discovered,
+                DiscoveredVtxo {
+                    outpoint: store_only_outpoint,
+                    amount_sats: 5_000,
+                    policy_lock_hex: lock_hex.clone(),
+                    anchor_height: 850_000,
+                    expiry_height: 900_000,
+                    exit_depth: 0,
+                    user_pubkey: funding.user_pubkey,
+                },
+            ],
+            tip.unix_time,
         )
         .await
         .unwrap();
@@ -263,6 +281,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
             amount_sats: 10_000,
             fee_sats: 0,
             explicit_outputs: None,
+            allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -293,6 +312,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
             request_hash,
             4_000,
             0,
+            tip.height,
             tip.unix_time,
         )
         .await
@@ -337,6 +357,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
             request_hash,
             4_000,
             0,
+            tip.height,
             tip.unix_time + 1,
         )
         .await
@@ -355,6 +376,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
             "different-request-hash",
             4_000,
             0,
+            tip.height,
             tip.unix_time + 1,
         )
         .await

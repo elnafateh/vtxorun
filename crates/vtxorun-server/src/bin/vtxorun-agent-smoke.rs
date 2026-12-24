@@ -222,6 +222,7 @@ async fn main() -> SmokeResult<()> {
         0,
         "agent-smoke-cross-role-probe",
         None,
+        false,
     );
     let recovery_as_agent = sign_digest(&secp, &recovery_secret, probe_digest);
     expect_code(
@@ -234,6 +235,7 @@ async fn main() -> SmokeResult<()> {
                 fee_sats: 0,
                 agent_signature_hex: recovery_as_agent,
                 explicit_outputs: Vec::new(),
+                allow_dust_change: false,
             })
             .await,
         Code::InvalidArgument,
@@ -248,6 +250,7 @@ async fn main() -> SmokeResult<()> {
             fee_sats: 0,
             agent_signature_hex: String::new(),
             explicit_outputs: Vec::new(),
+                allow_dust_change: false,
         })
         .await
         .unwrap_err();
@@ -301,6 +304,7 @@ async fn main() -> SmokeResult<()> {
         0,
         spend_idem,
         None,
+        false,
     );
     let recovery_as_spend_sig = sign_digest(&secp, &recovery_secret, cross_role_spend_digest);
     expect_code(
@@ -313,6 +317,7 @@ async fn main() -> SmokeResult<()> {
                 fee_sats: 0,
                 agent_signature_hex: recovery_as_spend_sig,
                 explicit_outputs: Vec::new(),
+                allow_dust_change: false,
             })
             .await,
         Code::InvalidArgument,
@@ -328,6 +333,7 @@ async fn main() -> SmokeResult<()> {
         fee_sats: 0,
         agent_signature_hex: spend_sig,
         explicit_outputs: Vec::new(),
+                allow_dust_change: false,
     };
     let spend = client.spend(spend_request.clone()).await?.into_inner();
     print_spend("Spend(positive)", &spend);
@@ -351,6 +357,7 @@ async fn main() -> SmokeResult<()> {
         0,
         spend_idem,
         None,
+        false,
     );
     let conflict_sig = sign_digest(&secp, &agent_secret, conflict_digest);
     expect_code(
@@ -363,6 +370,7 @@ async fn main() -> SmokeResult<()> {
                 fee_sats: 0,
                 agent_signature_hex: conflict_sig,
                 explicit_outputs: Vec::new(),
+                allow_dust_change: false,
             })
             .await,
         Code::Aborted,

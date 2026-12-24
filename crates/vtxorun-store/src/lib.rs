@@ -2,8 +2,9 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use vtxorun_core::{
-    ArkgateError, DecisionId, DecisionOutcome, Destination, PolicyAction, PolicyDecision,
-    PolicyError, PolicyLock, Session, SessionId, SessionStatus, VtxoId, VtxoRecord, VtxoStatus,
+    ArkgateError, DecisionId, DecisionOutcome, Destination, DiscoveredVtxo, PolicyAction,
+    PolicyDecision, PolicyError, PolicyLock, Session, SessionFunding, SessionId, SessionStatus,
+    UnassignedFunding, VtxoId, VtxoRecord, VtxoStatus,
 };
 use async_trait::async_trait;
 use bitcoin::OutPoint;
@@ -21,6 +22,9 @@ pub const RECOVERY_INTENTS_MIGRATION_SQL: &str =
 /// Embedded session treasury metadata migration SQL.
 pub const SESSION_TREASURY_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0004_session_treasury.sql");
+/// Embedded session funding address and late/unassigned funding migration SQL.
+pub const SESSION_FUNDING_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0005_session_funding.sql");
 
 /// Atomic reservation returned when reserving a vTXO and session budget for a spend.
 #[derive(Debug, Clone)]
@@ -82,6 +86,7 @@ pub trait SessionStore: Send + Sync {
         request_hash: &str,
         requested_sats: u64,
         fee_sats: u64,
+        min_expiry_height_exclusive: u32,
         now: i64,
     ) -> Result<ReserveOutcome, ArkgateError>;
 
@@ -123,6 +128,40 @@ pub trait SessionStore: Send + Sync {
         request_hash: &str,
         now: i64,
     ) -> Result<(), ArkgateError>;
+
+    async fn get_session_funding(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionFunding>, ArkgateError>;
+
+    async fn insert_session_funding(
+        &self,
+        funding: SessionFunding,
+    ) -> Result<SessionFunding, ArkgateError>;
+
+    async fn get_vtxo_by_outpoint(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<Option<VtxoRecord>, ArkgateError>;
+
+    async fn bind_pending_funding_vtxos(
+        &self,
+        session_id: &SessionId,
+        expected_user_pubkey: &PublicKey,
+        expected_policy_lock_hex: &str,
+        vtxos: Vec<DiscoveredVtxo>,
+        now: i64,
+    ) -> Result<Session, ArkgateError>;
+
+    async fn record_unassigned_funding(
+        &self,
+        record: UnassignedFunding,
+    ) -> Result<(), ArkgateError>;
+
+    async fn list_unassigned_funding(
+        &self,
+        session_id: Option<&SessionId>,
+    ) -> Result<Vec<UnassignedFunding>, ArkgateError>;
 }
 
 /// SQLite-backed implementation of [`SessionStore`] using `BEGIN IMMEDIATE` transactions
@@ -339,13 +378,16 @@ fn row_to_vtxo(row: &rusqlite::Row<'_>) -> Result<VtxoRecord, ArkgateError> {
         row.get::<_, i64>(7).map_err(map_sqlite_err)?,
         "expiry_height",
     )?;
+    let exit_depth = u16::try_from(row.get::<_, i64>(8).map_err(map_sqlite_err)?).map_err(|_| {
+        ArkgateError::Storage("invalid exit_depth value".to_string())
+    })?;
     let reserved_by_decision_id = row
-        .get::<_, Option<String>>(8)
+        .get::<_, Option<String>>(9)
         .map_err(map_sqlite_err)?
         .map(DecisionId);
-    let spent_by_txid = row.get::<_, Option<String>>(9).map_err(map_sqlite_err)?;
-    let created_at = row.get::<_, i64>(10).map_err(map_sqlite_err)?;
-    let updated_at = row.get::<_, i64>(11).map_err(map_sqlite_err)?;
+    let spent_by_txid = row.get::<_, Option<String>>(10).map_err(map_sqlite_err)?;
+    let created_at = row.get::<_, i64>(11).map_err(map_sqlite_err)?;
+    let updated_at = row.get::<_, i64>(12).map_err(map_sqlite_err)?;
 
     Ok(VtxoRecord {
         vtxo_id,
@@ -356,6 +398,7 @@ fn row_to_vtxo(row: &rusqlite::Row<'_>) -> Result<VtxoRecord, ArkgateError> {
         policy_lock_hex,
         anchor_height,
         expiry_height,
+        exit_depth,
         reserved_by_decision_id,
         spent_by_txid,
         created_at,
@@ -448,13 +491,103 @@ fn query_decision_by_key(
     }
 }
 
+fn query_session_funding(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<SessionFunding>, ArkgateError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id, address, key_index, user_pubkey, created_at
+             FROM session_funding
+             WHERE session_id = ?1",
+        )
+        .map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(params![session_id]).map_err(map_sqlite_err)?;
+    match rows.next().map_err(map_sqlite_err)? {
+        Some(row) => {
+            let sid = SessionId(row.get::<_, String>(0).map_err(map_sqlite_err)?);
+            let address = row.get::<_, String>(1).map_err(map_sqlite_err)?;
+            let key_index = i64_to_u32(
+                row.get::<_, i64>(2).map_err(map_sqlite_err)?,
+                "key_index",
+            )?;
+            let pubkey_hex = row.get::<_, String>(3).map_err(map_sqlite_err)?;
+            let user_pubkey = PublicKey::from_str(&pubkey_hex)
+                .map_err(|e| ArkgateError::Storage(format!("invalid session funding pubkey: {e}")))?;
+            let created_at = row.get::<_, i64>(4).map_err(map_sqlite_err)?;
+            Ok(Some(SessionFunding {
+                session_id: sid,
+                address,
+                key_index,
+                user_pubkey,
+                created_at,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+const VTXO_COLUMNS: &str = "vtxo_id, session_id, outpoint, amount_sats, status, policy_lock_hex, anchor_height, expiry_height, exit_depth, reserved_by_decision_id, spent_by_txid, created_at, updated_at";
+
+fn query_vtxo_by_outpoint(
+    conn: &Connection,
+    outpoint: &str,
+) -> Result<Option<VtxoRecord>, ArkgateError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {VTXO_COLUMNS} FROM vtxo_inventory WHERE outpoint = ?1"
+        ))
+        .map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(params![outpoint]).map_err(map_sqlite_err)?;
+    match rows.next().map_err(map_sqlite_err)? {
+        Some(row) => Ok(Some(row_to_vtxo(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn row_to_unassigned(row: &rusqlite::Row<'_>) -> Result<UnassignedFunding, ArkgateError> {
+    let outpoint_str = row.get::<_, String>(0).map_err(map_sqlite_err)?;
+    let outpoint = OutPoint::from_str(&outpoint_str)
+        .map_err(|e| ArkgateError::Storage(format!("invalid unassigned outpoint: {e}")))?;
+    let session_id = SessionId(row.get::<_, String>(1).map_err(map_sqlite_err)?);
+    let address = row.get::<_, String>(2).map_err(map_sqlite_err)?;
+    let pubkey_hex = row.get::<_, String>(3).map_err(map_sqlite_err)?;
+    let user_pubkey = PublicKey::from_str(&pubkey_hex)
+        .map_err(|e| ArkgateError::Storage(format!("invalid unassigned pubkey: {e}")))?;
+    let amount_sats = i64_to_u64(row.get::<_, i64>(4).map_err(map_sqlite_err)?, "amount_sats")?;
+    let anchor_height = i64_to_u32(
+        row.get::<_, i64>(5).map_err(map_sqlite_err)?,
+        "anchor_height",
+    )?;
+    let expiry_height = i64_to_u32(
+        row.get::<_, i64>(6).map_err(map_sqlite_err)?,
+        "expiry_height",
+    )?;
+    let exit_depth = u16::try_from(row.get::<_, i64>(7).map_err(map_sqlite_err)?)
+        .map_err(|_| ArkgateError::Storage("invalid unassigned exit_depth".to_string()))?;
+    let reason = row.get::<_, String>(8).map_err(map_sqlite_err)?;
+    let discovered_at = row.get::<_, i64>(9).map_err(map_sqlite_err)?;
+    Ok(UnassignedFunding {
+        outpoint,
+        session_id,
+        address,
+        user_pubkey,
+        amount_sats,
+        anchor_height,
+        expiry_height,
+        exit_depth,
+        reason,
+        discovered_at,
+    })
+}
+
 fn insert_vtxo_tx(conn: &Connection, vtxo: &VtxoRecord) -> Result<(), ArkgateError> {
     conn.execute(
         "INSERT INTO vtxo_inventory (
             vtxo_id, session_id, outpoint, amount_sats, status, policy_lock_hex,
-            anchor_height, expiry_height, reserved_by_decision_id, spent_by_txid,
-            created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            anchor_height, expiry_height, exit_depth, reserved_by_decision_id,
+            spent_by_txid, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             vtxo.vtxo_id.0,
             vtxo.session_id.0,
@@ -464,6 +597,7 @@ fn insert_vtxo_tx(conn: &Connection, vtxo: &VtxoRecord) -> Result<(), ArkgateErr
             vtxo.policy_lock_hex,
             i64::from(vtxo.anchor_height),
             i64::from(vtxo.expiry_height),
+            i64::from(vtxo.exit_depth),
             vtxo.reserved_by_decision_id.as_ref().map(|d| &d.0),
             vtxo.spent_by_txid,
             vtxo.created_at,
@@ -513,6 +647,28 @@ impl SessionStore for SqliteStore {
                 .map_err(map_sqlite_err)?;
             conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
                 .map_err(map_sqlite_err)?;
+            conn.execute_batch(SESSION_FUNDING_MIGRATION_SQL)
+                .map_err(map_sqlite_err)?;
+            let has_exit_depth = {
+                let mut stmt = conn
+                    .prepare("PRAGMA table_info(vtxo_inventory)")
+                    .map_err(map_sqlite_err)?;
+                let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+                let mut found = false;
+                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                    if row.get::<_, String>(1).map_err(map_sqlite_err)? == "exit_depth" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_exit_depth {
+                conn.execute_batch(
+                    "ALTER TABLE vtxo_inventory ADD COLUMN exit_depth INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(map_sqlite_err)?;
+            }
             Ok(())
         })
         .await
@@ -670,7 +826,7 @@ impl SessionStore for SqliteStore {
                     let mut stmt = conn
                         .prepare(
                             "SELECT vtxo_id, session_id, outpoint, amount_sats, status,
-                                    policy_lock_hex, anchor_height, expiry_height,
+                                    policy_lock_hex, anchor_height, expiry_height, exit_depth,
                                     reserved_by_decision_id, spent_by_txid, created_at, updated_at
                              FROM vtxo_inventory
                              WHERE session_id = ?1 AND status = ?2
@@ -688,7 +844,7 @@ impl SessionStore for SqliteStore {
                     let mut stmt = conn
                         .prepare(
                             "SELECT vtxo_id, session_id, outpoint, amount_sats, status,
-                                    policy_lock_hex, anchor_height, expiry_height,
+                                    policy_lock_hex, anchor_height, expiry_height, exit_depth,
                                     reserved_by_decision_id, spent_by_txid, created_at, updated_at
                              FROM vtxo_inventory
                              WHERE session_id = ?1
@@ -729,6 +885,7 @@ impl SessionStore for SqliteStore {
         request_hash: &str,
         requested_sats: u64,
         fee_sats: u64,
+        min_expiry_height_exclusive: u32,
         now: i64,
     ) -> Result<ReserveOutcome, ArkgateError> {
         let sid = session_id.0.clone();
@@ -791,18 +948,23 @@ impl SessionStore for SqliteStore {
                 let mut stmt = tx
                     .prepare(
                         "SELECT vtxo_id, session_id, outpoint, amount_sats, status,
-                                policy_lock_hex, anchor_height, expiry_height,
+                                policy_lock_hex, anchor_height, expiry_height, exit_depth,
                                 reserved_by_decision_id, spent_by_txid, created_at, updated_at
                          FROM vtxo_inventory
                          WHERE session_id = ?1
                            AND status = 'AVAILABLE'
                            AND amount_sats >= ?2
-                         ORDER BY amount_sats ASC, created_at ASC
+                           AND expiry_height > ?3
+                         ORDER BY expiry_height ASC, exit_depth DESC, amount_sats ASC, created_at ASC
                          LIMIT 1",
                     )
                     .map_err(map_sqlite_err)?;
                 stmt.query_row(
-                    params![sid, u64_to_i64(required_vtxo_sats, "required_vtxo_sats")?],
+                    params![
+                        sid,
+                        u64_to_i64(required_vtxo_sats, "required_vtxo_sats")?,
+                        i64::from(min_expiry_height_exclusive)
+                    ],
                     |row| Ok(row_to_vtxo(row)),
                 )
                 .optional()
@@ -1104,6 +1266,232 @@ impl SessionStore for SqliteStore {
             insert_decision_tx(&tx, &decision)?;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn get_session_funding(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionFunding>, ArkgateError> {
+        let sid = session_id.0.clone();
+        self.with_conn(move |conn| query_session_funding(conn, &sid))
+            .await
+    }
+
+    async fn insert_session_funding(
+        &self,
+        funding: SessionFunding,
+    ) -> Result<SessionFunding, ArkgateError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO session_funding (
+                    session_id, address, key_index, user_pubkey, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    funding.session_id.0,
+                    funding.address,
+                    i64::from(funding.key_index),
+                    funding.user_pubkey.to_string(),
+                    funding.created_at,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(funding)
+        })
+        .await
+    }
+
+    async fn get_vtxo_by_outpoint(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<Option<VtxoRecord>, ArkgateError> {
+        let outpoint = outpoint.to_string();
+        self.with_conn(move |conn| query_vtxo_by_outpoint(conn, &outpoint))
+            .await
+    }
+
+    async fn bind_pending_funding_vtxos(
+        &self,
+        session_id: &SessionId,
+        expected_user_pubkey: &PublicKey,
+        expected_policy_lock_hex: &str,
+        vtxos: Vec<DiscoveredVtxo>,
+        now: i64,
+    ) -> Result<Session, ArkgateError> {
+        let sid = session_id.0.clone();
+        let expected_pubkey = *expected_user_pubkey;
+        let expected_lock = expected_policy_lock_hex.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+
+            let funding = query_session_funding(&tx, &sid)?.ok_or_else(|| {
+                ArkgateError::InvalidRequest(format!(
+                    "session {sid} has no persisted funding address"
+                ))
+            })?;
+            if funding.user_pubkey != expected_pubkey {
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "funding address pubkey mismatch for session {sid}"
+                )));
+            }
+
+            let session = query_session(&tx, &sid)?
+                .ok_or_else(|| ArkgateError::SessionNotFound(sid.clone()))?;
+            if session.status != SessionStatus::PendingFunding {
+                return Err(PolicyError::SessionNotActive(
+                    sid,
+                    session.status.as_str().to_string(),
+                )
+                .into());
+            }
+            let session_lock = session.policy_lock.canonical_lock_hex();
+            if expected_lock != session_lock {
+                return Err(PolicyError::InvalidChangePolicyLock {
+                    expected: session_lock,
+                    actual: expected_lock,
+                }
+                .into());
+            }
+
+            for discovered in vtxos {
+                if discovered.user_pubkey != expected_pubkey {
+                    return Err(ArkgateError::InvalidRequest(format!(
+                        "vtxo {} does not belong to session funding pubkey",
+                        discovered.outpoint
+                    )));
+                }
+                if discovered.policy_lock_hex != session_lock {
+                    return Err(PolicyError::InvalidChangePolicyLock {
+                        expected: session_lock.clone(),
+                        actual: discovered.policy_lock_hex,
+                    }
+                    .into());
+                }
+
+                if let Some(existing) = query_vtxo_by_outpoint(&tx, &discovered.outpoint.to_string())? {
+                    if matches!(
+                        existing.status,
+                        VtxoStatus::Reserved
+                            | VtxoStatus::SpentOffchain
+                            | VtxoStatus::Sweeping
+                    ) {
+                        return Err(ArkgateError::InvalidRequest(format!(
+                            "refusing to bind outpoint {} currently in status {}",
+                            discovered.outpoint, existing.status
+                        )));
+                    }
+                    if existing.session_id.0 != sid {
+                        return Err(ArkgateError::InvalidRequest(format!(
+                            "outpoint {} is already bound to session {}",
+                            discovered.outpoint, existing.session_id
+                        )));
+                    }
+                    continue;
+                }
+
+                let record = VtxoRecord {
+                    vtxo_id: VtxoId::new(),
+                    session_id: SessionId(sid.clone()),
+                    outpoint: discovered.outpoint,
+                    amount_sats: discovered.amount_sats,
+                    status: VtxoStatus::Available,
+                    policy_lock_hex: discovered.policy_lock_hex,
+                    anchor_height: discovered.anchor_height,
+                    expiry_height: discovered.expiry_height,
+                    exit_depth: discovered.exit_depth,
+                    reserved_by_decision_id: None,
+                    spent_by_txid: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                insert_vtxo_tx(&tx, &record)?;
+            }
+
+            let bound_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM vtxo_inventory WHERE session_id = ?1",
+                    params![sid],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            if bound_count > 0 {
+                tx.execute(
+                    "UPDATE sessions SET status = 'ACTIVE', updated_at = ?1
+                     WHERE session_id = ?2 AND status = 'PENDING_FUNDING'",
+                    params![now, sid],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+            let updated = query_session(&tx, &sid)?
+                .ok_or_else(|| ArkgateError::SessionNotFound(sid.clone()))?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    async fn record_unassigned_funding(
+        &self,
+        record: UnassignedFunding,
+    ) -> Result<(), ArkgateError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO unassigned_funding (
+                    outpoint, session_id, address, user_pubkey, amount_sats,
+                    anchor_height, expiry_height, exit_depth, reason, discovered_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    record.outpoint.to_string(),
+                    record.session_id.0,
+                    record.address,
+                    record.user_pubkey.to_string(),
+                    u64_to_i64(record.amount_sats, "amount_sats")?,
+                    i64::from(record.anchor_height),
+                    i64::from(record.expiry_height),
+                    i64::from(record.exit_depth),
+                    record.reason,
+                    record.discovered_at,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_unassigned_funding(
+        &self,
+        session_id: Option<&SessionId>,
+    ) -> Result<Vec<UnassignedFunding>, ArkgateError> {
+        let sid = session_id.map(|id| id.0.clone());
+        self.with_conn(move |conn| {
+            let mut out = Vec::new();
+            let sql = match sid {
+                Some(_) => {
+                    "SELECT outpoint, session_id, address, user_pubkey, amount_sats,
+                            anchor_height, expiry_height, exit_depth, reason, discovered_at
+                     FROM unassigned_funding WHERE session_id = ?1
+                     ORDER BY discovered_at ASC, outpoint ASC"
+                }
+                None => {
+                    "SELECT outpoint, session_id, address, user_pubkey, amount_sats,
+                            anchor_height, expiry_height, exit_depth, reason, discovered_at
+                     FROM unassigned_funding
+                     ORDER BY discovered_at ASC, outpoint ASC"
+                }
+            };
+            let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
+            let mut rows = match &sid {
+                Some(id) => stmt.query(params![id]).map_err(map_sqlite_err)?,
+                None => stmt.query([]).map_err(map_sqlite_err)?,
+            };
+            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                out.push(row_to_unassigned(row)?);
+            }
+            Ok(out)
         })
         .await
     }
