@@ -199,6 +199,11 @@ impl MockArkBackend {
         let guard = self.state.read().expect("mock backend lock poisoned");
         guard.funding_addresses.get(session_id).cloned()
     }
+
+    pub fn allocated_key_index_count(&self) -> u32 {
+        let guard = self.state.read().expect("mock backend lock poisoned");
+        guard.next_key_index
+    }
 }
 
 fn mock_pubkey_for_index(index: u32) -> PublicKey {

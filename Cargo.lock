@@ -3863,6 +3863,7 @@ dependencies = [
  "bip39",
  "bitcoin",
  "prost",
+ "rusqlite",
  "secp256k1 0.29.100",
  "serde",
  "serde_json",

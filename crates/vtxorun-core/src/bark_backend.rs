@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ark::vtxo::policy::signing::VtxoSigner;
 use ark::Address as ArkAddress;
 use async_trait::async_trait;
+use bark::movement::MovementId;
 use bark::vtxo::{VtxoLockHolder, VtxoStateKind};
 use bark::{AutoRefreshStrategy, Config, OpenWalletArgs, Wallet, WalletSeed};
 use bitcoin::absolute::LockTime;
@@ -630,6 +631,8 @@ pub struct BarkBackend {
     data_dir: PathBuf,
     network: Network,
     recovery_sweep_driver: Option<Arc<dyn BarkRecoverySweepDriver>>,
+    /// Serializes the isolate-lock/send/verify/unlock critical section for arkoor spends.
+    spend_guard: tokio::sync::Mutex<()>,
 }
 
 /// Options controlling how [`BarkBackend`] opens its underlying [`Wallet`].
@@ -719,6 +722,7 @@ impl BarkBackend {
             data_dir,
             network,
             recovery_sweep_driver: None,
+            spend_guard: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -777,7 +781,11 @@ impl BarkBackend {
     }
 
     /// Syncs the Bark wallet so new incoming vTXOs become discoverable.
+    ///
+    /// Serialized with arkoor spend guard locks so a sync cannot promote a new
+    /// spendable vTXO between the guard snapshot and `send_arkoor_payment`.
     pub async fn sync_wallet(&self) -> Result<(), BackendError> {
+        let _guard = self.spend_guard.lock().await;
         self.wallet.sync().await;
         Ok(())
     }
@@ -942,6 +950,232 @@ fn discovered_from_wallet_vtxo(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuardedArkoorOutcome {
+    change_anchor_height: Option<u32>,
+    movement_id: MovementId,
+    output_vtxo_ids: Vec<ark::VtxoId>,
+}
+
+#[async_trait]
+trait BarkArkoorOps: Send + Sync {
+    async fn spendable_vtxo_ids(&self) -> Result<Vec<ark::VtxoId>, BackendError>;
+
+    async fn lock_vtxos(
+        &self,
+        ids: &[ark::VtxoId],
+        holder: &VtxoLockHolder,
+    ) -> Result<(), BackendError>;
+
+    async fn unlock_vtxos(
+        &self,
+        ids: &[ark::VtxoId],
+        holder: &VtxoLockHolder,
+    ) -> Result<(), BackendError>;
+
+    async fn chain_height(&self) -> Result<u32, BackendError>;
+
+    async fn send_arkoor_payment(
+        &self,
+        address: &ArkAddress,
+        amount: Amount,
+    ) -> Result<MovementId, BackendError>;
+
+    async fn movement_details(
+        &self,
+        movement_id: MovementId,
+    ) -> Result<(Vec<ark::VtxoId>, Vec<ark::VtxoId>), BackendError>;
+}
+
+struct WalletArkoorOps<'a> {
+    wallet: &'a Wallet,
+}
+
+#[async_trait]
+impl<'a> BarkArkoorOps for WalletArkoorOps<'a> {
+    async fn spendable_vtxo_ids(&self) -> Result<Vec<ark::VtxoId>, BackendError> {
+        let spendable = self.wallet.spendable_vtxos().await.map_err(|e| {
+            BackendError::Internal(format!("bark spendable vtxo lookup failed: {e:#}"))
+        })?;
+        Ok(spendable.into_iter().map(|vtxo| vtxo.id()).collect())
+    }
+
+    async fn lock_vtxos(
+        &self,
+        ids: &[ark::VtxoId],
+        holder: &VtxoLockHolder,
+    ) -> Result<(), BackendError> {
+        self.wallet
+            .lock_vtxos(ids.iter(), Some(holder.clone()))
+            .await
+            .map_err(|e| {
+                BackendError::TxRejected(format!("failed to lock guard vtxos: {e:#}"))
+            })
+    }
+
+    async fn unlock_vtxos(
+        &self,
+        ids: &[ark::VtxoId],
+        holder: &VtxoLockHolder,
+    ) -> Result<(), BackendError> {
+        self.wallet
+            .unlock_vtxos(ids.iter(), Some(holder.clone()))
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!("failed to unlock guard vtxos: {e:#}"))
+            })
+    }
+
+    async fn chain_height(&self) -> Result<u32, BackendError> {
+        self.wallet
+            .chain()
+            .tip()
+            .await
+            .map(|height| height.to_u32())
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "bark chain tip lookup failed while recording arkoor change vtxo: {e:#}"
+                ))
+            })
+    }
+
+    async fn send_arkoor_payment(
+        &self,
+        address: &ArkAddress,
+        amount: Amount,
+    ) -> Result<MovementId, BackendError> {
+        self.wallet
+            .send_arkoor_payment(address, amount)
+            .await
+            .map_err(|e| BackendError::TxRejected(format!("bark arkoor payment failed: {e:#}")))
+    }
+
+    async fn movement_details(
+        &self,
+        movement_id: MovementId,
+    ) -> Result<(Vec<ark::VtxoId>, Vec<ark::VtxoId>), BackendError> {
+        let history = self.wallet.history().await.map_err(|e| {
+            BackendError::Internal(format!("bark history lookup failed: {e:#}"))
+        })?;
+        let movement = history
+            .iter()
+            .find(|movement| movement.id == movement_id)
+            .ok_or_else(|| {
+                BackendError::Internal(format!(
+                    "bark movement {} missing after arkoor payment",
+                    movement_id.0
+                ))
+            })?;
+        Ok((movement.input_vtxos.clone(), movement.output_vtxos.clone()))
+    }
+}
+
+/// Acquires guard locks on every spendable vTXO except `target`, re-reading spendable state
+/// until no new candidates appear, then executes the send and verifies the consumed input.
+/// Guard locks are released on every exit path after a successful lock (and partial-lock
+/// failures are defensively unlocked).
+async fn send_guarded_arkoor_payment<O: BarkArkoorOps>(
+    ops: &O,
+    target: ark::VtxoId,
+    target_outpoint: bitcoin::OutPoint,
+    address: &ArkAddress,
+    requested_sats: u64,
+    change_sats: u64,
+    holder: VtxoLockHolder,
+) -> Result<GuardedArkoorOutcome, BackendError> {
+    let mut guarded_ids: Vec<ark::VtxoId> = Vec::new();
+    let mut setup_error: Option<BackendError> = None;
+
+    loop {
+        match ops.spendable_vtxo_ids().await {
+            Err(err) => {
+                setup_error = Some(err);
+                break;
+            }
+            Ok(spendable) => {
+                if !spendable.contains(&target) {
+                    setup_error = Some(BackendError::TxRejected(format!(
+                        "bark vtxo {target_outpoint} is not spendable for arkoor payment"
+                    )));
+                    break;
+                }
+                let new_ids: Vec<ark::VtxoId> = spendable
+                    .into_iter()
+                    .filter(|id| *id != target && !guarded_ids.contains(id))
+                    .collect();
+                if new_ids.is_empty() {
+                    break;
+                }
+                if let Err(err) = ops.lock_vtxos(&new_ids, &holder).await {
+                    // Wallet::lock_vtxos is documented atomic, but defensively release anything
+                    // that may have been locked before returning the error.
+                    let _ = ops.unlock_vtxos(&new_ids, &holder).await;
+                    setup_error = Some(BackendError::TxRejected(format!(
+                        "failed to isolate arkoor input {target_outpoint}: {err}"
+                    )));
+                    break;
+                }
+                guarded_ids.extend(new_ids);
+            }
+        }
+    }
+
+    let inner_result: Result<GuardedArkoorOutcome, BackendError> =
+        if let Some(err) = setup_error {
+            Err(err)
+        } else {
+            async {
+                let change_anchor_height = if change_sats > 0 {
+                    Some(ops.chain_height().await?)
+                } else {
+                    None
+                };
+                let movement_id = ops
+                    .send_arkoor_payment(address, Amount::from_sat(requested_sats))
+                    .await?;
+                let (input_ids, output_ids) = ops.movement_details(movement_id).await?;
+                if input_ids.len() != 1 || input_ids[0] != target {
+                    return Err(BackendError::TxRejected(format!(
+                        "bark arkoor payment consumed inputs {:?}, expected only {}",
+                        input_ids, target_outpoint
+                    )));
+                }
+                if change_sats > 0 && output_ids.is_empty() {
+                    return Err(BackendError::Internal(format!(
+                        "bark movement {} produced no change vtxo for expected {} sats",
+                        movement_id.0, change_sats
+                    )));
+                }
+                Ok(GuardedArkoorOutcome {
+                    change_anchor_height,
+                    movement_id,
+                    output_vtxo_ids: output_ids,
+                })
+            }
+            .await
+        };
+
+    let unlock_result = if guarded_ids.is_empty() {
+        Ok(())
+    } else {
+        ops.unlock_vtxos(&guarded_ids, &holder).await
+    };
+    match inner_result {
+        Ok(outcome) => {
+            if let Err(_unlock_err) = unlock_result {
+                // Best effort release; the spend outcome is already committed.
+            }
+            Ok(outcome)
+        }
+        Err(err) => {
+            if let Err(_unlock_err) = unlock_result {
+                // Best effort release on the error path as well.
+            }
+            Err(err)
+        }
+    }
+}
+
 #[async_trait]
 impl ArkBackend for BarkBackend {
     async fn chain_tip(&self) -> Result<ChainTip, BackendError> {
@@ -1070,86 +1304,48 @@ impl ArkBackend for BarkBackend {
             .await
             .map_err(|e| BackendError::TxRejected(format!("invalid arkoor destination: {e}")))?;
 
-        // Bark 0.9.1 has no public explicit-input arkoor entry point. Lock every other
-        // spendable wallet vTXO so Bark's internal selector can only consume the exact
-        // outpoint vtxorun reserved and signed.
-        let spendable = self.wallet.spendable_vtxos().await.map_err(|e| {
-            BackendError::Internal(format!("bark spendable vtxo lookup failed: {e:#}"))
-        })?;
-        if !spendable.iter().any(|vtxo| vtxo.id() == input_vtxo_id) {
-            return Err(BackendError::TxRejected(format!(
-                "bark vtxo {} is not spendable for arkoor payment",
-                submission.input_outpoint
-            )));
-        }
-        let guarded_ids: Vec<ark::VtxoId> = spendable
-            .iter()
-            .filter(|vtxo| vtxo.id() != input_vtxo_id)
-            .map(|vtxo| vtxo.id())
-            .collect();
+        // Serialize the isolate-lock/send/verify/unlock critical section across all spends and
+        // syncs so two spends cannot guard each other's target or interleave fresh vTXOs.
+        let _spend_guard = self.spend_guard.lock().await;
+
+        // Re-check spendability under the critical section before snapshotting guard locks.
+        let input_vtxo = self
+            .wallet
+            .get_vtxo_by_id(input_vtxo_id)
+            .await
+            .map_err(|e| {
+                BackendError::VtxoNotFound(format!(
+                    "bark vtxo {}: {e:#}",
+                    submission.input_outpoint
+                ))
+            })?;
+        ensure_spendable_wallet_vtxo(&input_vtxo, "arkoor spend")?;
+
         let guard_holder = VtxoLockHolder::Action {
             id: format!(
                 "vtxorun-arkoor-guard-{}-{}",
                 submission.session_id, submission.input_outpoint
             ),
         };
-        if !guarded_ids.is_empty() {
-            self.wallet
-                .lock_vtxos(&guarded_ids, Some(guard_holder.clone()))
-                .await
-                .map_err(|e| {
-                    BackendError::TxRejected(format!(
-                        "failed to isolate arkoor input {}: {e:#}",
-                        submission.input_outpoint
-                    ))
-                })?;
-        }
-
-        let change_anchor_height = if submission.change_sats > 0 {
-            Some(self.chain_height("recording arkoor change vtxo").await?)
-        } else {
-            None
+        let ops = WalletArkoorOps {
+            wallet: self.wallet.as_ref(),
         };
+        let outcome = send_guarded_arkoor_payment(
+            &ops,
+            input_vtxo_id,
+            submission.input_outpoint,
+            &address,
+            submission.requested_sats,
+            submission.change_sats,
+            guard_holder,
+        )
+        .await?;
 
-        let payment_result = self
-            .wallet
-            .send_arkoor_payment(&address, Amount::from_sat(submission.requested_sats))
-            .await;
-
-        if !guarded_ids.is_empty() {
-            let _ = self
-                .wallet
-                .unlock_vtxos(&guarded_ids, Some(guard_holder))
-                .await;
-        }
-
-        let movement_id = payment_result
-            .map_err(|e| BackendError::TxRejected(format!("bark arkoor payment failed: {e:#}")))?;
-
-        let history = self.wallet.history().await.map_err(|e| {
-            BackendError::Internal(format!("bark history lookup failed: {e:#}"))
-        })?;
-        let movement = history
-            .iter()
-            .find(|movement| movement.id == movement_id)
-            .ok_or_else(|| {
-                BackendError::Internal(format!(
-                    "bark movement {} missing after arkoor payment",
-                    movement_id.0
-                ))
-            })?;
-        if movement.input_vtxos.len() != 1 || movement.input_vtxos[0] != input_vtxo_id {
-            return Err(BackendError::TxRejected(format!(
-                "bark arkoor payment consumed inputs {:?}, expected only {}",
-                movement.input_vtxos, submission.input_outpoint
-            )));
-        }
-
-        let change_vtxo = if let Some(anchor_height) = change_anchor_height {
-            let change_id = movement.output_vtxos.first().copied().ok_or_else(|| {
+        let change_vtxo = if let Some(anchor_height) = outcome.change_anchor_height {
+            let change_id = outcome.output_vtxo_ids.first().copied().ok_or_else(|| {
                 BackendError::Internal(format!(
                     "bark movement {} produced no change vtxo for expected {} sats",
-                    movement_id.0, submission.change_sats
+                    outcome.movement_id.0, submission.change_sats
                 ))
             })?;
             let wallet_vtxo = self
@@ -1178,7 +1374,7 @@ impl ArkBackend for BarkBackend {
         };
 
         Ok(ArkoorReceipt {
-            arkoor_txid: format!("bark:movement:{}", movement_id.0),
+            arkoor_txid: format!("bark:movement:{}", outcome.movement_id.0),
             change_vtxo,
         })
     }
@@ -1781,5 +1977,343 @@ mod tests {
         assert_eq!(broadcast_fail.sign_calls.load(Ordering::SeqCst), 1);
         assert_eq!(broadcast_fail.broadcast_calls.load(Ordering::SeqCst), 1);
         assert!(broadcast_fail.recorded_tx.lock().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    fn mock_vtxo_id(byte: u8) -> (ark::VtxoId, bitcoin::OutPoint) {
+        let outpoint: bitcoin::OutPoint =
+            format!("{}:0", format!("{byte:02x}").repeat(32))
+                .parse()
+                .unwrap();
+        (outpoint.into(), outpoint)
+    }
+
+    fn test_address() -> ArkAddress {
+        ArkAddress::from_str(
+            "tark1pwh9vsmezqqpharv69q4z8m6x364d5m5prnmcalcalq9pdmzw0y7mpveck4pcfhezqypczkrrj3lkx5ue4qrf4jc7ztpt9htdttmh2judhqnu7aue8p0y9mq47jn9z",
+        )
+        .unwrap()
+    }
+
+    #[derive(Default)]
+    struct MockState {
+        spendable: Vec<ark::VtxoId>,
+        locked: HashSet<ark::VtxoId>,
+        lock_holders: HashMap<ark::VtxoId, VtxoLockHolder>,
+        next_movement: u32,
+        movements: HashMap<u32, (Vec<ark::VtxoId>, Vec<ark::VtxoId>)>,
+        fail_chain_height: bool,
+        fail_send: bool,
+        fail_movement_lookup: bool,
+        fail_wrong_input: bool,
+        lock_partial_failure: bool,
+        send_delay_ms: u64,
+        send_calls: usize,
+        active_sends: usize,
+        max_active_sends: usize,
+    }
+
+    #[derive(Default)]
+    struct MockArkoorOps {
+        state: StdMutex<MockState>,
+    }
+
+    impl MockArkoorOps {
+        fn new(ids: &[ark::VtxoId]) -> Self {
+            Self {
+                state: StdMutex::new(MockState {
+                    spendable: ids.to_vec(),
+                    ..Default::default()
+                }),
+            }
+        }
+
+        fn with_state(ids: &[ark::VtxoId], f: impl FnOnce(&mut MockState)) -> Self {
+            let ops = Self::new(ids);
+            f(&mut ops.state.lock().unwrap());
+            ops
+        }
+
+        fn locked_ids(&self) -> Vec<ark::VtxoId> {
+            let mut ids: Vec<_> = self.state.lock().unwrap().locked.iter().copied().collect();
+            ids.sort_by_key(|id| id.to_string());
+            ids
+        }
+
+        fn send_calls(&self) -> usize {
+            self.state.lock().unwrap().send_calls
+        }
+    }
+
+    #[async_trait]
+    impl BarkArkoorOps for MockArkoorOps {
+        async fn spendable_vtxo_ids(&self) -> Result<Vec<ark::VtxoId>, BackendError> {
+            let guard = self.state.lock().unwrap();
+            Ok(guard
+                .spendable
+                .iter()
+                .filter(|id| !guard.locked.contains(id))
+                .copied()
+                .collect())
+        }
+
+        async fn lock_vtxos(
+            &self,
+            ids: &[ark::VtxoId],
+            holder: &VtxoLockHolder,
+        ) -> Result<(), BackendError> {
+            let mut guard = self.state.lock().unwrap();
+            if guard.lock_partial_failure {
+                if let Some(first) = ids.first() {
+                    guard.locked.insert(*first);
+                    guard.lock_holders.insert(*first, holder.clone());
+                }
+                return Err(BackendError::TxRejected(
+                    "simulated partial lock failure".to_string(),
+                ));
+            }
+            if ids.iter().any(|id| guard.locked.contains(id)) {
+                return Err(BackendError::TxRejected(
+                    "simulated atomic lock conflict".to_string(),
+                ));
+            }
+            for id in ids {
+                guard.locked.insert(*id);
+                guard.lock_holders.insert(*id, holder.clone());
+            }
+            Ok(())
+        }
+
+        async fn unlock_vtxos(
+            &self,
+            ids: &[ark::VtxoId],
+            holder: &VtxoLockHolder,
+        ) -> Result<(), BackendError> {
+            let mut guard = self.state.lock().unwrap();
+            for id in ids {
+                if guard.lock_holders.get(id) == Some(holder) {
+                    guard.lock_holders.remove(id);
+                    guard.locked.remove(id);
+                }
+            }
+            Ok(())
+        }
+
+        async fn chain_height(&self) -> Result<u32, BackendError> {
+            let guard = self.state.lock().unwrap();
+            if guard.fail_chain_height {
+                Err(BackendError::Unavailable(
+                    "simulated chain-height failure".to_string(),
+                ))
+            } else {
+                Ok(850_000)
+            }
+        }
+
+        async fn send_arkoor_payment(
+            &self,
+            _address: &ArkAddress,
+            _amount: Amount,
+        ) -> Result<MovementId, BackendError> {
+            let delay_ms = {
+                let mut guard = self.state.lock().unwrap();
+                guard.send_calls += 1;
+                guard.active_sends += 1;
+                guard.max_active_sends = guard.max_active_sends.max(guard.active_sends);
+                if guard.fail_send {
+                    guard.active_sends -= 1;
+                    return Err(BackendError::TxRejected(
+                        "simulated payment submission failure".to_string(),
+                    ));
+                }
+                guard.send_delay_ms
+            };
+
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+
+            let mut guard = self.state.lock().unwrap();
+            guard.active_sends -= 1;
+            let unlocked: Vec<ark::VtxoId> = guard
+                .spendable
+                .iter()
+                .filter(|id| !guard.locked.contains(id))
+                .copied()
+                .collect();
+            if unlocked.len() != 1 {
+                return Err(BackendError::TxRejected(format!(
+                    "simulated selector saw {} spendable inputs",
+                    unlocked.len()
+                )));
+            }
+            let consumed = if guard.fail_wrong_input {
+                vec![*guard.spendable.last().unwrap()]
+            } else {
+                unlocked
+            };
+            guard.next_movement += 1;
+            let movement_seq = guard.next_movement;
+            let movement_id = MovementId(movement_seq);
+            guard.movements.insert(movement_seq, (consumed, Vec::new()));
+            Ok(movement_id)
+        }
+
+        async fn movement_details(
+            &self,
+            movement_id: MovementId,
+        ) -> Result<(Vec<ark::VtxoId>, Vec<ark::VtxoId>), BackendError> {
+            let guard = self.state.lock().unwrap();
+            if guard.fail_movement_lookup {
+                return Err(BackendError::Internal(
+                    "simulated movement history lookup failure".to_string(),
+                ));
+            }
+            guard.movements.get(&movement_id.0).cloned().ok_or_else(|| {
+                BackendError::Internal("simulated missing movement".to_string())
+            })
+        }
+    }
+
+    fn holder(label: &str) -> VtxoLockHolder {
+        VtxoLockHolder::Action {
+            id: format!("test-{label}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_locks_are_released_on_chain_height_failure_before_send() {
+        let (target, target_outpoint) = mock_vtxo_id(0x01);
+        let (other_a, _) = mock_vtxo_id(0x02);
+        let (other_b, _) = mock_vtxo_id(0x03);
+        let ops = MockArkoorOps::with_state(&[target, other_a, other_b], |state| {
+            state.fail_chain_height = true;
+        });
+        let err = send_guarded_arkoor_payment(
+            &ops,
+            target,
+            target_outpoint,
+            &test_address(),
+            1_000,
+            500,
+            holder("pre-send"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, BackendError::Unavailable(_)), "{err:?}");
+        assert_eq!(ops.send_calls(), 0);
+        assert!(ops.locked_ids().is_empty(), "guard locks leaked: {:?}", ops.locked_ids());
+    }
+
+    #[tokio::test]
+    async fn guard_locks_are_released_on_send_and_post_send_validation_errors() {
+        let (target, target_outpoint) = mock_vtxo_id(0x11);
+        let (other, _) = mock_vtxo_id(0x12);
+
+        for configure in [
+            (|state: &mut MockState| state.fail_send = true) as fn(&mut MockState),
+            |state: &mut MockState| state.fail_movement_lookup = true,
+            |state: &mut MockState| state.fail_wrong_input = true,
+        ] {
+            let ops = MockArkoorOps::with_state(&[target, other], configure);
+            let err = send_guarded_arkoor_payment(
+                &ops,
+                target,
+                target_outpoint,
+                &test_address(),
+                1_000,
+                0,
+                holder("post-send"),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, BackendError::TxRejected(_) | BackendError::Internal(_)),
+                "{err:?}"
+            );
+            assert!(
+                ops.locked_ids().is_empty(),
+                "guard locks leaked after error: {:?}",
+                ops.locked_ids()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_locks_cleanup_after_partial_lock_failure() {
+        let (target, target_outpoint) = mock_vtxo_id(0x21);
+        let (other, _) = mock_vtxo_id(0x22);
+        let ops = MockArkoorOps::with_state(&[target, other], |state| {
+            state.lock_partial_failure = true;
+        });
+        let err = send_guarded_arkoor_payment(
+            &ops,
+            target,
+            target_outpoint,
+            &test_address(),
+            1_000,
+            0,
+            holder("partial"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, BackendError::TxRejected(_)), "{err:?}");
+        assert_eq!(ops.send_calls(), 0);
+        assert!(ops.locked_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_guarded_spends_are_serialized_and_preserve_lock_state() {
+        let (target_a, outpoint_a) = mock_vtxo_id(0x31);
+        let (target_b, outpoint_b) = mock_vtxo_id(0x32);
+        let (other, _) = mock_vtxo_id(0x33);
+        let ops = Arc::new(MockArkoorOps::with_state(
+            &[target_a, target_b, other],
+            |state| {
+                state.send_delay_ms = 25;
+            },
+        ));
+        let guard = Arc::new(tokio::sync::Mutex::new(()));
+        let address = test_address();
+
+        let spawn_spend = |target, target_outpoint, label: &'static str| {
+            let ops = Arc::clone(&ops);
+            let guard = Arc::clone(&guard);
+            let address = address.clone();
+            tokio::spawn(async move {
+                let _guard = guard.lock().await;
+                send_guarded_arkoor_payment(
+                    ops.as_ref(),
+                    target,
+                    target_outpoint,
+                    &address,
+                    1_000,
+                    0,
+                    holder(label),
+                )
+                .await
+            })
+        };
+        let task_a = spawn_spend(target_a, outpoint_a, "a");
+        let task_b = spawn_spend(target_b, outpoint_b, "b");
+        let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
+            (task_a.await.unwrap(), task_b.await.unwrap())
+        })
+        .await
+        .expect("concurrent guarded spends must not deadlock");
+        res_a.unwrap();
+        res_b.unwrap();
+
+        let state = ops.state.lock().unwrap();
+        assert_eq!(state.send_calls, 2);
+        assert_eq!(state.max_active_sends, 1, "spends interleaved outside mutex");
+        assert!(state.locked.is_empty(), "locks leaked: {:?}", state.locked);
     }
 }

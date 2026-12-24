@@ -26,3 +26,12 @@ CREATE TABLE IF NOT EXISTS unassigned_funding (
 
 CREATE INDEX IF NOT EXISTS idx_unassigned_funding_session
     ON unassigned_funding(session_id);
+
+-- Sessions that existed before migration 0005 have no funding-address binding.
+-- They must not silently receive a fresh address during sync; operators must
+-- create a new session and re-fund. The marker table is populated on first
+-- application of this migration and preserved across idempotent re-migrations.
+CREATE TABLE IF NOT EXISTS legacy_sessions (
+    session_id      TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    marked_at       INTEGER NOT NULL
+);

@@ -162,6 +162,10 @@ pub trait SessionStore: Send + Sync {
         &self,
         session_id: Option<&SessionId>,
     ) -> Result<Vec<UnassignedFunding>, ArkgateError>;
+
+    /// Whether this session predates the session-funding migration and therefore
+    /// has no stable funding-address binding.
+    async fn is_legacy_session(&self, session_id: &SessionId) -> Result<bool, ArkgateError>;
 }
 
 /// SQLite-backed implementation of [`SessionStore`] using `BEGIN IMMEDIATE` transactions
@@ -214,6 +218,17 @@ impl SqliteStore {
         .await
         .map_err(|e| ArkgateError::Storage(format!("blocking sqlite task failed: {e}")))?
     }
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, ArkgateError> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![table],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    Ok(exists != 0)
 }
 
 fn map_sqlite_err(err: rusqlite::Error) -> ArkgateError {
@@ -647,8 +662,21 @@ impl SessionStore for SqliteStore {
                 .map_err(map_sqlite_err)?;
             conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
                 .map_err(map_sqlite_err)?;
+            let had_session_funding = table_exists(conn, "session_funding")?;
+            let had_legacy_markers = table_exists(conn, "legacy_sessions")?;
             conn.execute_batch(SESSION_FUNDING_MIGRATION_SQL)
                 .map_err(map_sqlite_err)?;
+            if !had_session_funding || !had_legacy_markers {
+                conn.execute(
+                    "INSERT OR IGNORE INTO legacy_sessions (session_id, marked_at)
+                     SELECT s.session_id, 0
+                     FROM sessions s
+                     LEFT JOIN session_funding f ON f.session_id = s.session_id
+                     WHERE f.session_id IS NULL",
+                    [],
+                )
+                .map_err(map_sqlite_err)?;
+            }
             let has_exit_depth = {
                 let mut stmt = conn
                     .prepare("PRAGMA table_info(vtxo_inventory)")
@@ -1372,6 +1400,11 @@ impl SessionStore for SqliteStore {
                 }
 
                 if let Some(existing) = query_vtxo_by_outpoint(&tx, &discovered.outpoint.to_string())? {
+                    if existing.session_id.0 == sid {
+                        // Same-session outpoints are idempotently skipped regardless of status so
+                        // concurrent syncs do not fail on in-flight RESERVED/SPENT/SWEEPING rows.
+                        continue;
+                    }
                     if matches!(
                         existing.status,
                         VtxoStatus::Reserved
@@ -1379,17 +1412,14 @@ impl SessionStore for SqliteStore {
                             | VtxoStatus::Sweeping
                     ) {
                         return Err(ArkgateError::InvalidRequest(format!(
-                            "refusing to bind outpoint {} currently in status {}",
+                            "refusing to bind outpoint {} currently in status {} for another session",
                             discovered.outpoint, existing.status
                         )));
                     }
-                    if existing.session_id.0 != sid {
-                        return Err(ArkgateError::InvalidRequest(format!(
-                            "outpoint {} is already bound to session {}",
-                            discovered.outpoint, existing.session_id
-                        )));
-                    }
-                    continue;
+                    return Err(ArkgateError::InvalidRequest(format!(
+                        "outpoint {} is already bound to session {}",
+                        discovered.outpoint, existing.session_id
+                    )));
                 }
 
                 let record = VtxoRecord {
@@ -1492,6 +1522,21 @@ impl SessionStore for SqliteStore {
                 out.push(row_to_unassigned(row)?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn is_legacy_session(&self, session_id: &SessionId) -> Result<bool, ArkgateError> {
+        let sid = session_id.0.clone();
+        self.with_conn(move |conn| {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM legacy_sessions WHERE session_id = ?1)",
+                    params![sid],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            Ok(exists != 0)
         })
         .await
     }
@@ -1633,5 +1678,106 @@ mod tests {
         assert_eq!(backfilled.2, 144);
         assert_eq!(backfilled.3, legacy_address);
         assert_eq!(backfilled.4, "");
+    }
+
+    #[tokio::test]
+    async fn migration_0005_marks_pre_existing_sessions_legacy_and_remigration_is_idempotent() {
+        let secp = Secp256k1::new();
+        let agent_pk = secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &SecretKey::from_slice(&[0x01; 32]).unwrap(),
+        );
+        let policy_pk = secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &SecretKey::from_slice(&[0x02; 32]).unwrap(),
+        );
+        let recovery_pk = secp256k1::PublicKey::from_secret_key(
+            &secp,
+            &SecretKey::from_slice(&[0x03; 32]).unwrap(),
+        );
+        let treasury_address = bitcoin::Address::p2tr(
+            &secp,
+            agent_pk.x_only_public_key().0,
+            None,
+            bitcoin::Network::Bitcoin,
+        )
+        .to_string();
+        let policy_lock = PolicyLock {
+            agent_pubkey: agent_pk,
+            policy_pubkey: policy_pk,
+            recovery_pubkey: recovery_pk,
+            csv_delay_blocks: 144,
+        };
+        let policy_lock_hex = policy_lock.canonical_lock_hex();
+
+        let store = SqliteStore::in_memory().unwrap();
+        let treasury_for_db = treasury_address.clone();
+        let agent_hex = agent_pk.to_string();
+        let policy_hex = policy_pk.to_string();
+        let recovery_hex = recovery_pk.to_string();
+        store
+            .with_conn(move |conn| {
+                conn.execute_batch(INIT_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute(
+                    "INSERT INTO sessions (
+                        session_id, status, agent_pubkey, policy_pubkey, recovery_pubkey,
+                        treasury_destination, policy_lock_hex, csv_delay_blocks,
+                        cap_sats, spent_sats, reserved_sats, allowlist_json,
+                        expires_at, created_at, updated_at
+                    ) VALUES ('legacy-pending', 'PENDING_FUNDING', ?1, ?2, ?3, ?4, ?5,
+                              144, 50000, 0, 0, '[]', 2000, 1000, 1000)",
+                    params![
+                        agent_hex,
+                        policy_hex,
+                        recovery_hex,
+                        treasury_for_db,
+                        policy_lock_hex,
+                    ],
+                )
+                .map_err(map_sqlite_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        store.migrate().await.unwrap();
+        let legacy_id = SessionId("legacy-pending".to_string());
+        assert!(store.is_legacy_session(&legacy_id).await.unwrap());
+        assert!(store.get_session_funding(&legacy_id).await.unwrap().is_none());
+
+        // Re-running migrations is idempotent and must not mark newly created sessions legacy.
+        let new_session = Session {
+            session_id: SessionId("new-after-migration".to_string()),
+            status: SessionStatus::PendingFunding,
+            policy_lock,
+            agent_recovery_pubkey: recovery_pk,
+            server_recovery_pubkey: recovery_pk,
+            recovery_csv_blocks: 144,
+            treasury_address: treasury_address.clone(),
+            treasury_internal_key_hex: String::new(),
+            treasury_destination: Destination(treasury_address),
+            cap_sats: 50_000,
+            spent_sats: 0,
+            reserved_sats: 0,
+            allowlisted_destinations: vec![],
+            expires_at: 2_000,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        store.create_session(new_session).await.unwrap();
+        store.migrate().await.unwrap();
+        store.migrate().await.unwrap();
+        assert!(store.is_legacy_session(&legacy_id).await.unwrap());
+        assert!(!store
+            .is_legacy_session(&SessionId("new-after-migration".to_string()))
+            .await
+            .unwrap());
     }
 }

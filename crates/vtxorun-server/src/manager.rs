@@ -207,6 +207,8 @@ pub struct SessionManager {
     exit_floor_policy: ExitFloorPolicy,
     expiry_safety_margin_blocks: u32,
     clock: Arc<dyn Clock>,
+    /// Per-session serialization locks. Entries are retained for the process lifetime;
+    /// the map is bounded by the number of sessions processed by this server instance.
     session_locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -275,23 +277,60 @@ impl SessionManager {
         }
     }
 
-    async fn ensure_session_funding_locked(
+    fn ensure_not_terminal_or_expired(
         &self,
-        session_id: &SessionId,
+        session: &Session,
+        now: i64,
+    ) -> Result<(), ArkgateError> {
+        if matches!(
+            session.status,
+            SessionStatus::Closing | SessionStatus::Closed | SessionStatus::ExpiredRecovery
+        ) {
+            return Err(ArkgateError::InvalidRequest(format!(
+                "cannot allocate funding address for session {} in status {}",
+                session.session_id, session.status
+            )));
+        }
+        if session.is_expired_at(now) {
+            return Err(PolicyError::SessionExpired(
+                session.session_id.0.clone(),
+                session.expires_at,
+                now,
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn legacy_pending_funding_error(session: &Session) -> ArkgateError {
+        ArkgateError::InvalidRequest(format!(
+            "legacy session {} predates session funding bindings and cannot newly bind funds; create a new session and re-fund",
+            session.session_id
+        ))
+    }
+
+    async fn allocate_session_funding_locked(
+        &self,
+        session: &Session,
     ) -> Result<SessionFunding, ArkgateError> {
-        let session = self
-            .store
-            .get_session(session_id)
-            .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
         if let Some(existing) = self.store.get_session_funding(&session.session_id).await? {
             return Ok(existing);
+        }
+        let now = self.clock.now_unix_secs();
+        self.ensure_not_terminal_or_expired(session, now)?;
+        if session.status != SessionStatus::PendingFunding {
+            return Err(ArkgateError::InvalidRequest(format!(
+                "cannot allocate funding address for session {} in status {}; funding addresses are only created for PENDING_FUNDING sessions",
+                session.session_id, session.status
+            )));
+        }
+        if self.store.is_legacy_session(&session.session_id).await? {
+            return Err(Self::legacy_pending_funding_error(session));
         }
         let allocated = self
             .backend
             .allocate_funding_address(&session.session_id)
             .await?;
-        let now = self.clock.now_unix_secs();
         let funding = SessionFunding {
             session_id: session.session_id.clone(),
             address: allocated.address,
@@ -313,14 +352,42 @@ impl SessionManager {
         }
     }
 
+    async fn ensure_session_funding_locked(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionFunding, ArkgateError> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        self.allocate_session_funding_locked(&session).await
+    }
+
     /// Returns (creating once, idempotently) the stable funding address record for a session.
+    /// Terminal and expired sessions are rejected without allocating a fresh Bark key index.
     pub async fn session_funding_address(
         &self,
         session_id: &SessionId,
     ) -> Result<SessionFunding, ArkgateError> {
         let lock = self.session_lock(session_id);
         let _guard = lock.lock().await;
-        self.ensure_session_funding_locked(session_id).await
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+        let now = self.clock.now_unix_secs();
+        self.ensure_not_terminal_or_expired(&session, now)?;
+        if let Some(existing) = self.store.get_session_funding(session_id).await? {
+            return Ok(existing);
+        }
+        if session.status == SessionStatus::PendingFunding
+            && self.store.is_legacy_session(session_id).await?
+        {
+            return Err(Self::legacy_pending_funding_error(&session));
+        }
+        self.allocate_session_funding_locked(&session).await
     }
 
     pub async fn create_session(&self, cmd: CreateSessionCommand) -> Result<Session, ArkgateError> {
@@ -533,22 +600,14 @@ impl SessionManager {
             .get_vtxo_by_outpoint(&discovered.outpoint)
             .await?
         {
-            if matches!(
-                existing.status,
-                VtxoStatus::Reserved | VtxoStatus::SpentOffchain | VtxoStatus::Sweeping
-            ) {
-                return Err(ArkgateError::InvalidRequest(format!(
-                    "refusing to bind outpoint {} currently in status {}",
-                    discovered.outpoint, existing.status
-                )));
+            if existing.session_id == *session_id {
+                // Same-session outpoints are skipped idempotently regardless of status.
+                return Ok(());
             }
-            if existing.session_id != *session_id {
-                return Err(ArkgateError::InvalidRequest(format!(
-                    "outpoint {} is already bound to session {}",
-                    discovered.outpoint, existing.session_id
-                )));
-            }
-            return Ok(());
+            return Err(ArkgateError::InvalidRequest(format!(
+                "outpoint {} is already bound to session {}",
+                discovered.outpoint, existing.session_id
+            )));
         }
         self.store
             .record_unassigned_funding(UnassignedFunding {
@@ -646,6 +705,40 @@ impl SessionManager {
         self.signer.recovery_pubkey().map(|pk| pk.to_string())
     }
 
+    async fn sync_wallet_and_record_late_funding(
+        &self,
+        session_id: &SessionId,
+        funding: &SessionFunding,
+        expected_lock: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), ArkgateError> {
+        self.backend.sync_wallet().await?;
+        let discovered = self
+            .backend
+            .list_funding_vtxos(
+                session_id,
+                &funding.address,
+                expected_lock,
+                &funding.user_pubkey,
+            )
+            .await?;
+        for discovered_vtxo in discovered {
+            if discovered_vtxo.user_pubkey != funding.user_pubkey {
+                continue;
+            }
+            self.record_late_funding(
+                session_id,
+                funding,
+                &discovered_vtxo,
+                reason,
+                now,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Syncs the backend wallet, binds eligible funding vTXOs only while the session is
     /// `PENDING_FUNDING`, and records late/unassigned funding for every other lifecycle state.
     ///
@@ -666,7 +759,42 @@ impl SessionManager {
             SessionStatus::Closing | SessionStatus::Closed | SessionStatus::ExpiredRecovery
         );
         let now = self.clock.now_unix_secs();
-        if session.is_expired_at(now) && !terminal {
+        let expired_now = session.is_expired_at(now);
+        let existing_funding = self.store.get_session_funding(session_id).await?;
+
+        if session.status == SessionStatus::PendingFunding
+            && existing_funding.is_none()
+            && self.store.is_legacy_session(session_id).await?
+        {
+            return Err(Self::legacy_pending_funding_error(&session));
+        }
+
+        // Terminal and time-expired sessions must never allocate a new funding key index or
+        // activate/bind funds. If a funding row already exists, still discover matching vTXOs
+        // and record them as late/unassigned before returning the lifecycle error.
+        if terminal || expired_now {
+            if let Some(funding) = existing_funding {
+                let expected_lock = session.policy_lock.canonical_lock_hex();
+                let reason = if terminal {
+                    Self::non_bindable_reason(session.status)
+                } else {
+                    "SESSION_EXPIRED_UNASSIGNED"
+                };
+                self.sync_wallet_and_record_late_funding(
+                    session_id,
+                    &funding,
+                    &expected_lock,
+                    reason,
+                    now,
+                )
+                .await?;
+            }
+            if terminal {
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "cannot sync session {} in status {}",
+                    session.session_id, session.status
+                )));
+            }
             return Err(PolicyError::SessionExpired(
                 session.session_id.0.clone(),
                 session.expires_at,
@@ -680,7 +808,21 @@ impl SessionManager {
             .height
             .saturating_add(self.expiry_safety_margin_blocks);
         let expected_lock = session.policy_lock.canonical_lock_hex();
-        let funding = self.ensure_session_funding_locked(session_id).await?;
+        let funding = match existing_funding {
+            Some(funding) => funding,
+            None => {
+                if session.status != SessionStatus::PendingFunding {
+                    return Err(ArkgateError::InvalidRequest(format!(
+                        "session {} has no funding-address binding; create a new session",
+                        session.session_id
+                    )));
+                }
+                if self.store.is_legacy_session(session_id).await? {
+                    return Err(Self::legacy_pending_funding_error(&session));
+                }
+                self.allocate_session_funding_locked(&session).await?
+            }
+        };
 
         let existing = self.store.list_session_vtxos(session_id, None).await?;
         let bound_available: Vec<OutPoint> = existing
@@ -725,22 +867,14 @@ impl SessionManager {
                 .get_vtxo_by_outpoint(&discovered_vtxo.outpoint)
                 .await?
             {
-                if matches!(
-                    existing_vtxo.status,
-                    VtxoStatus::Reserved | VtxoStatus::SpentOffchain | VtxoStatus::Sweeping
-                ) {
-                    return Err(ArkgateError::InvalidRequest(format!(
-                        "refusing to bind outpoint {} currently in status {}",
-                        discovered_vtxo.outpoint, existing_vtxo.status
-                    )));
+                if existing_vtxo.session_id == *session_id {
+                    // Same-session in-flight or terminal outpoints are skipped idempotently.
+                    continue;
                 }
-                if existing_vtxo.session_id != *session_id {
-                    return Err(ArkgateError::InvalidRequest(format!(
-                        "outpoint {} is already bound to session {}",
-                        discovered_vtxo.outpoint, existing_vtxo.session_id
-                    )));
-                }
-                continue;
+                return Err(ArkgateError::InvalidRequest(format!(
+                    "outpoint {} is already bound to session {}",
+                    discovered_vtxo.outpoint, existing_vtxo.session_id
+                )));
             }
 
             if session.status == SessionStatus::PendingFunding {
@@ -785,13 +919,6 @@ impl SessionManager {
                 now,
             )
             .await?;
-        }
-
-        if terminal {
-            return Err(ArkgateError::InvalidRequest(format!(
-                "cannot sync session {} in status {}",
-                session.session_id, session.status
-            )));
         }
 
         self.load_session_details(session_id).await

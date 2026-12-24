@@ -15,7 +15,10 @@ use vtxorun_server::{
     SessionDetails, SessionFundingAddressResponse, SessionManager, SpendAuthorization,
     WalletAddressResponse,
 };
-use vtxorun_store::{SessionStore, SqliteStore};
+use vtxorun_store::{
+    SessionStore, SqliteStore, INIT_MIGRATION_SQL, RECOVERY_INTENTS_MIGRATION_SQL,
+    SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL, SESSION_TREASURY_MIGRATION_SQL,
+};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use bitcoin::OutPoint;
@@ -3954,35 +3957,42 @@ async fn expired_recovery_session_records_late_funding_without_binding() {
 #[tokio::test]
 async fn binding_rejects_outpoints_in_active_spend_or_sweep_states() {
     let h = setup_harness().await;
-    let session = h
+    let session_a = h
         .create_session_with_treasury(pending_session_command(&h, 30_000, 1_700_010_000))
         .await
         .unwrap();
-    let funding = h
-        .manager
-        .session_funding_address(&session.session_id)
+    let session_b = h
+        .create_session_with_treasury(pending_session_command(&h, 30_000, 1_700_010_000))
         .await
         .unwrap();
-    let lock_hex = session.policy_lock.canonical_lock_hex();
+    let _funding_a = h
+        .manager
+        .session_funding_address(&session_a.session_id)
+        .await
+        .unwrap();
+    let funding_b = h
+        .manager
+        .session_funding_address(&session_b.session_id)
+        .await
+        .unwrap();
+    let lock_a = session_a.policy_lock.canonical_lock_hex();
+    let lock_b = session_b.policy_lock.canonical_lock_hex();
     let statuses = [
         VtxoStatus::Reserved,
         VtxoStatus::SpentOffchain,
         VtxoStatus::Sweeping,
     ];
     for (idx, status) in statuses.into_iter().enumerate() {
-        let outpoint: OutPoint = format!(
-            "{:064x}:0",
-            0xabc0u32 + idx as u32
-        )
-        .parse()
-        .unwrap();
+        let outpoint: OutPoint = format!("{:064x}:0", 0xabc0u32 + idx as u32)
+            .parse()
+            .unwrap();
         let record = vtxorun_core::VtxoRecord {
             vtxo_id: vtxorun_core::VtxoId::new(),
-            session_id: session.session_id.clone(),
+            session_id: session_a.session_id.clone(),
             outpoint,
             amount_sats: 1_000,
             status,
-            policy_lock_hex: lock_hex.clone(),
+            policy_lock_hex: lock_a.clone(),
             anchor_height: 850_000,
             expiry_height: 900_000,
             exit_depth: 0,
@@ -3995,18 +4005,18 @@ async fn binding_rejects_outpoints_in_active_spend_or_sweep_states() {
         let candidate = DiscoveredVtxo {
             outpoint,
             amount_sats: 1_000,
-            policy_lock_hex: lock_hex.clone(),
+            policy_lock_hex: lock_b.clone(),
             anchor_height: 850_000,
             expiry_height: 900_000,
             exit_depth: 0,
-            user_pubkey: funding.user_pubkey,
+            user_pubkey: funding_b.user_pubkey,
         };
         let err = h
             .store
             .bind_pending_funding_vtxos(
-                &session.session_id,
-                &funding.user_pubkey,
-                &lock_hex,
+                &session_b.session_id,
+                &funding_b.user_pubkey,
+                &lock_b,
                 vec![candidate],
                 1_700_000_001,
             )
@@ -4014,7 +4024,320 @@ async fn binding_rejects_outpoints_in_active_spend_or_sweep_states() {
             .unwrap_err();
         assert!(
             matches!(err, ArkgateError::InvalidRequest(_)),
-            "status {status} should reject binding: {err:?}"
+            "cross-session status {status} should reject binding: {err:?}"
         );
     }
+}
+#[tokio::test]
+async fn expired_active_session_records_late_funding_then_returns_session_expired() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 20_000, &[10_000], 144, 1_700_001_000).await;
+    let funding = h
+        .manager
+        .session_funding_address(&session.session_id)
+        .await
+        .unwrap();
+    let lock_hex = session.policy_lock.canonical_lock_hex();
+    let late = h.backend.fund_session_vtxo(
+        session.session_id.clone(),
+        15_000,
+        lock_hex,
+        900_000,
+    );
+
+    h.advance(0, 1_001);
+    let err = h
+        .manager
+        .sync_session(&session.session_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ArkgateError::Policy(PolicyError::SessionExpired(..))),
+        "unexpected error: {err:?}"
+    );
+
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.status, SessionStatus::Active);
+    assert_eq!(details.session.reserved_sats, 0);
+    assert_eq!(details.vtxos.len(), 1);
+    assert_eq!(details.late_vtxos.len(), 1);
+    assert_eq!(details.late_vtxos[0].outpoint, late.outpoint);
+    assert_eq!(details.late_vtxos[0].address, funding.address);
+    assert!(details.late_vtxos[0].reason.contains("SESSION_EXPIRED_UNASSIGNED"));
+    assert!(details.vtxos.iter().all(|v| v.outpoint != late.outpoint));
+
+    let spend_err = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "expired-active-spend".to_string(),
+            destination: h.payee_ok.clone(),
+            amount_sats: 1_000,
+            fee_sats: 0,
+            explicit_outputs: None,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(spend_err, ArkgateError::Policy(PolicyError::SessionExpired(..))),
+        "unexpected spend error: {spend_err:?}"
+    );
+    assert_eq!(h.backend.spent_outpoints(), Vec::<OutPoint>::new());
+}
+
+#[tokio::test]
+async fn terminal_and_expired_sessions_do_not_allocate_funding_addresses() {
+    let h = setup_harness().await;
+    let allocations_before = h.backend.allocated_key_index_count();
+
+    let closed_session = h
+        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
+        .await
+        .unwrap();
+    h.manager
+        .close_session(&closed_session.session_id)
+        .await
+        .unwrap();
+    let sync_err = h
+        .manager
+        .sync_session(&closed_session.session_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(sync_err, ArkgateError::InvalidRequest(_)));
+    let addr_err = h
+        .manager
+        .session_funding_address(&closed_session.session_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(addr_err, ArkgateError::InvalidRequest(_)));
+    assert!(h
+        .store
+        .get_session_funding(&closed_session.session_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(h
+        .backend
+        .funding_address_for_session(&closed_session.session_id)
+        .is_none());
+    assert_eq!(h.backend.allocated_key_index_count(), allocations_before);
+
+    let expired_session = h
+        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_001_000))
+        .await
+        .unwrap();
+    h.advance(0, 1_001);
+    let sync_err = h
+        .manager
+        .sync_session(&expired_session.session_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(sync_err, ArkgateError::Policy(PolicyError::SessionExpired(..))),
+        "unexpected error: {sync_err:?}"
+    );
+    let addr_err = h
+        .manager
+        .session_funding_address(&expired_session.session_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(addr_err, ArkgateError::Policy(PolicyError::SessionExpired(..))),
+        "unexpected error: {addr_err:?}"
+    );
+    assert!(h
+        .store
+        .get_session_funding(&expired_session.session_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(h
+        .backend
+        .funding_address_for_session(&expired_session.session_id)
+        .is_none());
+    assert_eq!(h.backend.allocated_key_index_count(), allocations_before);
+}
+
+#[tokio::test]
+async fn same_session_reserved_and_spent_outpoints_are_skipped_by_sync() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 30_000, &[10_000], 144, 1_700_010_000).await;
+    let funding = h
+        .manager
+        .session_funding_address(&session.session_id)
+        .await
+        .unwrap();
+    let lock_hex = session.policy_lock.canonical_lock_hex();
+
+    for (idx, status) in [VtxoStatus::Reserved, VtxoStatus::SpentOffchain]
+        .into_iter()
+        .enumerate()
+    {
+        let amount = 4_000 + idx as u64 * 1_000;
+        let wallet_vtxo = h.backend.fund_wallet_vtxo(
+            Some(session.session_id.clone()),
+            Some(funding.address.clone()),
+            funding.user_pubkey,
+            amount,
+            lock_hex.clone(),
+            900_000,
+            0,
+        );
+        let record = vtxorun_core::VtxoRecord {
+            vtxo_id: vtxorun_core::VtxoId::new(),
+            session_id: session.session_id.clone(),
+            outpoint: wallet_vtxo.outpoint,
+            amount_sats: amount,
+            status,
+            policy_lock_hex: lock_hex.clone(),
+            anchor_height: wallet_vtxo.anchor_height,
+            expiry_height: wallet_vtxo.expiry_height,
+            exit_depth: wallet_vtxo.exit_depth,
+            reserved_by_decision_id: None,
+            spent_by_txid: None,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        };
+        h.store.insert_vtxo(record).await.unwrap();
+    }
+
+    let synced = h.manager.sync_session(&session.session_id).await.unwrap();
+    assert_eq!(synced.session.status, SessionStatus::Active);
+    assert_eq!(synced.vtxos.len(), 3);
+    assert!(synced.late_vtxos.is_empty());
+    assert_eq!(
+        synced
+            .vtxos
+            .iter()
+            .filter(|v| v.status == VtxoStatus::Reserved)
+            .count(),
+        1
+    );
+    assert_eq!(
+        synced
+            .vtxos
+            .iter()
+            .filter(|v| v.status == VtxoStatus::SpentOffchain)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn legacy_pending_session_is_rejected_without_allocation_or_binding_funds() {
+    let h = setup_harness().await;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "vtxorun-legacy-funding-{}-{nonce}.sqlite",
+        std::process::id()
+    ));
+    let db_str = db_path.to_string_lossy().to_string();
+    let treasury = derive_treasury(
+        h.agent_recovery_pk,
+        h.recovery_pk,
+        144,
+        bitcoin::Network::Signet,
+    )
+    .unwrap();
+    let policy_lock = PolicyLock {
+        agent_pubkey: h.agent_pk,
+        policy_pubkey: h.policy_pk,
+        recovery_pubkey: h.recovery_pk,
+        csv_delay_blocks: 144,
+    };
+    let lock_hex = policy_lock.canonical_lock_hex();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(INIT_MIGRATION_SQL).unwrap();
+        conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL).unwrap();
+        conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL).unwrap();
+        conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (
+                session_id, status, agent_pubkey, policy_pubkey, recovery_pubkey,
+                treasury_destination, policy_lock_hex, csv_delay_blocks,
+                cap_sats, spent_sats, reserved_sats, allowlist_json,
+                expires_at, created_at, updated_at
+            ) VALUES ('legacy-pending', 'PENDING_FUNDING', ?1, ?2, ?3, ?4, ?5,
+                      144, 50000, 0, 0, '[\"ark1allowlistedpayee000000000000000\"]',
+                      1700010000, 1700000000, 1700000000)",
+            rusqlite::params![
+                h.agent_pk.to_string(),
+                h.policy_pk.to_string(),
+                h.recovery_pk.to_string(),
+                treasury.treasury_address,
+                lock_hex,
+            ],
+        )
+        .unwrap();
+    }
+
+    let store = Arc::new(SqliteStore::open(db_str.as_str()).unwrap());
+    store.migrate().await.unwrap();
+    let legacy_id = SessionId("legacy-pending".to_string());
+    assert!(store.is_legacy_session(&legacy_id).await.unwrap());
+
+    let manager = Arc::new(SessionManager::new_with_clock(
+        store.clone(),
+        h.signer.clone(),
+        h.backend.clone(),
+        h.clock.clone(),
+    ));
+    let secp = Secp256k1::new();
+    let other_pk = PublicKey::from_secret_key(
+        &secp,
+        &SecretKey::from_slice(&[0x66; 32]).unwrap(),
+    );
+    // Simulate wallet funds that arrived for the legacy session before the migration.
+    let legacy_funds = h.backend.fund_wallet_vtxo(
+        None,
+        Some("ark1legacy-unbound-address".to_string()),
+        other_pk,
+        10_000,
+        lock_hex,
+        900_000,
+        0,
+    );
+    let allocations_before = h.backend.allocated_key_index_count();
+
+    let sync_err = manager.sync_session(&legacy_id).await.unwrap_err();
+    match sync_err {
+        ArkgateError::InvalidRequest(message) => {
+            assert!(message.contains("legacy"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let addr_err = manager.session_funding_address(&legacy_id).await.unwrap_err();
+    assert!(matches!(addr_err, ArkgateError::InvalidRequest(_)));
+
+    assert_eq!(h.backend.allocated_key_index_count(), allocations_before);
+    assert!(h
+        .backend
+        .funding_address_for_session(&legacy_id)
+        .is_none());
+    assert!(store.get_session_funding(&legacy_id).await.unwrap().is_none());
+    assert!(store.list_session_vtxos(&legacy_id, None).await.unwrap().is_empty());
+    assert!(store
+        .list_unassigned_funding(Some(&legacy_id))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(h.backend.spent_outpoints().is_empty());
+    assert!(h
+        .backend
+        .list_wallet_outpoints()
+        .await
+        .unwrap()
+        .unwrap()
+        .contains(&legacy_funds.outpoint));
+
+    drop(manager);
+    drop(store);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{db_str}-wal"));
+    let _ = std::fs::remove_file(format!("{db_str}-shm"));
 }
