@@ -1,4 +1,4 @@
--- Arkgate initial schema: sessions, vtxo_inventory, and policy_decisions.
+-- vtxorun initial schema: sessions, vtxo_inventory, and policy_decisions.
 -- Enforces SQLite foreign keys, strict state-machine enums, atomic spend caps,
 -- and idempotency_key uniqueness.
 

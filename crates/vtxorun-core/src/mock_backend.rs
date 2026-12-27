@@ -276,7 +276,7 @@ fn next_outpoint(state: &mut MockState, tag: &str) -> OutPoint {
 
 fn deterministic_txid(tag: &str, nonce: u64) -> Txid {
     let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:mock_tx:");
+    hasher.update(b"vtxorun:mock_tx:");
     hasher.update(tag.as_bytes());
     hasher.update(nonce.to_be_bytes());
     let first: [u8; 32] = hasher.finalize().into();

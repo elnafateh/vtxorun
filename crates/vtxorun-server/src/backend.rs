@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use vtxorun_core::{ArkBackend, ArkgateError, MockArkBackend};
+use vtxorun_core::{ArkBackend, VtxorunError, MockArkBackend};
 
 #[cfg(feature = "bark")]
 use std::path::PathBuf;
@@ -52,13 +52,13 @@ pub struct BarkBackendConfig {
 
 #[cfg(feature = "bark")]
 impl BarkBackendConfig {
-    pub async fn open(&self) -> Result<BarkBackend, ArkgateError> {
+    pub async fn open(&self) -> Result<BarkBackend, VtxorunError> {
         let config_path = self
             .config_path
             .clone()
             .unwrap_or_else(|| self.data_dir.join("bark.toml"));
         let config = BarkConfig::load(self.network, config_path).map_err(|e| {
-            ArkgateError::InvalidRequest(format!("failed to load bark config: {e:#}"))
+            VtxorunError::InvalidRequest(format!("failed to load bark config: {e:#}"))
         })?;
         let seed = BarkWalletSeed::new_from_seed(self.network, &self.seed);
         let backend = BarkBackend::open_with_options(
@@ -93,7 +93,7 @@ impl Default for BackendConfig {
 }
 
 impl BackendConfig {
-    pub async fn build(&self) -> Result<Arc<dyn ArkBackend>, ArkgateError> {
+    pub async fn build(&self) -> Result<Arc<dyn ArkBackend>, VtxorunError> {
         match self {
             Self::Mock(config) => Ok(config.build()),
             #[cfg(feature = "bark")]

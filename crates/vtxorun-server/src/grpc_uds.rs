@@ -8,7 +8,7 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use vtxorun_core::{
     compute_recovery_intent_digest, compute_spend_intent_digest, ArkOutputLock, ArkOutputSpec,
-    ArkgateError, Destination, PolicyError, PolicyLock, Session, SessionId, VtxoId, VtxoRecord,
+    VtxorunError, Destination, PolicyError, PolicyLock, Session, SessionId, VtxoId, VtxoRecord,
 };
 
 use crate::manager::{
@@ -126,22 +126,22 @@ pub struct ControlPlaneService {
     manager: Arc<SessionManager>,
 }
 
-fn arkgate_status(err: ArkgateError) -> Status {
+fn vtxorun_status(err: VtxorunError) -> Status {
     match err {
-        ArkgateError::SessionNotFound(message) => Status::not_found(message),
-        ArkgateError::InvalidRequest(message) => Status::invalid_argument(message),
-        ArkgateError::IdempotencyConflict(message) => Status::aborted(message),
-        ArkgateError::NoSpendableVtxo(amount) => {
+        VtxorunError::SessionNotFound(message) => Status::not_found(message),
+        VtxorunError::InvalidRequest(message) => Status::invalid_argument(message),
+        VtxorunError::IdempotencyConflict(message) => Status::aborted(message),
+        VtxorunError::NoSpendableVtxo(amount) => {
             Status::aborted(format!("no available vTXO can cover {amount} sats"))
         }
-        ArkgateError::PendingRefreshConflict { .. } => {
+        VtxorunError::PendingRefreshConflict { .. } => {
             Status::aborted(err.to_string())
         }
-        ArkgateError::Policy(PolicyError::SigningFailed(message)) => Status::internal(message),
-        ArkgateError::Policy(err) => Status::permission_denied(err.to_string()),
-        ArkgateError::State(err) => Status::aborted(err.to_string()),
-        ArkgateError::Backend(err) => Status::internal(err.to_string()),
-        ArkgateError::Storage(err) => Status::internal(err),
+        VtxorunError::Policy(PolicyError::SigningFailed(message)) => Status::internal(message),
+        VtxorunError::Policy(err) => Status::permission_denied(err.to_string()),
+        VtxorunError::State(err) => Status::aborted(err.to_string()),
+        VtxorunError::Backend(err) => Status::internal(err.to_string()),
+        VtxorunError::Storage(err) => Status::internal(err),
     }
 }
 
@@ -322,7 +322,7 @@ impl ControlPlane for ControlPlaneService {
         let req = request.into_inner();
         let agent_pubkey =
             parse_compressed_pubkey_hex("agent_pubkey_hex", &req.agent_pubkey_hex)
-                .map_err(arkgate_status)?;
+                .map_err(vtxorun_status)?;
         let agent_recovery_pubkey = if req.agent_recovery_pubkey_hex.trim().is_empty() {
             None
         } else {
@@ -331,7 +331,7 @@ impl ControlPlane for ControlPlaneService {
                     "agent_recovery_pubkey_hex",
                     &req.agent_recovery_pubkey_hex,
                 )
-                .map_err(arkgate_status)?,
+                .map_err(vtxorun_status)?,
             )
         };
         let policy_pubkey = secp256k1::PublicKey::from_str(&req.policy_pubkey_hex)
@@ -344,7 +344,7 @@ impl ControlPlane for ControlPlaneService {
                     "server_recovery_pubkey_hex",
                     &req.server_recovery_pubkey_hex,
                 )
-                .map_err(arkgate_status)?,
+                .map_err(vtxorun_status)?,
             )
         };
         let recovery_pubkey = if req.recovery_pubkey_hex.trim().is_empty() {
@@ -393,7 +393,7 @@ impl ControlPlane for ControlPlaneService {
                 req.recovery_csv_blocks,
             )
             .await
-            .map_err(arkgate_status)?;
+            .map_err(vtxorun_status)?;
         Ok(Response::new(session_message(session)))
     }
 
@@ -406,7 +406,7 @@ impl ControlPlane for ControlPlaneService {
             .manager
             .get_session(&SessionId(req.session_id))
             .await
-            .map_err(arkgate_status)?;
+            .map_err(vtxorun_status)?;
         Ok(Response::new(session_details_message(details)))
     }
 
@@ -420,7 +420,7 @@ impl ControlPlane for ControlPlaneService {
             .manager
             .get_session(&session_id)
             .await
-            .map_err(arkgate_status)?
+            .map_err(vtxorun_status)?
             .session;
         let destination = Destination(req.destination);
         let explicit_outputs = if req.explicit_outputs.is_empty() {
@@ -442,7 +442,7 @@ impl ControlPlane for ControlPlaneService {
             digest,
             &req.agent_signature_hex,
         )
-        .map_err(arkgate_status)?;
+        .map_err(vtxorun_status)?;
 
         let auth = self
             .manager
@@ -456,7 +456,7 @@ impl ControlPlane for ControlPlaneService {
                 allow_dust_change: req.allow_dust_change,
             })
             .await
-            .map_err(arkgate_status)?;
+            .map_err(vtxorun_status)?;
         Ok(Response::new(spend_response(auth)))
     }
 
@@ -470,7 +470,7 @@ impl ControlPlane for ControlPlaneService {
             .manager
             .get_session(&session_id)
             .await
-            .map_err(arkgate_status)?
+            .map_err(vtxorun_status)?
             .session;
         let destination = Destination(session.treasury_address.clone());
         let vtxo_id = VtxoId(req.vtxo_id);
@@ -499,7 +499,7 @@ impl ControlPlane for ControlPlaneService {
                     "agent signature cannot authorize recovery; agent recovery key signature required",
                 ));
             }
-            return Err(arkgate_status(err));
+            return Err(vtxorun_status(err));
         }
 
         let auth = self
@@ -511,7 +511,7 @@ impl ControlPlane for ControlPlaneService {
                 req.idempotency_key,
             )
             .await
-            .map_err(arkgate_status)?;
+            .map_err(vtxorun_status)?;
         Ok(Response::new(recovery_response(auth)))
     }
 }

@@ -93,7 +93,7 @@ pub enum BackendError {
 
 /// High-level errors for control-plane orchestration and persistence.
 #[derive(Debug, Clone, Error)]
-pub enum ArkgateError {
+pub enum VtxorunError {
     #[error(transparent)]
     Policy(#[from] PolicyError),
 

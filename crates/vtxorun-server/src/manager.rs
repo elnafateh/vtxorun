@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use vtxorun_core::{
     compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, derive_treasury,
-    ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, BackendError,
+    ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, VtxorunError, BackendError,
     DecisionId, DecisionOutcome, Destination, DiscoveredVtxo, DustChangeWarning, ExitFloorPolicy,
     PolicyAction, PolicyDecision, PolicyError, PolicyLock, PolicySigner, RefreshConflict,
     RecoverySweepSubmission, Session, SessionFunding, SessionId, SessionStatus,
@@ -293,12 +293,12 @@ impl SessionManager {
         &self,
         session: &Session,
         now: i64,
-    ) -> Result<(), ArkgateError> {
+    ) -> Result<(), VtxorunError> {
         if matches!(
             session.status,
             SessionStatus::Closing | SessionStatus::Closed | SessionStatus::ExpiredRecovery
         ) {
-            return Err(ArkgateError::InvalidRequest(format!(
+            return Err(VtxorunError::InvalidRequest(format!(
                 "cannot allocate funding address for session {} in status {}",
                 session.session_id, session.status
             )));
@@ -314,8 +314,8 @@ impl SessionManager {
         Ok(())
     }
 
-    fn legacy_pending_funding_error(session: &Session) -> ArkgateError {
-        ArkgateError::InvalidRequest(format!(
+    fn legacy_pending_funding_error(session: &Session) -> VtxorunError {
+        VtxorunError::InvalidRequest(format!(
             "legacy session {} predates session funding bindings and cannot newly bind funds; create a new session and re-fund",
             session.session_id
         ))
@@ -324,14 +324,14 @@ impl SessionManager {
     async fn allocate_session_funding_locked(
         &self,
         session: &Session,
-    ) -> Result<SessionFunding, ArkgateError> {
+    ) -> Result<SessionFunding, VtxorunError> {
         if let Some(existing) = self.store.get_session_funding(&session.session_id).await? {
             return Ok(existing);
         }
         let now = self.clock.now_unix_secs();
         self.ensure_not_terminal_or_expired(session, now)?;
         if session.status != SessionStatus::PendingFunding {
-            return Err(ArkgateError::InvalidRequest(format!(
+            return Err(VtxorunError::InvalidRequest(format!(
                 "cannot allocate funding address for session {} in status {}; funding addresses are only created for PENDING_FUNDING sessions",
                 session.session_id, session.status
             )));
@@ -367,12 +367,12 @@ impl SessionManager {
     async fn ensure_session_funding_locked(
         &self,
         session_id: &SessionId,
-    ) -> Result<SessionFunding, ArkgateError> {
+    ) -> Result<SessionFunding, VtxorunError> {
         let session = self
             .store
             .get_session(session_id)
             .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
         self.allocate_session_funding_locked(&session).await
     }
 
@@ -381,14 +381,14 @@ impl SessionManager {
     pub async fn session_funding_address(
         &self,
         session_id: &SessionId,
-    ) -> Result<SessionFunding, ArkgateError> {
+    ) -> Result<SessionFunding, VtxorunError> {
         let lock = self.session_lock(session_id);
         let _guard = lock.lock().await;
         let session = self
             .store
             .get_session(session_id)
             .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
         let now = self.clock.now_unix_secs();
         self.ensure_not_terminal_or_expired(&session, now)?;
         if let Some(existing) = self.store.get_session_funding(session_id).await? {
@@ -402,7 +402,7 @@ impl SessionManager {
         self.allocate_session_funding_locked(&session).await
     }
 
-    pub async fn create_session(&self, cmd: CreateSessionCommand) -> Result<Session, ArkgateError> {
+    pub async fn create_session(&self, cmd: CreateSessionCommand) -> Result<Session, VtxorunError> {
         self.create_session_idempotent_with_treasury(cmd, None, None, None, None, None)
             .await
     }
@@ -413,7 +413,7 @@ impl SessionManager {
         cmd: CreateSessionCommand,
         requested_session_id: Option<SessionId>,
         idempotency_key: Option<String>,
-    ) -> Result<Session, ArkgateError> {
+    ) -> Result<Session, VtxorunError> {
         self.create_session_idempotent_with_treasury(
             cmd,
             requested_session_id,
@@ -434,34 +434,34 @@ impl SessionManager {
         agent_recovery_pubkey: Option<PublicKey>,
         server_recovery_pubkey: Option<PublicKey>,
         recovery_csv_blocks: Option<u32>,
-    ) -> Result<Session, ArkgateError> {
+    ) -> Result<Session, VtxorunError> {
         if let Some(key) = &idempotency_key {
             if key.trim().is_empty() {
-                return Err(ArkgateError::InvalidRequest(
+                return Err(VtxorunError::InvalidRequest(
                     "idempotency_key must not be empty".to_string(),
                 ));
             }
         }
         if let Some(session_id) = &requested_session_id {
             if session_id.0.trim().is_empty() {
-                return Err(ArkgateError::InvalidRequest(
+                return Err(VtxorunError::InvalidRequest(
                     "session_id must not be empty".to_string(),
                 ));
             }
         }
 
         if !cmd.treasury_destination.0.trim().is_empty() {
-            return Err(ArkgateError::InvalidRequest(
+            return Err(VtxorunError::InvalidRequest(
                 "treasury_destination override is not supported; treasury is derived from recovery keys"
                     .to_string(),
             ));
         }
         let agent_recovery_pubkey = agent_recovery_pubkey.ok_or_else(|| {
-            ArkgateError::InvalidRequest("agent_recovery_pubkey_hex is required".to_string())
+            VtxorunError::InvalidRequest("agent_recovery_pubkey_hex is required".to_string())
         })?;
         let server_recovery_pubkey = match (server_recovery_pubkey, self.signer.recovery_pubkey()) {
             (Some(provided), Some(active)) if provided != active => {
-                return Err(ArkgateError::InvalidRequest(format!(
+                return Err(VtxorunError::InvalidRequest(format!(
                     "server_recovery_pubkey_hex {} does not match active signer recovery_pubkey_hex {}",
                     provided, active
                 )));
@@ -471,25 +471,25 @@ impl SessionManager {
             (None, None) => cmd.policy_lock.recovery_pubkey,
         };
         if agent_recovery_pubkey == server_recovery_pubkey {
-            return Err(ArkgateError::InvalidRequest(
+            return Err(VtxorunError::InvalidRequest(
                 "agent_recovery_pubkey_hex must differ from server_recovery_pubkey_hex"
                     .to_string(),
             ));
         }
         if cmd.policy_lock.csv_delay_blocks == 0 {
-            return Err(ArkgateError::InvalidRequest(
+            return Err(VtxorunError::InvalidRequest(
                 "csv_delay_blocks must be greater than zero".to_string(),
             ));
         }
         let recovery_csv_blocks = match recovery_csv_blocks {
             Some(csv) => {
                 if csv == 0 {
-                    return Err(ArkgateError::InvalidRequest(
+                    return Err(VtxorunError::InvalidRequest(
                         "recovery_csv_blocks must be greater than zero".to_string(),
                     ));
                 }
                 if cmd.policy_lock.csv_delay_blocks != csv {
-                    return Err(ArkgateError::InvalidRequest(format!(
+                    return Err(VtxorunError::InvalidRequest(format!(
                         "csv_delay_blocks {} conflicts with recovery_csv_blocks {}",
                         cmd.policy_lock.csv_delay_blocks, csv
                     )));
@@ -505,7 +505,7 @@ impl SessionManager {
             recovery_csv_blocks,
             self.backend.network(),
         )
-        .map_err(|err| ArkgateError::InvalidRequest(format!("treasury derivation failed: {err}")))?;
+        .map_err(|err| VtxorunError::InvalidRequest(format!("treasury derivation failed: {err}")))?;
         let treasury_destination = Destination(treasury.treasury_address.clone());
 
         let dedupe = requested_session_id.is_some() || idempotency_key.is_some();
@@ -528,7 +528,7 @@ impl SessionManager {
                     &treasury.treasury_address,
                     &treasury.treasury_internal_key_hex,
                 ) {
-                    return Err(ArkgateError::IdempotencyConflict(target_session_id.0));
+                    return Err(VtxorunError::IdempotencyConflict(target_session_id.0));
                 }
                 return Ok(existing);
             }
@@ -536,7 +536,7 @@ impl SessionManager {
 
         if let Some(active_policy_pubkey) = self.signer.policy_pubkey() {
             if cmd.policy_lock.policy_pubkey != active_policy_pubkey {
-                return Err(ArkgateError::InvalidRequest(format!(
+                return Err(VtxorunError::InvalidRequest(format!(
                     "policy_pubkey_hex {} does not match active signer policy_pubkey_hex {}",
                     cmd.policy_lock.policy_pubkey, active_policy_pubkey
                 )));
@@ -544,7 +544,7 @@ impl SessionManager {
         }
         if let Some(active_recovery_pubkey) = self.signer.recovery_pubkey() {
             if cmd.policy_lock.recovery_pubkey != active_recovery_pubkey {
-                return Err(ArkgateError::InvalidRequest(format!(
+                return Err(VtxorunError::InvalidRequest(format!(
                     "recovery_pubkey_hex {} does not match active signer recovery_pubkey_hex {}",
                     cmd.policy_lock.recovery_pubkey, active_recovery_pubkey
                 )));
@@ -554,7 +554,7 @@ impl SessionManager {
         let _ = self.backend.chain_tip().await?;
         let now = self.clock.now_unix_secs();
         if cmd.expires_at <= now {
-            return Err(ArkgateError::InvalidRequest(
+            return Err(VtxorunError::InvalidRequest(
                 "expires_at must be in the future".to_string(),
             ));
         }
@@ -584,12 +584,12 @@ impl SessionManager {
     async fn load_session_details(
         &self,
         session_id: &SessionId,
-    ) -> Result<SessionDetails, ArkgateError> {
+    ) -> Result<SessionDetails, VtxorunError> {
         let session = self
             .store
             .get_session(session_id)
             .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
         let vtxos = self.store.list_session_vtxos(session_id, None).await?;
         let funding = self.store.get_session_funding(session_id).await?;
         let late_vtxos = self
@@ -619,7 +619,7 @@ impl SessionManager {
         discovered: &DiscoveredVtxo,
         reason: &str,
         now: i64,
-    ) -> Result<(), ArkgateError> {
+    ) -> Result<(), VtxorunError> {
         if let Some(existing) = self
             .store
             .get_vtxo_by_outpoint(&discovered.outpoint)
@@ -629,7 +629,7 @@ impl SessionManager {
                 // Same-session outpoints are skipped idempotently regardless of status.
                 return Ok(());
             }
-            return Err(ArkgateError::InvalidRequest(format!(
+            return Err(VtxorunError::InvalidRequest(format!(
                 "outpoint {} is already bound to session {}",
                 discovered.outpoint, existing.session_id
             )));
@@ -656,14 +656,14 @@ impl SessionManager {
         &self,
         session_id: &SessionId,
         discovered: DiscoveredVtxo,
-    ) -> Result<SessionDetails, ArkgateError> {
+    ) -> Result<SessionDetails, VtxorunError> {
         let lock = self.session_lock(session_id);
         let _guard = lock.lock().await;
         let session = self
             .store
             .get_session(session_id)
             .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
         let funding = self.ensure_session_funding_locked(session_id).await?;
         let expected_lock = session.policy_lock.canonical_lock_hex();
         if discovered.policy_lock_hex != expected_lock {
@@ -674,7 +674,7 @@ impl SessionManager {
             .into());
         }
         if discovered.user_pubkey != funding.user_pubkey {
-            return Err(ArkgateError::InvalidRequest(format!(
+            return Err(VtxorunError::InvalidRequest(format!(
                 "vtxo {} does not belong to session funding address pubkey",
                 discovered.outpoint
             )));
@@ -736,7 +736,7 @@ impl SessionManager {
         self.load_session_details(session_id).await
     }
 
-    pub async fn get_session(&self, session_id: &SessionId) -> Result<SessionDetails, ArkgateError> {
+    pub async fn get_session(&self, session_id: &SessionId) -> Result<SessionDetails, VtxorunError> {
         self.load_session_details(session_id).await
     }
 
@@ -751,7 +751,7 @@ impl SessionManager {
     async fn detect_bound_pending_refresh_conflicts(
         &self,
         session_id: &SessionId,
-    ) -> Result<Vec<RefreshConflict>, ArkgateError> {
+    ) -> Result<Vec<RefreshConflict>, VtxorunError> {
         let existing = self.store.list_session_vtxos(session_id, None).await?;
         let bound_available: Vec<OutPoint> = existing
             .iter()
@@ -764,7 +764,7 @@ impl SessionManager {
                 .iter()
                 .find(|conflict| conflict.outpoint == *bound)
             {
-                return Err(ArkgateError::PendingRefreshConflict {
+                return Err(VtxorunError::PendingRefreshConflict {
                     outpoint: conflict.outpoint.to_string(),
                     round_id: conflict.round_id.clone(),
                     movement_id: conflict.movement_id.clone(),
@@ -783,7 +783,7 @@ impl SessionManager {
         expected_lock: &str,
         reason: &str,
         now: i64,
-    ) -> Result<(), ArkgateError> {
+    ) -> Result<(), VtxorunError> {
         self.backend.sync_wallet().await?;
         let discovered = self
             .backend
@@ -829,14 +829,14 @@ impl SessionManager {
     /// `expiry_height > chain_tip + expiry_safety_margin_blocks`. Closing/terminal sessions still
     /// persist newly observed matching vTXOs as late funding before returning an error, and never
     /// bind them. Sessions past `expires_at` are rejected with `SessionExpired`.
-    pub async fn sync_session(&self, session_id: &SessionId) -> Result<SessionDetails, ArkgateError> {
+    pub async fn sync_session(&self, session_id: &SessionId) -> Result<SessionDetails, VtxorunError> {
         let lock = self.session_lock(session_id);
         let _guard = lock.lock().await;
         let session = self
             .store
             .get_session(session_id)
             .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
         let terminal = matches!(
             session.status,
             SessionStatus::Closing | SessionStatus::Closed | SessionStatus::ExpiredRecovery
@@ -876,7 +876,7 @@ impl SessionManager {
                     .await?;
             }
             if terminal {
-                return Err(ArkgateError::InvalidRequest(format!(
+                return Err(VtxorunError::InvalidRequest(format!(
                     "cannot sync session {} in status {}",
                     session.session_id, session.status
                 )));
@@ -898,7 +898,7 @@ impl SessionManager {
             Some(funding) => funding,
             None => {
                 if session.status != SessionStatus::PendingFunding {
-                    return Err(ArkgateError::InvalidRequest(format!(
+                    return Err(VtxorunError::InvalidRequest(format!(
                         "session {} has no funding-address binding; create a new session",
                         session.session_id
                     )));
@@ -928,7 +928,7 @@ impl SessionManager {
             let wallet_set: HashSet<OutPoint> = wallet_outpoints.into_iter().collect();
             for bound in &bound_available {
                 if !wallet_set.contains(bound) {
-                    return Err(ArkgateError::Backend(BackendError::TxRejected(format!(
+                    return Err(VtxorunError::Backend(BackendError::TxRejected(format!(
                         "session-bound vtxo {bound} disappeared or was replaced by backend refresh"
                     ))));
                 }
@@ -960,7 +960,7 @@ impl SessionManager {
                     // Same-session in-flight or terminal outpoints are skipped idempotently.
                     continue;
                 }
-                return Err(ArkgateError::InvalidRequest(format!(
+                return Err(VtxorunError::InvalidRequest(format!(
                     "outpoint {} is already bound to session {}",
                     discovered_vtxo.outpoint, existing_vtxo.session_id
                 )));
@@ -1026,12 +1026,12 @@ impl SessionManager {
     /// Active and paused sessions transition to `CLOSING`; a second close call moves
     /// `CLOSING` to `CLOSED`. Calling close on an already `CLOSED` session is idempotent and
     /// returns the unchanged session.
-    pub async fn close_session(&self, session_id: &SessionId) -> Result<Session, ArkgateError> {
+    pub async fn close_session(&self, session_id: &SessionId) -> Result<Session, VtxorunError> {
         let session = self
             .store
             .get_session(session_id)
             .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
 
         if session.status == SessionStatus::Closed {
             return Ok(session);
@@ -1054,14 +1054,14 @@ impl SessionManager {
     pub async fn authorize_spend(
         &self,
         cmd: AuthorizeSpendCommand,
-    ) -> Result<SpendAuthorization, ArkgateError> {
+    ) -> Result<SpendAuthorization, VtxorunError> {
         if cmd.idempotency_key.trim().is_empty() {
-            return Err(ArkgateError::InvalidRequest(
+            return Err(VtxorunError::InvalidRequest(
                 "idempotency_key must not be empty".to_string(),
             ));
         }
         if cmd.fee_sats != 0 {
-            return Err(ArkgateError::InvalidRequest(
+            return Err(VtxorunError::InvalidRequest(
                 "non-zero fee_sats is not supported".to_string(),
             ));
         }
@@ -1070,7 +1070,7 @@ impl SessionManager {
             .store
             .get_session(&cmd.session_id)
             .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(cmd.session_id.0.clone()))?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(cmd.session_id.0.clone()))?;
         if !existing_session.is_destination_allowlisted(&cmd.destination) {
             return Err(PolicyError::DestinationNotAllowlisted(cmd.destination.0.clone()).into());
         }
@@ -1102,19 +1102,19 @@ impl SessionManager {
                 return match decision.outcome {
                     DecisionOutcome::Approved => {
                         let json = decision.decision_payload_json.ok_or_else(|| {
-                            ArkgateError::Storage(
+                            VtxorunError::Storage(
                                 "missing cached payload on approved decision".to_string(),
                             )
                         })?;
                         let mut auth: SpendAuthorization = serde_json::from_str(&json)
-                            .map_err(|e| ArkgateError::Storage(e.to_string()))?;
+                            .map_err(|e| VtxorunError::Storage(e.to_string()))?;
                         auth.replayed = true;
                         if auth.spend_intent_digest_hex.is_empty() {
                             auth.spend_intent_digest_hex = request_hash.clone();
                         }
                         Ok(auth)
                     }
-                    DecisionOutcome::Rejected => Err(ArkgateError::Policy(
+                    DecisionOutcome::Rejected => Err(VtxorunError::Policy(
                         PolicyError::InvalidInput(
                             decision
                                 .rejection_reason
@@ -1193,7 +1193,7 @@ impl SessionManager {
                         now,
                     )
                     .await?;
-                return Err(ArkgateError::Policy(policy_err));
+                return Err(VtxorunError::Policy(policy_err));
             }
         };
 
@@ -1226,7 +1226,7 @@ impl SessionManager {
                         now,
                     )
                     .await?;
-                return Err(ArkgateError::Backend(backend_err));
+                return Err(VtxorunError::Backend(backend_err));
             }
         };
 
@@ -1289,7 +1289,7 @@ impl SessionManager {
         };
 
         let payload_json =
-            serde_json::to_string(&auth).map_err(|e| ArkgateError::Storage(e.to_string()))?;
+            serde_json::to_string(&auth).map_err(|e| VtxorunError::Storage(e.to_string()))?;
 
         let approved_decision = PolicyDecision {
             decision_id: reservation.decision_id,
@@ -1329,7 +1329,7 @@ impl SessionManager {
         _sweep_destination: Destination,
         sweep_fee_sats: u64,
         idempotency_key: String,
-    ) -> Result<RecoverySweepAuthorization, ArkgateError> {
+    ) -> Result<RecoverySweepAuthorization, VtxorunError> {
         self.recover_expired_vtxo_bound(session_id, vtxo_id, sweep_fee_sats, idempotency_key)
             .await
     }
@@ -1341,9 +1341,9 @@ impl SessionManager {
         vtxo_id: &VtxoId,
         sweep_fee_sats: u64,
         idempotency_key: String,
-    ) -> Result<RecoverySweepAuthorization, ArkgateError> {
+    ) -> Result<RecoverySweepAuthorization, VtxorunError> {
         if idempotency_key.trim().is_empty() {
-            return Err(ArkgateError::InvalidRequest(
+            return Err(VtxorunError::InvalidRequest(
                 "idempotency_key must not be empty".to_string(),
             ));
         }
@@ -1352,7 +1352,7 @@ impl SessionManager {
             .store
             .get_session(session_id)
             .await?
-            .ok_or_else(|| ArkgateError::SessionNotFound(session_id.0.clone()))?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
         let sweep_destination = Destination(session.treasury_address.clone());
         let request_hash = compute_recovery_request_hash(
             session_id,
@@ -1369,24 +1369,24 @@ impl SessionManager {
             if existing.request_hash != request_hash
                 || existing.action != PolicyAction::RecoverySweep
             {
-                return Err(ArkgateError::IdempotencyConflict(idempotency_key));
+                return Err(VtxorunError::IdempotencyConflict(idempotency_key));
             }
             return match existing.outcome {
                 DecisionOutcome::Approved => {
                     let json = existing.decision_payload_json.ok_or_else(|| {
-                        ArkgateError::Storage(
+                        VtxorunError::Storage(
                             "missing cached payload on approved recovery decision".to_string(),
                         )
                     })?;
                     let mut auth: RecoverySweepAuthorization = serde_json::from_str(&json)
-                        .map_err(|e| ArkgateError::Storage(e.to_string()))?;
+                        .map_err(|e| VtxorunError::Storage(e.to_string()))?;
                     auth.replayed = true;
                     if auth.status.is_empty() {
                         auth.status = "SETTLED".to_string();
                     }
                     Ok(auth)
                 }
-                DecisionOutcome::Rejected => Err(ArkgateError::Policy(PolicyError::InvalidInput(
+                DecisionOutcome::Rejected => Err(VtxorunError::Policy(PolicyError::InvalidInput(
                     existing
                         .rejection_reason
                         .unwrap_or_else(|| "recovery previously rejected".to_string()),
@@ -1396,7 +1396,7 @@ impl SessionManager {
 
         if let Some(active_recovery_pubkey) = self.signer.recovery_pubkey() {
             if session.policy_lock.recovery_pubkey != active_recovery_pubkey {
-                return Err(ArkgateError::InvalidRequest(format!(
+                return Err(VtxorunError::InvalidRequest(format!(
                     "session recovery_pubkey_hex {} does not match active signer recovery_pubkey_hex {}",
                     session.policy_lock.recovery_pubkey, active_recovery_pubkey
                 )));
@@ -1407,9 +1407,9 @@ impl SessionManager {
         let vtxo = vtxos
             .into_iter()
             .find(|v| &v.vtxo_id == vtxo_id)
-            .ok_or_else(|| ArkgateError::InvalidRequest(format!("vtxo {vtxo_id} not found")))?;
+            .ok_or_else(|| VtxorunError::InvalidRequest(format!("vtxo {vtxo_id} not found")))?;
         if matches!(vtxo.status, VtxoStatus::Settled | VtxoStatus::SpentOffchain) {
-            return Err(ArkgateError::InvalidRequest(format!(
+            return Err(VtxorunError::InvalidRequest(format!(
                 "vtxo {} is not eligible for recovery (status: {})",
                 vtxo_id, vtxo.status
             )));
@@ -1422,7 +1422,7 @@ impl SessionManager {
             SessionStatus::ExpiredRecovery | SessionStatus::Closing
         );
         if !session.is_expired_at(now) && !is_recoverable_status {
-            return Err(ArkgateError::InvalidRequest(format!(
+            return Err(VtxorunError::InvalidRequest(format!(
                 "session {} is not eligible for recovery (status: {}, expires_at: {})",
                 session.session_id, session.status, session.expires_at
             )));
@@ -1487,7 +1487,7 @@ impl SessionManager {
             request_hash,
             rejection_reason: None,
             decision_payload_json: Some(
-                serde_json::to_string(&auth).map_err(|e| ArkgateError::Storage(e.to_string()))?,
+                serde_json::to_string(&auth).map_err(|e| VtxorunError::Storage(e.to_string()))?,
             ),
             created_at: now,
         };
@@ -1522,7 +1522,7 @@ fn session_matches_create_command(
 
 fn deterministic_session_id(idempotency_key: &str) -> SessionId {
     let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:session_create:v1:");
+    hasher.update(b"vtxorun:session_create:v1:");
     hasher.update(idempotency_key.as_bytes());
     let digest: [u8; 32] = hasher.finalize().into();
     let mut bytes = [0u8; 16];

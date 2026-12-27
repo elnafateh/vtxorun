@@ -60,7 +60,7 @@ impl InProcessPolicySigner {
 
 pub(crate) fn compute_round_tree_digest(round_id: &str, tree_root_digest_hex: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:round_tree:v1");
+    hasher.update(b"vtxorun:round_tree:v1");
     hasher.update(round_id.as_bytes());
     hasher.update(b":");
     hasher.update(tree_root_digest_hex.as_bytes());
@@ -69,7 +69,7 @@ pub(crate) fn compute_round_tree_digest(round_id: &str, tree_root_digest_hex: &s
 
 fn compute_arkoor_digest(req: &SignArkoorSpendRequest) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:arkoor:v1");
+    hasher.update(b"vtxorun:arkoor:v1");
     hasher.update(req.session.session_id.0.as_bytes());
     hasher.update(req.vtxo.outpoint.to_string().as_bytes());
     hasher.update(req.idempotency_key.as_bytes());
@@ -93,7 +93,7 @@ fn compute_arkoor_digest(req: &SignArkoorSpendRequest) -> [u8; 32] {
 
 fn compute_forfeit_digest(req: &SignForfeitTxRequest) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:forfeit:v1");
+    hasher.update(b"vtxorun:forfeit:v1");
     hasher.update(req.session.session_id.0.as_bytes());
     hasher.update(req.forfeited_vtxo.outpoint.to_string().as_bytes());
     hasher.update(req.forfeit_tx.connector_outpoint.to_string().as_bytes());

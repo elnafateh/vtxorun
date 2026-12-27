@@ -32,7 +32,7 @@ impl fmt::Display for SessionId {
     }
 }
 
-/// Unique identifier for a vTXO record tracked by Arkgate.
+/// Unique identifier for a vTXO record tracked by vtxorun.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VtxoId(pub String);
 
@@ -109,7 +109,7 @@ impl PolicyLock {
     /// Deterministic commitment digest representing the `2-of-2 + CSV recovery` script policy.
     pub fn canonical_lock_hex(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"arkgate:policy_lock:v1");
+        hasher.update(b"vtxorun:policy_lock:v1");
         hasher.update(self.agent_pubkey.serialize());
         hasher.update(self.policy_pubkey.serialize());
         hasher.update(self.recovery_pubkey.serialize());

@@ -7,7 +7,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use vtxorun_core::{
-    compute_recovery_intent_digest, compute_spend_intent_digest, ArkOutputSpec, ArkgateError,
+    compute_recovery_intent_digest, compute_spend_intent_digest, ArkOutputSpec, VtxorunError,
     Destination, PolicyError, PolicyLock, SessionId, VtxoId,
 };
 use axum::{
@@ -136,10 +136,10 @@ pub struct ApiErrorBody {
     pub error: String,
 }
 
-struct ApiError(ArkgateError);
+struct ApiError(VtxorunError);
 
-impl From<ArkgateError> for ApiError {
-    fn from(value: ArkgateError) -> Self {
+impl From<VtxorunError> for ApiError {
+    fn from(value: VtxorunError) -> Self {
         Self(value)
     }
 }
@@ -147,15 +147,15 @@ impl From<ArkgateError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self.0 {
-            ArkgateError::SessionNotFound(_) => StatusCode::NOT_FOUND,
-            ArkgateError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
-            ArkgateError::IdempotencyConflict(_) => StatusCode::CONFLICT,
-            ArkgateError::NoSpendableVtxo(_) => StatusCode::CONFLICT,
-            ArkgateError::PendingRefreshConflict { .. } => StatusCode::CONFLICT,
-            ArkgateError::Policy(PolicyError::SigningFailed(_)) => StatusCode::INTERNAL_SERVER_ERROR,
-            ArkgateError::Policy(_) => StatusCode::FORBIDDEN,
-            ArkgateError::State(_) => StatusCode::CONFLICT,
-            ArkgateError::Backend(_) | ArkgateError::Storage(_) => {
+            VtxorunError::SessionNotFound(_) => StatusCode::NOT_FOUND,
+            VtxorunError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            VtxorunError::IdempotencyConflict(_) => StatusCode::CONFLICT,
+            VtxorunError::NoSpendableVtxo(_) => StatusCode::CONFLICT,
+            VtxorunError::PendingRefreshConflict { .. } => StatusCode::CONFLICT,
+            VtxorunError::Policy(PolicyError::SigningFailed(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+            VtxorunError::Policy(_) => StatusCode::FORBIDDEN,
+            VtxorunError::State(_) => StatusCode::CONFLICT,
+            VtxorunError::Backend(_) | VtxorunError::Storage(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
@@ -222,7 +222,7 @@ async fn create_session(
         )?)
     };
     let policy_pubkey = PublicKey::from_str(&req.policy_pubkey_hex)
-        .map_err(|e| ArkgateError::InvalidRequest(format!("invalid policy_pubkey_hex: {e}")))?;
+        .map_err(|e| VtxorunError::InvalidRequest(format!("invalid policy_pubkey_hex: {e}")))?;
     let server_recovery_pubkey = if req.server_recovery_pubkey_hex.trim().is_empty() {
         None
     } else {
@@ -233,13 +233,13 @@ async fn create_session(
     };
     let recovery_pubkey = if req.recovery_pubkey_hex.trim().is_empty() {
         server_recovery_pubkey.ok_or_else(|| {
-            ArkgateError::InvalidRequest(
+            VtxorunError::InvalidRequest(
                 "recovery_pubkey_hex or server_recovery_pubkey_hex is required".to_string(),
             )
         })?
     } else {
         PublicKey::from_str(&req.recovery_pubkey_hex)
-            .map_err(|e| ArkgateError::InvalidRequest(format!("invalid recovery_pubkey_hex: {e}")))?
+            .map_err(|e| VtxorunError::InvalidRequest(format!("invalid recovery_pubkey_hex: {e}")))?
     };
     let idempotency_key = req.idempotency_key.or_else(|| {
         headers
@@ -280,17 +280,17 @@ async fn create_session(
 pub(crate) fn parse_compressed_pubkey_hex(
     field: &str,
     value: &str,
-) -> Result<PublicKey, ArkgateError> {
+) -> Result<PublicKey, VtxorunError> {
     if value.len() != 66
         || !(value.starts_with("02") || value.starts_with("03"))
         || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return Err(ArkgateError::InvalidRequest(format!(
+        return Err(VtxorunError::InvalidRequest(format!(
             "{field} must be a canonical 66-character compressed secp256k1 public key with 02/03 prefix"
         )));
     }
     PublicKey::from_str(value)
-        .map_err(|e| ArkgateError::InvalidRequest(format!("invalid {field}: {e}")))
+        .map_err(|e| VtxorunError::InvalidRequest(format!("invalid {field}: {e}")))
 }
 
 async fn get_session(
@@ -338,10 +338,10 @@ async fn authorize_spend(
     Ok(Json(auth))
 }
 
-fn decode_hex_bytes(value: &str, field: &str) -> Result<Vec<u8>, ArkgateError> {
+fn decode_hex_bytes(value: &str, field: &str) -> Result<Vec<u8>, VtxorunError> {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() % 2 != 0 {
-        return Err(ArkgateError::InvalidRequest(format!(
+        return Err(VtxorunError::InvalidRequest(format!(
             "{field} must be a non-empty even-length hex string"
         )));
     }
@@ -356,10 +356,10 @@ fn decode_hex_bytes(value: &str, field: &str) -> Result<Vec<u8>, ArkgateError> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
         let hi = nibble(pair[0]).ok_or_else(|| {
-            ArkgateError::InvalidRequest(format!("{field} contains non-hex characters"))
+            VtxorunError::InvalidRequest(format!("{field} contains non-hex characters"))
         })?;
         let lo = nibble(pair[1]).ok_or_else(|| {
-            ArkgateError::InvalidRequest(format!("{field} contains non-hex characters"))
+            VtxorunError::InvalidRequest(format!("{field} contains non-hex characters"))
         })?;
         out.push((hi << 4) | lo);
     }
@@ -371,7 +371,7 @@ pub(crate) fn verify_secp256k1_signature(
     digest: [u8; 32],
     signature_hex: &str,
     field: &str,
-) -> Result<(), ArkgateError> {
+) -> Result<(), VtxorunError> {
     let signature_bytes = decode_hex_bytes(signature_hex, field)?;
     let message = Message::from_digest(digest);
     let secp = Secp256k1::verification_only();
@@ -394,7 +394,7 @@ pub(crate) fn verify_secp256k1_signature(
         }
     }
 
-    Err(ArkgateError::InvalidRequest(format!(
+    Err(VtxorunError::InvalidRequest(format!(
         "{field} is invalid for the bound public key"
     )))
 }
@@ -403,7 +403,7 @@ pub(crate) fn verify_agent_spend_signature(
     agent_pubkey: &PublicKey,
     digest: [u8; 32],
     signature_hex: &str,
-) -> Result<(), ArkgateError> {
+) -> Result<(), VtxorunError> {
     verify_secp256k1_signature(agent_pubkey, digest, signature_hex, "agent_signature_hex")
 }
 
@@ -411,7 +411,7 @@ pub(crate) fn verify_recovery_intent_signature(
     recovery_pubkey: &PublicKey,
     digest: [u8; 32],
     signature_hex: &str,
-) -> Result<(), ArkgateError> {
+) -> Result<(), VtxorunError> {
     verify_secp256k1_signature(
         recovery_pubkey,
         digest,
@@ -459,7 +459,7 @@ async fn recover_session(
             )
             .is_ok()
         {
-            return Err(ArkgateError::InvalidRequest(
+            return Err(VtxorunError::InvalidRequest(
                 "agent signature cannot authorize recovery; agent recovery key signature required"
                     .to_string(),
             )
@@ -478,7 +478,7 @@ async fn recover_session(
     Ok(Json(auth))
 }
 
-/// Builds the minimal Arkgate control-plane HTTP/JSON router exposing
+/// Builds the minimal vtxorun control-plane HTTP/JSON router exposing
 /// session creation, funding address/sync, spend authorization, recovery, and close.
 pub fn router(manager: Arc<SessionManager>) -> Router {
     Router::new()

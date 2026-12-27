@@ -15,7 +15,7 @@ use bitcoin::consensus::encode::serialize;
 use bitcoin::{Address, Amount, Network, Transaction, Txid};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use vtxorun_core::{
-    ArkBackend, ArkgateError, BarkImportVtxoArgs, DefaultBarkRecoverySweepDriver, Destination,
+    ArkBackend, VtxorunError, BarkImportVtxoArgs, DefaultBarkRecoverySweepDriver, Destination,
     DiscoveredVtxo, InProcessPolicySigner, PolicyAction, PolicyDecision, PolicyLock,
     SessionFunding, SessionStatus, VtxoStatus,
 };
@@ -285,7 +285,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         })
         .await
         .unwrap_err();
-    assert!(matches!(failed_spend, ArkgateError::Backend(_)), "{failed_spend:?}");
+    assert!(matches!(failed_spend, VtxorunError::Backend(_)), "{failed_spend:?}");
     assert!(store
         .get_decision_by_idempotency_key(&session.session_id, "bark-failed-spend")
         .await
@@ -384,7 +384,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(conflict, ArkgateError::IdempotencyConflict(_)));
+    assert!(matches!(conflict, VtxorunError::IdempotencyConflict(_)));
     let details = manager.get_session(&session.session_id).await.unwrap();
     assert_eq!(details.session.spent_sats, 4_000);
     assert_eq!(details.session.reserved_sats, 0);
@@ -412,7 +412,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         .await
         .unwrap_err();
     assert!(
-        matches!(sweep_err, ArkgateError::Backend(_)),
+        matches!(sweep_err, VtxorunError::Backend(_)),
         "unexpected recovery error: {sweep_err:?}"
     );
 

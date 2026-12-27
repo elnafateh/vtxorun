@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use vtxorun_core::{
     compute_recovery_intent_digest, compute_spend_intent_digest, compute_spend_intent_digest_hex,
     derive_treasury, ArkBackend, ArkoorReceipt, ArkoorSubmission, ArkOutputLock, ArkOutputSpec,
-    ArkgateError, BackendError, ChainTip, CosignRoundTreeRequest, Destination, DiscoveredVtxo,
+    VtxorunError, BackendError, ChainTip, CosignRoundTreeRequest, Destination, DiscoveredVtxo,
     ForfeitTxSpec, InProcessPolicySigner, MockArkBackend, PolicyError, PolicyLock, PolicySigner,
     RecoverySweepReceipt, RecoverySweepSubmission, ReplacementRoundProof, RoundId, RoundTreeLeaf,
     SessionFunding, SessionId, SessionStatus, SignForfeitTxRequest, VtxoStatus,
@@ -167,7 +167,7 @@ impl TestHarness {
     async fn create_session_with_treasury(
         &self,
         cmd: CreateSessionCommand,
-    ) -> Result<vtxorun_core::Session, ArkgateError> {
+    ) -> Result<vtxorun_core::Session, VtxorunError> {
         let csv = cmd.policy_lock.csv_delay_blocks;
         self.manager
             .create_session_idempotent_with_treasury(
@@ -395,7 +395,7 @@ async fn adversarial_1_overspend_cap_by_1_sat_rejected_without_mutating_spent_sa
     assert!(
         matches!(
             err,
-            ArkgateError::Policy(PolicyError::CapExceeded {
+            VtxorunError::Policy(PolicyError::CapExceeded {
                 spent_sats: 6_000,
                 requested_sats: 4_001,
                 cap_sats: 10_000,
@@ -439,7 +439,7 @@ async fn adversarial_2_non_allowlisted_payee_is_rejected() {
     assert!(
         matches!(
             err,
-            ArkgateError::Policy(PolicyError::DestinationNotAllowlisted(_))
+            VtxorunError::Policy(PolicyError::DestinationNotAllowlisted(_))
         ),
         "unexpected error: {err:?}"
     );
@@ -488,7 +488,7 @@ async fn adversarial_3_redirecting_change_output_away_from_session_policy_lock_i
     assert!(
         matches!(
             err_external,
-            ArkgateError::Policy(PolicyError::InvalidChangePolicyLock { .. })
+            VtxorunError::Policy(PolicyError::InvalidChangePolicyLock { .. })
         ),
         "unexpected error: {err_external:?}"
     );
@@ -524,7 +524,7 @@ async fn adversarial_3_redirecting_change_output_away_from_session_policy_lock_i
     assert!(
         matches!(
             err_forged_lock,
-            ArkgateError::Policy(PolicyError::InvalidChangePolicyLock { .. })
+            VtxorunError::Policy(PolicyError::InvalidChangePolicyLock { .. })
         ),
         "unexpected error: {err_forged_lock:?}"
     );
@@ -580,7 +580,7 @@ async fn adversarial_4_replaying_idempotency_key_returns_cached_decision_without
         })
         .await
         .unwrap_err();
-    assert!(matches!(conflict_err, ArkgateError::IdempotencyConflict(_)));
+    assert!(matches!(conflict_err, VtxorunError::IdempotencyConflict(_)));
 }
 
 #[tokio::test]
@@ -718,7 +718,7 @@ async fn adversarial_6_expired_sessions_reject_spends_and_allow_recovery_sweep_a
         .await
         .unwrap_err();
     assert!(
-        matches!(spend_err, ArkgateError::Policy(PolicyError::SessionExpired(..))),
+        matches!(spend_err, VtxorunError::Policy(PolicyError::SessionExpired(..))),
         "unexpected error: {spend_err:?}"
     );
 
@@ -737,7 +737,7 @@ async fn adversarial_6_expired_sessions_reject_spends_and_allow_recovery_sweep_a
     assert!(
         matches!(
             early_sweep_err,
-            ArkgateError::Policy(PolicyError::CsvTimelockNotMet {
+            VtxorunError::Policy(PolicyError::CsvTimelockNotMet {
                 current_height: 850_050,
                 required_height: 850_144,
             })
@@ -880,7 +880,7 @@ async fn dynamic_l1_exit_floor_scales_with_feerate_and_blocks_dust_vtxos() {
     assert!(
         matches!(
             dust_err,
-            ArkgateError::Policy(PolicyError::BelowExitFloor {
+            VtxorunError::Policy(PolicyError::BelowExitFloor {
                 amount_sats: 5_000,
                 exit_floor_sats: 7_500,
             })
@@ -3342,7 +3342,7 @@ async fn funding_address_uniqueness_and_cross_session_outpoint_binding_rejected(
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, ArkgateError::InvalidRequest(_)), "{err:?}");
+    assert!(matches!(err, VtxorunError::InvalidRequest(_)), "{err:?}");
     assert!(h
         .store
         .list_session_vtxos(&session_b.session_id, None)
@@ -3487,7 +3487,7 @@ async fn expiry_safety_margin_boundary_enforced_at_sync_and_spend_time() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ArkgateError::NoSpendableVtxo(5_000)),
+        matches!(err, VtxorunError::NoSpendableVtxo(5_000)),
         "unexpected error: {err:?}"
     );
     let details = h.manager.get_session(&s3.session_id).await.unwrap();
@@ -3534,7 +3534,7 @@ async fn active_topup_and_closed_funding_are_recorded_late_and_never_spendable()
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ArkgateError::NoSpendableVtxo(15_000)),
+        matches!(err, VtxorunError::NoSpendableVtxo(15_000)),
         "late funding must never become spendable: {err:?}"
     );
 
@@ -3550,7 +3550,7 @@ async fn active_topup_and_closed_funding_are_recorded_late_and_never_spendable()
         .sync_session(&session.session_id)
         .await
         .unwrap_err();
-    assert!(matches!(err, ArkgateError::InvalidRequest(_)));
+    assert!(matches!(err, VtxorunError::InvalidRequest(_)));
 
     h.manager.close_session(&session.session_id).await.unwrap();
     let late_closed = h.backend.fund_session_vtxo(
@@ -3564,7 +3564,7 @@ async fn active_topup_and_closed_funding_are_recorded_late_and_never_spendable()
         .sync_session(&session.session_id)
         .await
         .unwrap_err();
-    assert!(matches!(err, ArkgateError::InvalidRequest(_)));
+    assert!(matches!(err, VtxorunError::InvalidRequest(_)));
 
     let details = h.manager.get_session(&session.session_id).await.unwrap();
     assert_eq!(details.session.status, SessionStatus::Closed);
@@ -3602,7 +3602,7 @@ async fn single_input_spend_rejects_split_balance_and_matches_backend_consumed_i
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ArkgateError::NoSpendableVtxo(10_000)),
+        matches!(err, VtxorunError::NoSpendableVtxo(10_000)),
         "multiple small vtxos must not be combined: {err:?}"
     );
     assert!(h.backend.spent_outpoints().is_empty());
@@ -3691,7 +3691,7 @@ async fn dust_change_opt_in_persists_warning_replays_and_zero_change_is_allowed(
     assert!(
         matches!(
             rejected,
-            ArkgateError::Policy(PolicyError::BelowExitFloor {
+            VtxorunError::Policy(PolicyError::BelowExitFloor {
                 amount_sats: 5_000,
                 exit_floor_sats: 7_500,
             })
@@ -3743,7 +3743,7 @@ async fn dust_change_opt_in_persists_warning_replays_and_zero_change_is_allowed(
     conflicting.allow_dust_change = false;
     let conflict = h.manager.authorize_spend(conflicting).await.unwrap_err();
     assert!(
-        matches!(conflict, ArkgateError::IdempotencyConflict(_)),
+        matches!(conflict, VtxorunError::IdempotencyConflict(_)),
         "unexpected error: {conflict:?}"
     );
 
@@ -3898,7 +3898,7 @@ async fn sync_detects_refresh_replacement_and_preserves_bound_outpoints() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ArkgateError::Backend(BackendError::TxRejected(_))),
+        matches!(err, VtxorunError::Backend(BackendError::TxRejected(_))),
         "unexpected error: {err:?}"
     );
 
@@ -3948,7 +3948,7 @@ async fn expired_recovery_session_records_late_funding_without_binding() {
         .sync_session(&session.session_id)
         .await
         .unwrap_err();
-    assert!(matches!(err, ArkgateError::InvalidRequest(_)));
+    assert!(matches!(err, VtxorunError::InvalidRequest(_)));
 
     let details = h.manager.get_session(&session.session_id).await.unwrap();
     assert_eq!(details.session.status, SessionStatus::ExpiredRecovery);
@@ -4027,7 +4027,7 @@ async fn binding_rejects_outpoints_in_active_spend_or_sweep_states() {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, ArkgateError::InvalidRequest(_)),
+            matches!(err, VtxorunError::InvalidRequest(_)),
             "cross-session status {status} should reject binding: {err:?}"
         );
     }
@@ -4056,7 +4056,7 @@ async fn expired_active_session_records_late_funding_then_returns_session_expire
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ArkgateError::Policy(PolicyError::SessionExpired(..))),
+        matches!(err, VtxorunError::Policy(PolicyError::SessionExpired(..))),
         "unexpected error: {err:?}"
     );
 
@@ -4084,7 +4084,7 @@ async fn expired_active_session_records_late_funding_then_returns_session_expire
         .await
         .unwrap_err();
     assert!(
-        matches!(spend_err, ArkgateError::Policy(PolicyError::SessionExpired(..))),
+        matches!(spend_err, VtxorunError::Policy(PolicyError::SessionExpired(..))),
         "unexpected spend error: {spend_err:?}"
     );
     assert_eq!(h.backend.spent_outpoints(), Vec::<OutPoint>::new());
@@ -4108,13 +4108,13 @@ async fn terminal_and_expired_sessions_do_not_allocate_funding_addresses() {
         .sync_session(&closed_session.session_id)
         .await
         .unwrap_err();
-    assert!(matches!(sync_err, ArkgateError::InvalidRequest(_)));
+    assert!(matches!(sync_err, VtxorunError::InvalidRequest(_)));
     let addr_err = h
         .manager
         .session_funding_address(&closed_session.session_id)
         .await
         .unwrap_err();
-    assert!(matches!(addr_err, ArkgateError::InvalidRequest(_)));
+    assert!(matches!(addr_err, VtxorunError::InvalidRequest(_)));
     assert!(h
         .store
         .get_session_funding(&closed_session.session_id)
@@ -4138,7 +4138,7 @@ async fn terminal_and_expired_sessions_do_not_allocate_funding_addresses() {
         .await
         .unwrap_err();
     assert!(
-        matches!(sync_err, ArkgateError::Policy(PolicyError::SessionExpired(..))),
+        matches!(sync_err, VtxorunError::Policy(PolicyError::SessionExpired(..))),
         "unexpected error: {sync_err:?}"
     );
     let addr_err = h
@@ -4147,7 +4147,7 @@ async fn terminal_and_expired_sessions_do_not_allocate_funding_addresses() {
         .await
         .unwrap_err();
     assert!(
-        matches!(addr_err, ArkgateError::Policy(PolicyError::SessionExpired(..))),
+        matches!(addr_err, VtxorunError::Policy(PolicyError::SessionExpired(..))),
         "unexpected error: {addr_err:?}"
     );
     assert!(h
@@ -4310,13 +4310,13 @@ async fn legacy_pending_session_is_rejected_without_allocation_or_binding_funds(
 
     let sync_err = manager.sync_session(&legacy_id).await.unwrap_err();
     match sync_err {
-        ArkgateError::InvalidRequest(message) => {
+        VtxorunError::InvalidRequest(message) => {
             assert!(message.contains("legacy"), "{message}");
         }
         other => panic!("unexpected error: {other:?}"),
     }
     let addr_err = manager.session_funding_address(&legacy_id).await.unwrap_err();
-    assert!(matches!(addr_err, ArkgateError::InvalidRequest(_)));
+    assert!(matches!(addr_err, VtxorunError::InvalidRequest(_)));
 
     assert_eq!(h.backend.allocated_key_index_count(), allocations_before);
     assert!(h

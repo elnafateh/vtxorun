@@ -129,7 +129,7 @@ pub fn compute_recovery_sweep_digest(
     fee_sats: u64,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:recovery_sweep:v1");
+    hasher.update(b"vtxorun:recovery_sweep:v1");
     hasher.update(session_id.0.as_bytes());
     hasher.update(input_outpoint.to_string().as_bytes());
     hasher.update(destination.0.as_bytes());
@@ -154,7 +154,7 @@ pub fn compute_spend_intent_digest(
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:spend_intent:v1:");
+    hasher.update(b"vtxorun:spend_intent:v1:");
     hash_bytes(&mut hasher, session_id.0.as_bytes());
     hash_bytes(&mut hasher, destination.0.as_bytes());
     hasher.update(amount_sats.to_be_bytes());
@@ -219,7 +219,7 @@ pub fn compute_recovery_intent_digest(
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"arkgate:recovery_intent:v1:");
+    hasher.update(b"vtxorun:recovery_intent:v1:");
     hash_bytes(&mut hasher, session_id.0.as_bytes());
     hash_bytes(&mut hasher, vtxo_id.0.as_bytes());
     hash_bytes(&mut hasher, destination.0.as_bytes());

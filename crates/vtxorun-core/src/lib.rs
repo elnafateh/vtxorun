@@ -18,7 +18,7 @@ pub use bark::{Config as BarkConfig, ImportVtxoArgs as BarkImportVtxoArgs, Walle
 pub use bark_backend::{
     BarkBackend, BarkOpenOptions, BarkRecoverySweepDriver, DefaultBarkRecoverySweepDriver,
 };
-pub use error::{ArkgateError, BackendError, PolicyError, StateTransitionError};
+pub use error::{VtxorunError, BackendError, PolicyError, StateTransitionError};
 pub use in_process_signer::InProcessPolicySigner;
 pub use mock_backend::MockArkBackend;
 pub use signer::{
