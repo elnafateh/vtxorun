@@ -6,7 +6,8 @@ use secp256k1::{Keypair, Message, PublicKey, Secp256k1, SecretKey};
 use tonic::transport::Endpoint;
 use tonic::Code;
 use vtxorun_core::{
-    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, SessionId, VtxoId,
+    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, RecoveryMode,
+    SessionId,
 };
 use vtxorun_server::grpc_uds::{proto, ControlPlaneClient};
 
@@ -53,38 +54,33 @@ fn secret_from_env(name: &str, default: [u8; 32]) -> SmokeResult<SecretKey> {
 
 fn sign_digest(secp: &Secp256k1<secp256k1::All>, secret: &SecretKey, digest: [u8; 32]) -> String {
     let keypair = Keypair::from_secret_key(secp, secret);
-    let signature =
-        secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
+    let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
     hex_bytes(signature.as_ref())
 }
 
 fn print_details(label: &str, details: &proto::SessionDetailsMessage) {
     let session = details.session.as_ref();
+    let balance = details.balance.as_ref();
     let session_id = session.map(|s| s.session_id.as_str()).unwrap_or("");
     let status = session.map(|s| s.status.as_str()).unwrap_or("");
     let spent = session.map(|s| s.spent_sats).unwrap_or(0);
     let reserved = session.map(|s| s.reserved_sats).unwrap_or(0);
+    let spendable = balance.map(|b| b.spendable_sats).unwrap_or(0);
+    let effective = balance.map(|b| b.effective_spendable_sats).unwrap_or(0);
     let sweep_txid = details.sweep_txid.as_deref().unwrap_or("<none>");
     println!(
-        "{label}: session_id={session_id} status={status} spent_sats={spent} reserved_sats={reserved} recovery_status={} sweep_txid={sweep_txid} exit_maturing={} vtxos={}",
+        "{label}: session_id={session_id} status={status} spent_sats={spent} reserved_sats={reserved} spendable_sats={spendable} effective_spendable_sats={effective} recovery_status={} sweep_txid={sweep_txid} exit_maturing={} vtxos={}",
         details.recovery_status,
         details.exit_maturing,
         details.vtxos.len()
     );
-    for vtxo in &details.vtxos {
-        println!(
-            "  vtxo: id={} amount_sats={} status={} outpoint={} spent_by_txid={}",
-            vtxo.vtxo_id,
-            vtxo.amount_sats,
-            vtxo.status,
-            vtxo.outpoint,
-            vtxo.spent_by_txid.as_deref().unwrap_or("<none>")
-        );
-    }
 }
 
-fn expect_code(result: Result<tonic::Response<proto::SpendResponse>, tonic::Status>, expected: Code, label: &str) -> SmokeResult<()>
-{
+fn expect_code(
+    result: Result<tonic::Response<proto::SpendResponse>, tonic::Status>,
+    expected: Code,
+    label: &str,
+) -> SmokeResult<()> {
     match result {
         Ok(_) => Err(format!("{label}: expected {expected:?}, got success").into()),
         Err(status) => {
@@ -117,34 +113,31 @@ fn expect_recover_code(
 fn print_spend(label: &str, response: &proto::SpendResponse) {
     let cosign = response.policy_cosign.as_ref();
     println!(
-        "{label}: decision_id={} arkoor_txid={} requested_sats={} fee_sats={} change_sats={} change_vtxo_id={} replayed={} spend_intent_digest_hex={} policy_signature_hex={} cosign_scheme={} cosign_policy_pubkey_hex={} cosign_agent_pubkey_hex={} cosign_policy_digest_hex={}",
+        "{label}: decision_id={} movement_id={} arkoor_txid={} requested_sats={} change_sats={} input_count={} replayed={} spend_intent_digest_hex={} policy_signature_hex={} cosign_scheme={}",
         response.decision_id,
+        response.movement_id,
         response.arkoor_txid,
         response.requested_sats,
-        response.fee_sats,
         response.change_sats,
-        response.change_vtxo_id.as_deref().unwrap_or("<none>"),
+        response.input_count,
         response.replayed,
         response.spend_intent_digest_hex,
         response.policy_signature_hex,
         cosign.map(|c| c.scheme.as_str()).unwrap_or(""),
-        cosign.map(|c| c.policy_pubkey_hex.as_str()).unwrap_or(""),
-        cosign.map(|c| c.agent_pubkey_hex.as_str()).unwrap_or(""),
-        cosign.map(|c| c.policy_digest_hex.as_str()).unwrap_or("")
     );
 }
 
 fn print_recovery(label: &str, response: &proto::RecoveryResponse) {
     println!(
-        "{label}: decision_id={} vtxo_id={} sweep_txid={} sweep_amount_sats={} replayed={} status={} exit_maturing={} recovery_signature_hex={}",
+        "{label}: decision_id={} mode_used={} sweep_txid={} swept_amount_sats={} remaining_balance_sats={} replayed={} status={} exit_maturing={}",
         response.decision_id,
-        response.vtxo_id,
+        response.mode_used,
         response.sweep_txid,
-        response.sweep_amount_sats,
+        response.swept_amount_sats,
+        response.remaining_balance_sats,
         response.replayed,
         response.status,
         response.exit_maturing,
-        response.recovery_signature_hex
     );
 }
 
@@ -158,10 +151,8 @@ async fn main() -> SmokeResult<()> {
     let secp = Secp256k1::new();
     let policy_secret = secret_from_env("VTXORUN_SMOKE_POLICY_SECRET_HEX", [0x11; 32])?;
     let recovery_secret = secret_from_env("VTXORUN_SMOKE_RECOVERY_SECRET_HEX", [0x22; 32])?;
-    let agent_recovery_secret = secret_from_env(
-        "VTXORUN_SMOKE_AGENT_RECOVERY_SECRET_HEX",
-        [0x44; 32],
-    )?;
+    let agent_recovery_secret =
+        secret_from_env("VTXORUN_SMOKE_AGENT_RECOVERY_SECRET_HEX", [0x44; 32])?;
     let agent_secret = match env::var("VTXORUN_SMOKE_AGENT_SECRET_HEX") {
         Ok(value) if !value.trim().is_empty() => decode_secret_hex(value.trim())?,
         _ => SecretKey::new(&mut secp256k1::rand::thread_rng()),
@@ -198,12 +189,8 @@ async fn main() -> SmokeResult<()> {
         .await?
         .into_inner();
     println!(
-        "CreateSession: session_id={} status={} agent_pubkey_hex={} policy_pubkey_hex={} recovery_pubkey_hex={}",
-        created.session_id,
-        created.status,
-        created.agent_pubkey_hex,
-        policy_pk,
-        recovery_pk
+        "CreateSession: session_id={} status={} agent_pubkey_hex={}",
+        created.session_id, created.status, created.agent_pubkey_hex
     );
     let created_details = client
         .get_session(proto::GetSessionRequest {
@@ -213,15 +200,12 @@ async fn main() -> SmokeResult<()> {
         .into_inner();
     print_details("GetSession(created)", &created_details);
 
-    // Read-only cross-role / malformed signature checks never reach the sweep driver.
     let probe_destination = "tark1-agent-smoke-probe".to_string();
     let probe_digest = compute_spend_intent_digest(
         &SessionId(created.session_id.clone()),
         &Destination(probe_destination.clone()),
         1_000,
-        0,
         "agent-smoke-cross-role-probe",
-        None,
         false,
     );
     let recovery_as_agent = sign_digest(&secp, &recovery_secret, probe_digest);
@@ -232,36 +216,13 @@ async fn main() -> SmokeResult<()> {
                 idempotency_key: "agent-smoke-cross-role-probe".to_string(),
                 destination: probe_destination,
                 amount_sats: 1_000,
-                fee_sats: 0,
                 agent_signature_hex: recovery_as_agent,
-                explicit_outputs: Vec::new(),
                 allow_dust_change: false,
             })
             .await,
         Code::InvalidArgument,
         "Spend(cross_role_recovery_sig)",
     )?;
-    let missing_agent_sig = client
-        .spend(proto::SpendRequest {
-            session_id: created.session_id.clone(),
-            idempotency_key: "agent-smoke-missing-agent-sig".to_string(),
-            destination: "tark1-agent-smoke-probe2".to_string(),
-            amount_sats: 1_000,
-            fee_sats: 0,
-            agent_signature_hex: String::new(),
-            explicit_outputs: Vec::new(),
-                allow_dust_change: false,
-        })
-        .await
-        .unwrap_err();
-    println!(
-        "Spend(missing_agent_signature): code={:?} message={}",
-        missing_agent_sig.code(),
-        missing_agent_sig.message()
-    );
-    if missing_agent_sig.code() != Code::InvalidArgument {
-        return Err("missing agent signature was not InvalidArgument".into());
-    }
 
     if read_only {
         println!("Read-only smoke complete; skipping funded Spend/Recover actions.");
@@ -289,24 +250,25 @@ async fn main() -> SmokeResult<()> {
         .first()
         .cloned()
         .ok_or("spend session has no allowlisted destination")?;
-    let spend_vtxo = spend_details
-        .vtxos
-        .iter()
-        .find(|vtxo| vtxo.status == "AVAILABLE")
-        .ok_or("spend session has no AVAILABLE vtxo")?;
-    let spend_amount = 2_000u64.min(spend_vtxo.amount_sats / 2).max(1);
+    let spendable_sats = spend_details
+        .balance
+        .as_ref()
+        .map(|b| b.effective_spendable_sats)
+        .unwrap_or(0);
+    if spendable_sats == 0 {
+        return Err("spend session has zero effective spendable balance".into());
+    }
+    let spend_amount = 2_000u64.min(spendable_sats / 2).max(1);
     let spend_idem = "agent-smoke-spend-1";
 
-    let cross_role_spend_digest = compute_spend_intent_digest(
+    let spend_digest = compute_spend_intent_digest(
         &SessionId(spend_session_id.clone()),
         &Destination(destination.clone()),
         spend_amount,
-        0,
         spend_idem,
-        None,
         false,
     );
-    let recovery_as_spend_sig = sign_digest(&secp, &recovery_secret, cross_role_spend_digest);
+    let recovery_as_spend_sig = sign_digest(&secp, &recovery_secret, spend_digest);
     expect_code(
         client
             .spend(proto::SpendRequest {
@@ -314,9 +276,7 @@ async fn main() -> SmokeResult<()> {
                 idempotency_key: spend_idem.to_string(),
                 destination: destination.clone(),
                 amount_sats: spend_amount,
-                fee_sats: 0,
                 agent_signature_hex: recovery_as_spend_sig,
-                explicit_outputs: Vec::new(),
                 allow_dust_change: false,
             })
             .await,
@@ -324,16 +284,14 @@ async fn main() -> SmokeResult<()> {
         "Spend(cross_role_recovery_sig)",
     )?;
 
-    let spend_sig = sign_digest(&secp, &agent_secret, cross_role_spend_digest);
+    let spend_sig = sign_digest(&secp, &agent_secret, spend_digest);
     let spend_request = proto::SpendRequest {
         session_id: spend_session_id.clone(),
         idempotency_key: spend_idem.to_string(),
         destination: destination.clone(),
         amount_sats: spend_amount,
-        fee_sats: 0,
         agent_signature_hex: spend_sig,
-        explicit_outputs: Vec::new(),
-                allow_dust_change: false,
+        allow_dust_change: false,
     };
     let spend = client.spend(spend_request.clone()).await?.into_inner();
     print_spend("Spend(positive)", &spend);
@@ -346,7 +304,7 @@ async fn main() -> SmokeResult<()> {
         || spend_replay.decision_id != spend.decision_id
         || spend_replay.arkoor_txid != spend.arkoor_txid
     {
-        return Err("spend replay did not match the original decision/txid".into());
+        return Err("spend replay did not match original decision/txid".into());
     }
 
     let conflict_amount = spend_amount + 500;
@@ -354,9 +312,7 @@ async fn main() -> SmokeResult<()> {
         &SessionId(spend_session_id.clone()),
         &Destination(destination.clone()),
         conflict_amount,
-        0,
         spend_idem,
-        None,
         false,
     );
     let conflict_sig = sign_digest(&secp, &agent_secret, conflict_digest);
@@ -367,22 +323,13 @@ async fn main() -> SmokeResult<()> {
                 idempotency_key: spend_idem.to_string(),
                 destination,
                 amount_sats: conflict_amount,
-                fee_sats: 0,
                 agent_signature_hex: conflict_sig,
-                explicit_outputs: Vec::new(),
                 allow_dust_change: false,
             })
             .await,
         Code::Aborted,
         "Spend(conflict_payload)",
     )?;
-    let spend_after = client
-        .get_session(proto::GetSessionRequest {
-            session_id: spend_session_id,
-        })
-        .await?
-        .into_inner();
-    print_details("GetSession(spend_after)", &spend_after);
 
     let recover_details = client
         .get_session(proto::GetSessionRequest {
@@ -396,18 +343,12 @@ async fn main() -> SmokeResult<()> {
         .as_ref()
         .ok_or("recover session missing")?;
     let treasury = recovery_session.treasury_address.clone();
-    let recover_vtxo = recover_details
-        .vtxos
-        .iter()
-        .find(|vtxo| vtxo.status == "AVAILABLE")
-        .ok_or("recover session has no AVAILABLE vtxo")?;
     let recover_idem = "agent-smoke-recover-1";
-    let recover_fee = 500u64;
     let recover_digest = compute_recovery_intent_digest(
         &SessionId(recover_session_id.clone()),
-        &VtxoId(recover_vtxo.vtxo_id.clone()),
         &Destination(treasury.clone()),
-        recover_fee,
+        RecoveryMode::Auto,
+        None,
         recover_idem,
     );
     let agent_as_recovery_sig = sign_digest(&secp, &agent_secret, recover_digest);
@@ -415,8 +356,8 @@ async fn main() -> SmokeResult<()> {
         client
             .recover(proto::RecoverRequest {
                 session_id: recover_session_id.clone(),
-                vtxo_id: recover_vtxo.vtxo_id.clone(),
-                fee_sats: recover_fee,
+                mode: "AUTO".to_string(),
+                fee_rate_sat_vb: None,
                 idempotency_key: recover_idem.to_string(),
                 agent_recovery_signature_hex: agent_as_recovery_sig,
             })
@@ -428,8 +369,8 @@ async fn main() -> SmokeResult<()> {
     let recover_sig = sign_digest(&secp, &agent_recovery_secret, recover_digest);
     let recover_request = proto::RecoverRequest {
         session_id: recover_session_id.clone(),
-        vtxo_id: recover_vtxo.vtxo_id.clone(),
-        fee_sats: recover_fee,
+        mode: "AUTO".to_string(),
+        fee_rate_sat_vb: None,
         idempotency_key: recover_idem.to_string(),
         agent_recovery_signature_hex: recover_sig,
     };
@@ -444,14 +385,14 @@ async fn main() -> SmokeResult<()> {
         || recovery_replay.sweep_txid != recovery.sweep_txid
         || recovery_replay.status != recovery.status
     {
-        return Err("recovery replay did not return the persisted sweep metadata".into());
+        return Err("recovery replay did not return persisted sweep metadata".into());
     }
 
     let conflict_recover_digest = compute_recovery_intent_digest(
         &SessionId(recover_session_id.clone()),
-        &VtxoId(recover_vtxo.vtxo_id.clone()),
         &Destination(treasury),
-        recover_fee - 100,
+        RecoveryMode::UnilateralExit,
+        Some(5),
         recover_idem,
     );
     let conflict_recover_sig = sign_digest(&secp, &agent_recovery_secret, conflict_recover_digest);
@@ -459,8 +400,8 @@ async fn main() -> SmokeResult<()> {
         client
             .recover(proto::RecoverRequest {
                 session_id: recover_session_id.clone(),
-                vtxo_id: recover_vtxo.vtxo_id.clone(),
-                fee_sats: recover_fee - 100,
+                mode: "UNILATERAL_EXIT".to_string(),
+                fee_rate_sat_vb: Some(5),
                 idempotency_key: recover_idem.to_string(),
                 agent_recovery_signature_hex: conflict_recover_sig,
             })

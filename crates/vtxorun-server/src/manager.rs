@@ -1,28 +1,22 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use vtxorun_core::{
-    compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, derive_treasury,
-    ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, VtxorunError, BackendError,
-    DecisionId, DecisionOutcome, Destination, DiscoveredVtxo, DustChangeWarning, ExitFloorPolicy,
-    PolicyAction, PolicyDecision, PolicyError, PolicyLock, PolicySigner, RefreshConflict,
-    RecoverySweepSubmission, Session, SessionFunding, SessionId, SessionStatus,
-    SignArkoorSpendRequest, SignRecoverySweepRequest, UnassignedFunding, VtxoId, VtxoRecord,
-    VtxoStatus,
-};
-use bitcoin::OutPoint;
 use secp256k1::PublicKey;
-use vtxorun_store::{ReserveOutcome, SessionStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use vtxorun_core::{
+    compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, derive_treasury,
+    validate_session_id_for_path, BackendError, DecisionId, DecisionOutcome, Destination,
+    DustChangeWarning, ExitFloorPolicy, InflightOpKind, PendingRoundSummary, PolicyAction,
+    PolicyDecision, PolicyError, PolicyLock, PolicySigner, RecoveryMode, RecoveryStatus, Session,
+    SessionBalance, SessionId, SessionRecoveryAuth, SessionStatus, SessionWallet,
+    SessionWalletProvider, SessionWalletRecord, SignArkoorSpendRequest, SignSessionRecoveryRequest,
+    VtxorunError, WalletBalance, WalletVtxoSummary,
+};
+use vtxorun_store::{ReserveOutcome, SessionStore};
 
-/// Expiry headroom required for a funding vTXO to be bound or spent.
-/// A vTXO is eligible only when `expiry_height > chain_tip + margin`.
-/// Defaults to Bark's typical refresh expiry threshold (28 blocks) plus a 4-block buffer.
-pub const DEFAULT_VTXO_EXPIRY_SAFETY_MARGIN_BLOCKS: u32 = 32;
-
-/// Source of the current unix timestamp used for expiry checks and sweep state changes.
+/// Source of the current unix timestamp used for expiry checks and state transitions.
 pub trait Clock: Send + Sync {
     fn now_unix_secs(&self) -> i64;
 }
@@ -62,12 +56,16 @@ pub struct AuthorizeSpendCommand {
     pub idempotency_key: String,
     pub destination: Destination,
     pub amount_sats: u64,
-    pub fee_sats: u64,
-    /// Optional explicit output list (used when callers/agents supply an arkoor tx layout;
-    /// `PolicySigner` always enforces that change stays under the session's 2-of-2 + CSV lock).
-    pub explicit_outputs: Option<Vec<ArkOutputSpec>>,
-    /// Opt-in to persist a below-exit-floor change vTXO with an explicit warning.
+    /// Opt-in to allow leaving residual spendable balance below the dynamic exit floor.
     pub allow_dust_change: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoverSessionCommand {
+    pub session_id: SessionId,
+    pub mode: RecoveryMode,
+    pub fee_rate_sat_vb: Option<u64>,
+    pub idempotency_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -85,12 +83,11 @@ pub struct SpendAuthorization {
     pub decision_id: DecisionId,
     pub session_id: SessionId,
     pub idempotency_key: String,
-    pub input_vtxo_id: VtxoId,
+    pub movement_id: String,
     pub arkoor_txid: String,
     pub requested_sats: u64,
-    pub fee_sats: u64,
     pub change_sats: u64,
-    pub change_vtxo_id: Option<VtxoId>,
+    pub input_count: usize,
     pub policy_signature_hex: String,
     pub replayed: bool,
     #[serde(default)]
@@ -111,14 +108,16 @@ pub struct SpendAuthorization {
 pub struct RecoverySweepAuthorization {
     pub decision_id: DecisionId,
     pub session_id: SessionId,
-    pub vtxo_id: VtxoId,
+    pub mode_used: RecoveryMode,
+    pub sweep_txids: Vec<String>,
     pub sweep_txid: String,
-    pub sweep_amount_sats: u64,
+    pub swept_amount_sats: u64,
+    pub remaining_balance_sats: u64,
     pub recovery_signature_hex: String,
     #[serde(default)]
     pub replayed: bool,
     #[serde(default)]
-    pub status: String,
+    pub status: RecoveryStatus,
     #[serde(default)]
     pub exit_maturing: bool,
 }
@@ -126,101 +125,23 @@ pub struct RecoverySweepAuthorization {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionDetails {
     pub session: Session,
-    pub vtxos: Vec<VtxoRecord>,
-    #[serde(default)]
-    pub recovery_status: String,
-    #[serde(default)]
+    pub balance: SessionBalance,
+    pub vtxos: Vec<WalletVtxoSummary>,
+    pub pending_rounds: Vec<PendingRoundSummary>,
+    pub recovery_status: RecoveryStatus,
     pub sweep_txid: Option<String>,
-    #[serde(default)]
     pub exit_maturing: bool,
-    #[serde(default)]
     pub funding_address: Option<String>,
-    #[serde(default)]
-    pub funding_address_key_index: Option<u32>,
-    #[serde(default)]
-    pub funding_user_pubkey_hex: Option<String>,
-    #[serde(default)]
-    pub late_vtxos: Vec<UnassignedFunding>,
-    #[serde(default)]
-    pub pending_refresh_vtxos: Vec<OutPoint>,
-    #[serde(default)]
-    pub refresh_conflicts: Vec<RefreshConflict>,
 }
 
-fn build_session_details(
-    session: Session,
-    vtxos: Vec<VtxoRecord>,
-    funding: Option<SessionFunding>,
-    late_vtxos: Vec<UnassignedFunding>,
-    refresh_conflicts: Vec<RefreshConflict>,
-) -> SessionDetails {
-    let sweep_txid = vtxos
-        .iter()
-        .filter(|vtxo| vtxo.status == VtxoStatus::Settled)
-        .filter_map(|vtxo| {
-            vtxo.spent_by_txid
-                .clone()
-                .map(|txid| (vtxo.updated_at, txid))
-        })
-        .max_by_key(|(updated_at, _)| *updated_at)
-        .map(|(_, txid)| txid);
-    let has_sweeping = vtxos
-        .iter()
-        .any(|vtxo| matches!(vtxo.status, VtxoStatus::Sweeping | VtxoStatus::Recovering));
-    let settled_count = vtxos
-        .iter()
-        .filter(|vtxo| vtxo.status == VtxoStatus::Settled)
-        .count();
-    let pending_count = vtxos
-        .iter()
-        .filter(|vtxo| !matches!(vtxo.status, VtxoStatus::Settled | VtxoStatus::SpentOffchain))
-        .count();
-    let recovery_status = if has_sweeping {
-        "SWEEPING"
-    } else if settled_count > 0 && pending_count > 0 {
-        "PARTIAL"
-    } else if settled_count > 0 {
-        "SETTLED"
-    } else {
-        "NONE"
-    };
-    let (funding_address, funding_address_key_index, funding_user_pubkey_hex) = match funding {
-        Some(f) => (
-            Some(f.address),
-            Some(f.key_index),
-            Some(f.user_pubkey.to_string()),
-        ),
-        None => (None, None, None),
-    };
-    let pending_refresh_vtxos = refresh_conflicts
-        .iter()
-        .map(|conflict| conflict.outpoint)
-        .collect();
-    SessionDetails {
-        session,
-        vtxos,
-        recovery_status: recovery_status.to_string(),
-        sweep_txid,
-        exit_maturing: has_sweeping,
-        funding_address,
-        funding_address_key_index,
-        funding_user_pubkey_hex,
-        late_vtxos,
-        pending_refresh_vtxos,
-        refresh_conflicts,
-    }
-}
-
-/// Control-plane orchestrator coordinating [`SessionStore`], [`PolicySigner`], and [`ArkBackend`].
+/// Control-plane orchestrator coordinating [`SessionStore`], [`PolicySigner`], and
+/// 1:1 per-session [`SessionWalletProvider`].
 pub struct SessionManager {
     store: Arc<dyn SessionStore>,
     signer: Arc<dyn PolicySigner>,
-    backend: Arc<dyn ArkBackend>,
+    wallet_provider: Arc<dyn SessionWalletProvider>,
     exit_floor_policy: ExitFloorPolicy,
-    expiry_safety_margin_blocks: u32,
     clock: Arc<dyn Clock>,
-    /// Per-session serialization locks. Entries are retained for the process lifetime;
-    /// the map is bounded by the number of sessions processed by this server instance.
     session_locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -228,14 +149,13 @@ impl SessionManager {
     pub fn new(
         store: Arc<dyn SessionStore>,
         signer: Arc<dyn PolicySigner>,
-        backend: Arc<dyn ArkBackend>,
+        wallet_provider: Arc<dyn SessionWalletProvider>,
     ) -> Self {
         Self {
             store,
             signer,
-            backend,
+            wallet_provider,
             exit_floor_policy: ExitFloorPolicy::default(),
-            expiry_safety_margin_blocks: DEFAULT_VTXO_EXPIRY_SAFETY_MARGIN_BLOCKS,
             clock: Arc::new(SystemClock::new()),
             session_locks: Mutex::new(HashMap::new()),
         }
@@ -244,10 +164,10 @@ impl SessionManager {
     pub fn new_with_clock(
         store: Arc<dyn SessionStore>,
         signer: Arc<dyn PolicySigner>,
-        backend: Arc<dyn ArkBackend>,
+        wallet_provider: Arc<dyn SessionWalletProvider>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        Self::new(store, signer, backend).with_clock(clock)
+        Self::new(store, signer, wallet_provider).with_clock(clock)
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -260,10 +180,16 @@ impl SessionManager {
         self
     }
 
-    /// Overrides the documented expiry safety margin used at sync and spend time.
-    pub fn with_expiry_safety_margin_blocks(mut self, margin: u32) -> Self {
-        self.expiry_safety_margin_blocks = margin;
-        self
+    pub fn policy_pubkey_hex(&self) -> Option<String> {
+        self.signer.policy_pubkey().map(|pk| pk.to_string())
+    }
+
+    pub fn recovery_pubkey_hex(&self) -> Option<String> {
+        self.signer.recovery_pubkey().map(|pk| pk.to_string())
+    }
+
+    pub fn wallet_provider(&self) -> &Arc<dyn SessionWalletProvider> {
+        &self.wallet_provider
     }
 
     fn session_lock(&self, session_id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
@@ -278,22 +204,184 @@ impl SessionManager {
         )
     }
 
-    fn non_bindable_reason(status: SessionStatus) -> &'static str {
-        match status {
-            SessionStatus::PendingFunding => "PENDING_FUNDING",
-            SessionStatus::Active => "SESSION_ACTIVE_TOPUP_UNASSIGNED",
-            SessionStatus::Paused => "SESSION_PAUSED_UNASSIGNED",
-            SessionStatus::Closing => "SESSION_CLOSING_UNASSIGNED",
-            SessionStatus::Closed => "SESSION_CLOSED_UNASSIGNED",
-            SessionStatus::ExpiredRecovery => "SESSION_EXPIRED_RECOVERY_UNASSIGNED",
+    /// Reconciles any lingering `inflight_operations` row for `session_id` against the session
+    /// wallet's live movement history (prevents orphaned `reserved_sats` or double-spends after crash).
+    async fn reconcile_inflight_locked(
+        &self,
+        session_id: &SessionId,
+        wallet: &dyn SessionWallet,
+        now: i64,
+    ) -> Result<(), VtxorunError> {
+        let Some(inflight) = self.store.get_inflight_operation(session_id).await? else {
+            return Ok(());
+        };
+        if inflight.op_kind != InflightOpKind::ArkoorSpend {
+            return Ok(());
+        }
+
+        let _ = wallet.sync().await;
+        let movements = wallet.history_since(inflight.bark_cursor_movement_id).await?;
+        let matching = movements.iter().find(|m| {
+            m.sent_sats == inflight.amount_sats
+                && m.destination.as_deref() == Some(inflight.destination.0.as_str())
+        });
+
+        match matching {
+            Some(mv) if mv.status == "successful" => {
+                let session = self
+                    .store
+                    .get_session(session_id)
+                    .await?
+                    .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
+                let movement_id_str = format!("movement:{}", mv.movement_id);
+                let arkoor_txid = mv.txid.clone().unwrap_or_else(|| movement_id_str.clone());
+                let auth = SpendAuthorization {
+                    decision_id: inflight.decision_id.clone(),
+                    session_id: session_id.clone(),
+                    idempotency_key: inflight.idempotency_key.clone(),
+                    movement_id: movement_id_str.clone(),
+                    arkoor_txid,
+                    requested_sats: inflight.amount_sats,
+                    change_sats: 0,
+                    input_count: 0,
+                    policy_signature_hex: String::new(),
+                    replayed: false,
+                    spend_intent_digest_hex: inflight.request_hash.clone(),
+                    policy_cosign: PolicyCoSignArtifact {
+                        scheme: "reconciled-from-wallet".to_string(),
+                        spend_intent_digest_hex: inflight.request_hash.clone(),
+                        policy_digest_hex: String::new(),
+                        agent_pubkey_hex: session.agent_pubkey_hex(),
+                        policy_pubkey_hex: session.policy_lock.policy_pubkey.to_string(),
+                        policy_signature_hex: String::new(),
+                    },
+                    allow_dust_change: false,
+                    change_below_exit_floor: false,
+                    dust_change_warning: None,
+                    exit_floor_sats: 0,
+                };
+                let payload_json = serde_json::to_string(&auth)
+                    .map_err(|e| VtxorunError::Storage(e.to_string()))?;
+                let decision = PolicyDecision {
+                    decision_id: inflight.decision_id.clone(),
+                    session_id: session_id.clone(),
+                    idempotency_key: inflight.idempotency_key,
+                    action: PolicyAction::ArkoorSpend,
+                    outcome: DecisionOutcome::Approved,
+                    requested_sats: inflight.amount_sats,
+                    fee_sats: 0,
+                    destination: Some(inflight.destination),
+                    movement_id: Some(movement_id_str),
+                    request_hash: inflight.request_hash,
+                    rejection_reason: None,
+                    decision_payload_json: Some(payload_json),
+                    created_at: now,
+                };
+                self.store
+                    .commit_spend_decision(
+                        session_id,
+                        &inflight.decision_id,
+                        inflight.amount_sats,
+                        decision,
+                        now,
+                    )
+                    .await?;
+            }
+            Some(mv) if mv.status == "pending" => {
+                return Err(VtxorunError::InflightConflict(format!(
+                    "spend {} for session {} is still pending in Bark wallet (movement {})",
+                    inflight.idempotency_key, session_id, mv.movement_id
+                )));
+            }
+            _ => {
+                // No matching movement occurred in Bark; safely release the reservation.
+                self.store
+                    .abort_spend_reservation(
+                        session_id,
+                        &inflight.decision_id,
+                        inflight.amount_sats,
+                        None,
+                        now,
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconciles all non-closed sessions at daemon startup.
+    pub async fn reconcile_on_startup(&self) -> Result<(), VtxorunError> {
+        let sessions = self
+            .store
+            .list_sessions_by_status(&[
+                SessionStatus::PendingFunding,
+                SessionStatus::Active,
+                SessionStatus::Paused,
+                SessionStatus::Closing,
+                SessionStatus::ExpiredRecovery,
+            ])
+            .await?;
+        let now = self.clock.now_unix_secs();
+        for session in sessions {
+            if self
+                .store
+                .get_inflight_operation(&session.session_id)
+                .await?
+                .is_some()
+            {
+                let lock = self.session_lock(&session.session_id);
+                let _guard = lock.lock().await;
+                if let Ok(wallet) = self.wallet_provider.open_wallet(&session.session_id).await {
+                    let _ = self
+                        .reconcile_inflight_locked(&session.session_id, wallet.as_ref(), now)
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn maybe_unload_wallet(&self, session: &Session, balance: &WalletBalance) {
+        if session.status == SessionStatus::Closed && balance.total_sats() == 0 {
+            let _ = self.wallet_provider.close_wallet(&session.session_id).await;
         }
     }
 
-    fn ensure_not_terminal_or_expired(
+    async fn ensure_wallet_record_locked(
         &self,
-        session: &Session,
+        session_id: &SessionId,
+        wallet: &dyn SessionWallet,
         now: i64,
-    ) -> Result<(), VtxorunError> {
+    ) -> Result<SessionWalletRecord, VtxorunError> {
+        if let Some(existing) = self.store.get_session_wallet(session_id).await? {
+            return Ok(existing);
+        }
+        let funding_address = wallet.funding_address().await?;
+        let wallet_dir = self.wallet_provider.wallet_dir(session_id)?;
+        self.store
+            .upsert_session_wallet(SessionWalletRecord {
+                session_id: session_id.clone(),
+                funding_address,
+                wallet_dir,
+                seed_derivation_version: 2,
+                created_at: now,
+            })
+            .await
+    }
+
+    /// Returns (deriving & persisting once, idempotently) the session wallet's stable Ark funding address.
+    pub async fn session_funding_address(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionWalletRecord, VtxorunError> {
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().await;
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
+        let now = self.clock.now_unix_secs();
         if matches!(
             session.status,
             SessionStatus::Closing | SessionStatus::Closed | SessionStatus::ExpiredRecovery
@@ -311,95 +399,12 @@ impl SessionManager {
             )
             .into());
         }
-        Ok(())
-    }
-
-    fn legacy_pending_funding_error(session: &Session) -> VtxorunError {
-        VtxorunError::InvalidRequest(format!(
-            "legacy session {} predates session funding bindings and cannot newly bind funds; create a new session and re-fund",
-            session.session_id
-        ))
-    }
-
-    async fn allocate_session_funding_locked(
-        &self,
-        session: &Session,
-    ) -> Result<SessionFunding, VtxorunError> {
-        if let Some(existing) = self.store.get_session_funding(&session.session_id).await? {
+        if let Some(existing) = self.store.get_session_wallet(session_id).await? {
             return Ok(existing);
         }
-        let now = self.clock.now_unix_secs();
-        self.ensure_not_terminal_or_expired(session, now)?;
-        if session.status != SessionStatus::PendingFunding {
-            return Err(VtxorunError::InvalidRequest(format!(
-                "cannot allocate funding address for session {} in status {}; funding addresses are only created for PENDING_FUNDING sessions",
-                session.session_id, session.status
-            )));
-        }
-        if self.store.is_legacy_session(&session.session_id).await? {
-            return Err(Self::legacy_pending_funding_error(session));
-        }
-        let allocated = self
-            .backend
-            .allocate_funding_address(&session.session_id)
-            .await?;
-        let funding = SessionFunding {
-            session_id: session.session_id.clone(),
-            address: allocated.address,
-            key_index: allocated.key_index,
-            user_pubkey: allocated.user_pubkey,
-            created_at: now,
-        };
-        match self.store.insert_session_funding(funding.clone()).await {
-            Ok(saved) => Ok(saved),
-            Err(err) => {
-                if let Some(existing) =
-                    self.store.get_session_funding(&session.session_id).await?
-                {
-                    Ok(existing)
-                } else {
-                    Err(err)
-                }
-            }
-        }
-    }
-
-    async fn ensure_session_funding_locked(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<SessionFunding, VtxorunError> {
-        let session = self
-            .store
-            .get_session(session_id)
-            .await?
-            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
-        self.allocate_session_funding_locked(&session).await
-    }
-
-    /// Returns (creating once, idempotently) the stable funding address record for a session.
-    /// Terminal and expired sessions are rejected without allocating a fresh Bark key index.
-    pub async fn session_funding_address(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<SessionFunding, VtxorunError> {
-        let lock = self.session_lock(session_id);
-        let _guard = lock.lock().await;
-        let session = self
-            .store
-            .get_session(session_id)
-            .await?
-            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
-        let now = self.clock.now_unix_secs();
-        self.ensure_not_terminal_or_expired(&session, now)?;
-        if let Some(existing) = self.store.get_session_funding(session_id).await? {
-            return Ok(existing);
-        }
-        if session.status == SessionStatus::PendingFunding
-            && self.store.is_legacy_session(session_id).await?
-        {
-            return Err(Self::legacy_pending_funding_error(&session));
-        }
-        self.allocate_session_funding_locked(&session).await
+        let wallet = self.wallet_provider.open_wallet(session_id).await?;
+        self.ensure_wallet_record_locked(session_id, wallet.as_ref(), now)
+            .await
     }
 
     pub async fn create_session(&self, cmd: CreateSessionCommand) -> Result<Session, VtxorunError> {
@@ -407,7 +412,6 @@ impl SessionManager {
             .await
     }
 
-    /// Creates a session, optionally deduplicating retries by client session id or idempotency key.
     pub async fn create_session_idempotent(
         &self,
         cmd: CreateSessionCommand,
@@ -425,7 +429,7 @@ impl SessionManager {
         .await
     }
 
-    /// Creates a session with explicit recovery keys and CSV binding for treasury derivation.
+    /// Creates a session with explicit recovery keys and CSV binding for deterministic P2TR treasury derivation.
     pub async fn create_session_idempotent_with_treasury(
         &self,
         mut cmd: CreateSessionCommand,
@@ -443,11 +447,7 @@ impl SessionManager {
             }
         }
         if let Some(session_id) = &requested_session_id {
-            if session_id.0.trim().is_empty() {
-                return Err(VtxorunError::InvalidRequest(
-                    "session_id must not be empty".to_string(),
-                ));
-            }
+            validate_session_id_for_path(session_id)?;
         }
 
         if !cmd.treasury_destination.0.trim().is_empty() {
@@ -499,11 +499,12 @@ impl SessionManager {
             None => cmd.policy_lock.csv_delay_blocks,
         };
         cmd.policy_lock.csv_delay_blocks = recovery_csv_blocks;
+
         let treasury = derive_treasury(
             agent_recovery_pubkey,
             server_recovery_pubkey,
             recovery_csv_blocks,
-            self.backend.network(),
+            self.wallet_provider.network(),
         )
         .map_err(|err| VtxorunError::InvalidRequest(format!("treasury derivation failed: {err}")))?;
         let treasury_destination = Destination(treasury.treasury_address.clone());
@@ -516,6 +517,7 @@ impl SessionManager {
         } else {
             SessionId::new()
         };
+        validate_session_id_for_path(&target_session_id)?;
 
         if dedupe {
             if let Some(existing) = self.store.get_session(&target_session_id).await? {
@@ -551,7 +553,7 @@ impl SessionManager {
             }
         }
 
-        let _ = self.backend.chain_tip().await?;
+        let _ = self.wallet_provider.chain_tip().await?;
         let now = self.clock.now_unix_secs();
         if cmd.expires_at <= now {
             return Err(VtxorunError::InvalidRequest(
@@ -581,255 +583,149 @@ impl SessionManager {
         self.store.create_session(session).await
     }
 
-    async fn load_session_details(
+    async fn load_session_details_with_wallet(
         &self,
-        session_id: &SessionId,
-    ) -> Result<SessionDetails, VtxorunError> {
-        let session = self
-            .store
-            .get_session(session_id)
-            .await?
-            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
-        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
-        let funding = self.store.get_session_funding(session_id).await?;
-        let late_vtxos = self
-            .store
-            .list_unassigned_funding(Some(session_id))
-            .await?;
-        let relevant: HashSet<OutPoint> = vtxos
-            .iter()
-            .map(|vtxo| vtxo.outpoint)
-            .chain(late_vtxos.iter().map(|late| late.outpoint))
-            .collect();
-        let mut refresh_conflicts = self.backend.list_pending_refresh_inputs().await?;
-        refresh_conflicts.retain(|conflict| relevant.contains(&conflict.outpoint));
-        Ok(build_session_details(
-            session,
-            vtxos,
-            funding,
-            late_vtxos,
-            refresh_conflicts,
-        ))
-    }
-
-    async fn record_late_funding(
-        &self,
-        session_id: &SessionId,
-        funding: &SessionFunding,
-        discovered: &DiscoveredVtxo,
-        reason: &str,
+        session: Session,
+        wallet: Option<&dyn SessionWallet>,
         now: i64,
-    ) -> Result<(), VtxorunError> {
-        if let Some(existing) = self
-            .store
-            .get_vtxo_by_outpoint(&discovered.outpoint)
-            .await?
-        {
-            if existing.session_id == *session_id {
-                // Same-session outpoints are skipped idempotently regardless of status.
-                return Ok(());
-            }
-            return Err(VtxorunError::InvalidRequest(format!(
-                "outpoint {} is already bound to session {}",
-                discovered.outpoint, existing.session_id
-            )));
-        }
-        self.store
-            .record_unassigned_funding(UnassignedFunding {
-                outpoint: discovered.outpoint,
-                session_id: session_id.clone(),
-                address: funding.address.clone(),
-                user_pubkey: discovered.user_pubkey,
-                amount_sats: discovered.amount_sats,
-                anchor_height: discovered.anchor_height,
-                expiry_height: discovered.expiry_height,
-                exit_depth: discovered.exit_depth,
-                reason: reason.to_string(),
-                discovered_at: now,
-            })
-            .await
-    }
-
-    /// Registers a discovered funding vTXO for the session, enforcing the same
-    /// funding-address and PENDING_FUNDING binding rules as [`Self::sync_session`].
-    pub async fn fund_and_activate_session(
-        &self,
-        session_id: &SessionId,
-        discovered: DiscoveredVtxo,
     ) -> Result<SessionDetails, VtxorunError> {
-        let lock = self.session_lock(session_id);
-        let _guard = lock.lock().await;
-        let session = self
+        let (wallet_balance, vtxos, pending_rounds) = match wallet {
+            Some(w) => (
+                w.balance().await?,
+                w.list_vtxos().await?,
+                w.list_pending_rounds().await?,
+            ),
+            None => (WalletBalance::default(), Vec::new(), Vec::new()),
+        };
+
+        let balance = SessionBalance::compute(&session, wallet_balance, now);
+        let funding_address = self
             .store
-            .get_session(session_id)
+            .get_session_wallet(&session.session_id)
             .await?
-            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
-        let funding = self.ensure_session_funding_locked(session_id).await?;
-        let expected_lock = session.policy_lock.canonical_lock_hex();
-        if discovered.policy_lock_hex != expected_lock {
-            return Err(PolicyError::InvalidChangePolicyLock {
-                expected: expected_lock,
-                actual: discovered.policy_lock_hex,
-            }
-            .into());
-        }
-        if discovered.user_pubkey != funding.user_pubkey {
-            return Err(VtxorunError::InvalidRequest(format!(
-                "vtxo {} does not belong to session funding address pubkey",
-                discovered.outpoint
-            )));
-        }
-        let tip = self.backend.chain_tip().await?;
-        let now = self.clock.now_unix_secs();
-        let min_expiry = tip
-            .height
-            .saturating_add(self.expiry_safety_margin_blocks);
-        let pending_refresh_outpoints: HashSet<OutPoint> = self
-            .backend
-            .list_pending_refresh_inputs()
+            .map(|r| r.funding_address);
+
+        let decisions = self.store.list_session_decisions(&session.session_id).await?;
+        let latest_recovery = decisions
+            .iter()
+            .rev()
+            .find(|d| {
+                d.action == PolicyAction::RecoverySweep && d.outcome == DecisionOutcome::Approved
+            })
+            .and_then(|d| {
+                d.decision_payload_json
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<RecoverySweepAuthorization>(json).ok())
+            });
+
+        let inflight_recovery = self
+            .store
+            .get_inflight_operation(&session.session_id)
             .await?
-            .into_iter()
-            .map(|conflict| conflict.outpoint)
-            .collect();
-        if session.status == SessionStatus::PendingFunding
-            && pending_refresh_outpoints.contains(&discovered.outpoint)
-        {
-            self.record_late_funding(
-                session_id,
-                &funding,
-                &discovered,
-                "PENDING_REFRESH_ROUND",
-                now,
-            )
-            .await?;
-        } else if session.status == SessionStatus::PendingFunding {
-            if discovered.expiry_height <= min_expiry {
-                self.record_late_funding(
-                    session_id,
-                    &funding,
-                    &discovered,
-                    "EXPIRY_WITHIN_REFRESH_THRESHOLD",
-                    now,
-                )
-                .await?;
-            } else {
-                self.store
-                    .bind_pending_funding_vtxos(
-                        session_id,
-                        &funding.user_pubkey,
-                        &expected_lock,
-                        vec![discovered],
-                        now,
-                    )
-                    .await?;
-            }
+            .is_some_and(|op| op.op_kind == InflightOpKind::SessionRecovery);
+
+        let exit_maturing = wallet_balance.pending_exit_sats > 0 || inflight_recovery;
+        let recovery_status = if wallet_balance.pending_exit_sats > 0 {
+            RecoveryStatus::Exiting
+        } else if wallet_balance.pending_offboard_sats > 0 {
+            RecoveryStatus::OffboardPending
+        } else if inflight_recovery {
+            RecoveryStatus::Exiting
+        } else if latest_recovery.is_some() && wallet_balance.total_sats() == 0 {
+            RecoveryStatus::Settled
+        } else if latest_recovery.is_some() {
+            RecoveryStatus::OffboardPending
         } else {
-            self.record_late_funding(
-                session_id,
-                &funding,
-                &discovered,
-                Self::non_bindable_reason(session.status),
-                now,
-            )
-            .await?;
-        }
-        self.load_session_details(session_id).await
+            RecoveryStatus::None
+        };
+        let sweep_txid = latest_recovery.map(|r| r.sweep_txid);
+
+        Ok(SessionDetails {
+            session,
+            balance,
+            vtxos,
+            pending_rounds,
+            recovery_status,
+            sweep_txid,
+            exit_maturing,
+            funding_address,
+        })
     }
 
     pub async fn get_session(&self, session_id: &SessionId) -> Result<SessionDetails, VtxorunError> {
-        self.load_session_details(session_id).await
-    }
-
-    pub fn policy_pubkey_hex(&self) -> Option<String> {
-        self.signer.policy_pubkey().map(|pk| pk.to_string())
-    }
-
-    pub fn recovery_pubkey_hex(&self) -> Option<String> {
-        self.signer.recovery_pubkey().map(|pk| pk.to_string())
-    }
-
-    async fn detect_bound_pending_refresh_conflicts(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<RefreshConflict>, VtxorunError> {
-        let existing = self.store.list_session_vtxos(session_id, None).await?;
-        let bound_available: Vec<OutPoint> = existing
-            .iter()
-            .filter(|vtxo| vtxo.status == VtxoStatus::Available)
-            .map(|vtxo| vtxo.outpoint)
-            .collect();
-        let conflicts = self.backend.list_pending_refresh_inputs().await?;
-        for bound in &bound_available {
-            if let Some(conflict) = conflicts
-                .iter()
-                .find(|conflict| conflict.outpoint == *bound)
-            {
-                return Err(VtxorunError::PendingRefreshConflict {
-                    outpoint: conflict.outpoint.to_string(),
-                    round_id: conflict.round_id.clone(),
-                    movement_id: conflict.movement_id.clone(),
-                    state: conflict.state.clone(),
-                    reason: conflict.reason.clone(),
-                });
-            }
-        }
-        Ok(conflicts)
-    }
-
-    async fn sync_wallet_and_record_late_funding(
-        &self,
-        session_id: &SessionId,
-        funding: &SessionFunding,
-        expected_lock: &str,
-        reason: &str,
-        now: i64,
-    ) -> Result<(), VtxorunError> {
-        self.backend.sync_wallet().await?;
-        let discovered = self
-            .backend
-            .list_funding_vtxos(
-                session_id,
-                &funding.address,
-                expected_lock,
-                &funding.user_pubkey,
-            )
-            .await?;
-        let pending_refresh: HashSet<OutPoint> = self
-            .backend
-            .list_pending_refresh_inputs()
+        let session = self
+            .store
+            .get_session(session_id)
             .await?
-            .into_iter()
-            .map(|conflict| conflict.outpoint)
-            .collect();
-        for discovered_vtxo in discovered {
-            if discovered_vtxo.user_pubkey != funding.user_pubkey {
-                continue;
-            }
-            let effective_reason = if pending_refresh.contains(&discovered_vtxo.outpoint) {
-                "PENDING_REFRESH_ROUND"
-            } else {
-                reason
-            };
-            self.record_late_funding(
-                session_id,
-                funding,
-                &discovered_vtxo,
-                effective_reason,
-                now,
-            )
-            .await?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
+        let now = self.clock.now_unix_secs();
+
+        // Keep closed & unloaded wallets unloaded on passive reads unless already open.
+        if session.status == SessionStatus::Closed && !self.wallet_provider.is_wallet_open(session_id)
+        {
+            return self
+                .load_session_details_with_wallet(session, None, now)
+                .await;
         }
-        Ok(())
+        let wallet = self.wallet_provider.open_wallet(session_id).await?;
+        let details = self
+            .load_session_details_with_wallet(session, Some(wallet.as_ref()), now)
+            .await?;
+        Ok(details)
     }
 
-    /// Syncs the backend wallet, binds eligible funding vTXOs only while the session is
-    /// `PENDING_FUNDING`, and records late/unassigned funding for every other lifecycle state.
-    ///
-    /// Funding vTXOs must match the persisted session funding address user pubkey and satisfy
-    /// `expiry_height > chain_tip + expiry_safety_margin_blocks`. Closing/terminal sessions still
-    /// persist newly observed matching vTXOs as late funding before returning an error, and never
-    /// bind them. Sessions past `expires_at` are rejected with `SessionExpired`.
+    /// Syncs the session's dedicated Bark wallet natively, reconciles any crash-interrupted
+    /// spend, and pessimistically activates `PENDING_FUNDING -> ACTIVE` strictly when
+    /// `balance.spendable_sats > 0` (never crediting pending boards/rounds or reactivating
+    /// paused/closing/closed/expired sessions).
     pub async fn sync_session(&self, session_id: &SessionId) -> Result<SessionDetails, VtxorunError> {
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().await;
+        let mut session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
+        let now = self.clock.now_unix_secs();
+
+        let wallet = self.wallet_provider.open_wallet(session_id).await?;
+        self.reconcile_inflight_locked(session_id, wallet.as_ref(), now)
+            .await?;
+        wallet.sync().await?;
+        let wallet_balance = wallet.balance().await?;
+
+        // Pessimistic activation: ONLY PENDING_FUNDING + unexpired + confirmed spendable > 0.
+        if session.status == SessionStatus::PendingFunding
+            && !session.is_expired_at(now)
+            && wallet_balance.spendable_sats > 0
+        {
+            session = self
+                .store
+                .update_session_status(
+                    session_id,
+                    SessionStatus::PendingFunding,
+                    SessionStatus::Active,
+                    now,
+                )
+                .await?;
+        } else {
+            // Reload session in case reconciliation updated spent_sats / reserved_sats.
+            session = self
+                .store
+                .get_session(session_id)
+                .await?
+                .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
+        }
+
+        let details = self
+            .load_session_details_with_wallet(session.clone(), Some(wallet.as_ref()), now)
+            .await?;
+        self.maybe_unload_wallet(&session, &wallet_balance).await;
+        Ok(details)
+    }
+
+    /// Pauses an `ACTIVE` session (prevents spending while preserving top-up isolation).
+    pub async fn pause_session(&self, session_id: &SessionId) -> Result<Session, VtxorunError> {
         let lock = self.session_lock(session_id);
         let _guard = lock.lock().await;
         let session = self
@@ -837,50 +733,23 @@ impl SessionManager {
             .get_session(session_id)
             .await?
             .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
-        let terminal = matches!(
-            session.status,
-            SessionStatus::Closing | SessionStatus::Closed | SessionStatus::ExpiredRecovery
-        );
         let now = self.clock.now_unix_secs();
-        let expired_now = session.is_expired_at(now);
-        let existing_funding = self.store.get_session_funding(session_id).await?;
+        self.store
+            .update_session_status(session_id, session.status, SessionStatus::Paused, now)
+            .await
+    }
 
-        if session.status == SessionStatus::PendingFunding
-            && existing_funding.is_none()
-            && self.store.is_legacy_session(session_id).await?
-        {
-            return Err(Self::legacy_pending_funding_error(&session));
-        }
-
-        // Terminal and time-expired sessions must never allocate a new funding key index or
-        // activate/bind funds. If a funding row already exists, still discover matching vTXOs
-        // and record them as late/unassigned before returning the lifecycle error.
-        if terminal || expired_now {
-            if let Some(funding) = existing_funding {
-                let expected_lock = session.policy_lock.canonical_lock_hex();
-                let reason = if terminal {
-                    Self::non_bindable_reason(session.status)
-                } else {
-                    "SESSION_EXPIRED_UNASSIGNED"
-                };
-                self.sync_wallet_and_record_late_funding(
-                    session_id,
-                    &funding,
-                    &expected_lock,
-                    reason,
-                    now,
-                )
-                .await?;
-                let _ = self
-                    .detect_bound_pending_refresh_conflicts(session_id)
-                    .await?;
-            }
-            if terminal {
-                return Err(VtxorunError::InvalidRequest(format!(
-                    "cannot sync session {} in status {}",
-                    session.session_id, session.status
-                )));
-            }
+    /// Resumes a `PAUSED` session back to `ACTIVE` if not expired.
+    pub async fn resume_session(&self, session_id: &SessionId) -> Result<Session, VtxorunError> {
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().await;
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
+        let now = self.clock.now_unix_secs();
+        if session.is_expired_at(now) {
             return Err(PolicyError::SessionExpired(
                 session.session_id.0.clone(),
                 session.expires_at,
@@ -888,145 +757,18 @@ impl SessionManager {
             )
             .into());
         }
-
-        let tip = self.backend.chain_tip().await?;
-        let min_expiry = tip
-            .height
-            .saturating_add(self.expiry_safety_margin_blocks);
-        let expected_lock = session.policy_lock.canonical_lock_hex();
-        let funding = match existing_funding {
-            Some(funding) => funding,
-            None => {
-                if session.status != SessionStatus::PendingFunding {
-                    return Err(VtxorunError::InvalidRequest(format!(
-                        "session {} has no funding-address binding; create a new session",
-                        session.session_id
-                    )));
-                }
-                if self.store.is_legacy_session(session_id).await? {
-                    return Err(Self::legacy_pending_funding_error(&session));
-                }
-                self.allocate_session_funding_locked(&session).await?
-            }
-        };
-
-        let existing = self.store.list_session_vtxos(session_id, None).await?;
-        let bound_available: Vec<OutPoint> = existing
-            .iter()
-            .filter(|vtxo| vtxo.status == VtxoStatus::Available)
-            .map(|vtxo| vtxo.outpoint)
-            .collect();
-
-        self.backend.sync_wallet().await?;
-        let pending_refresh_conflicts = self
-            .detect_bound_pending_refresh_conflicts(session_id)
-            .await?;
-
-        // Detect refresh/outpoint replacement for already-bound vTXOs. Bark's AutoRefreshStrategy
-        // is pinned to Disabled, but scheduled delegated refreshes may still exist on older data.
-        if let Some(wallet_outpoints) = self.backend.list_wallet_outpoints().await? {
-            let wallet_set: HashSet<OutPoint> = wallet_outpoints.into_iter().collect();
-            for bound in &bound_available {
-                if !wallet_set.contains(bound) {
-                    return Err(VtxorunError::Backend(BackendError::TxRejected(format!(
-                        "session-bound vtxo {bound} disappeared or was replaced by backend refresh"
-                    ))));
-                }
-            }
-        }
-
-        let discovered = self
-            .backend
-            .list_funding_vtxos(
-                session_id,
-                &funding.address,
-                &expected_lock,
-                &funding.user_pubkey,
-            )
-            .await?;
-
-        let mut bind_candidates = Vec::new();
-        let mut late_candidates: Vec<(DiscoveredVtxo, &'static str)> = Vec::new();
-        for discovered_vtxo in discovered {
-            if discovered_vtxo.user_pubkey != funding.user_pubkey {
-                continue;
-            }
-            if let Some(existing_vtxo) = self
-                .store
-                .get_vtxo_by_outpoint(&discovered_vtxo.outpoint)
-                .await?
-            {
-                if existing_vtxo.session_id == *session_id {
-                    // Same-session in-flight or terminal outpoints are skipped idempotently.
-                    continue;
-                }
-                return Err(VtxorunError::InvalidRequest(format!(
-                    "outpoint {} is already bound to session {}",
-                    discovered_vtxo.outpoint, existing_vtxo.session_id
-                )));
-            }
-
-            if pending_refresh_conflicts
-                .iter()
-                .any(|conflict| conflict.outpoint == discovered_vtxo.outpoint)
-            {
-                late_candidates.push((discovered_vtxo, "PENDING_REFRESH_ROUND"));
-                continue;
-            }
-
-            if session.status == SessionStatus::PendingFunding {
-                if discovered_vtxo.policy_lock_hex != expected_lock {
-                    return Err(PolicyError::InvalidChangePolicyLock {
-                        expected: expected_lock,
-                        actual: discovered_vtxo.policy_lock_hex,
-                    }
-                    .into());
-                }
-                if discovered_vtxo.expiry_height <= min_expiry {
-                    late_candidates.push((discovered_vtxo, "EXPIRY_WITHIN_REFRESH_THRESHOLD"));
-                    continue;
-                }
-                bind_candidates.push(discovered_vtxo);
-            } else {
-                late_candidates.push((
-                    discovered_vtxo,
-                    Self::non_bindable_reason(session.status),
-                ));
-            }
-        }
-
-        if session.status == SessionStatus::PendingFunding && !bind_candidates.is_empty() {
-            self.store
-                .bind_pending_funding_vtxos(
-                    session_id,
-                    &funding.user_pubkey,
-                    &expected_lock,
-                    bind_candidates,
-                    now,
-                )
-                .await?;
-        }
-
-        for (discovered_vtxo, reason) in late_candidates {
-            self.record_late_funding(
-                session_id,
-                &funding,
-                &discovered_vtxo,
-                reason,
-                now,
-            )
-            .await?;
-        }
-
-        self.load_session_details(session_id).await
+        self.store
+            .update_session_status(session_id, SessionStatus::Paused, SessionStatus::Active, now)
+            .await
     }
 
     /// Requests session closure.
     ///
-    /// Active and paused sessions transition to `CLOSING`; a second close call moves
-    /// `CLOSING` to `CLOSED`. Calling close on an already `CLOSED` session is idempotent and
-    /// returns the unchanged session.
+    /// `ACTIVE`/`PAUSED` transition to `CLOSING`; a second close transitions `CLOSING` to `CLOSED`.
+    /// When `CLOSED` and wallet balance is zero, the per-session Bark wallet is immediately unloaded.
     pub async fn close_session(&self, session_id: &SessionId) -> Result<Session, VtxorunError> {
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().await;
         let session = self
             .store
             .get_session(session_id)
@@ -1034,9 +776,17 @@ impl SessionManager {
             .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
 
         if session.status == SessionStatus::Closed {
+            if self.wallet_provider.is_wallet_open(session_id) {
+                if let Ok(wallet) = self.wallet_provider.open_wallet(session_id).await {
+                    if let Ok(bal) = wallet.balance().await {
+                        self.maybe_unload_wallet(&session, &bal).await;
+                    }
+                }
+            }
             return Ok(session);
         }
-        let _ = self.backend.chain_tip().await?;
+
+        let _ = self.wallet_provider.chain_tip().await?;
         let now = self.clock.now_unix_secs();
         let target = match session.status {
             SessionStatus::PendingFunding => SessionStatus::Closed,
@@ -1046,9 +796,20 @@ impl SessionManager {
             SessionStatus::Closed => unreachable!("closed handled above"),
         };
 
-        self.store
+        let updated = self
+            .store
             .update_session_status(session_id, session.status, target, now)
-            .await
+            .await?;
+
+        if updated.status == SessionStatus::Closed && self.wallet_provider.is_wallet_open(session_id)
+        {
+            if let Ok(wallet) = self.wallet_provider.open_wallet(session_id).await {
+                if let Ok(bal) = wallet.balance().await {
+                    self.maybe_unload_wallet(&updated, &bal).await;
+                }
+            }
+        }
+        Ok(updated)
     }
 
     pub async fn authorize_spend(
@@ -1060,11 +821,15 @@ impl SessionManager {
                 "idempotency_key must not be empty".to_string(),
             ));
         }
-        if cmd.fee_sats != 0 {
-            return Err(VtxorunError::InvalidRequest(
-                "non-zero fee_sats is not supported".to_string(),
-            ));
+        if cmd.amount_sats == 0 {
+            return Err(PolicyError::InvalidInput(
+                "requested_sats must be greater than zero".to_string(),
+            )
+            .into());
         }
+
+        let lock = self.session_lock(&cmd.session_id);
+        let _guard = lock.lock().await;
 
         let existing_session = self
             .store
@@ -1075,14 +840,13 @@ impl SessionManager {
             return Err(PolicyError::DestinationNotAllowlisted(cmd.destination.0.clone()).into());
         }
 
-        let request_hash = compute_spend_request_hash(&cmd);
-        let tip = self.backend.chain_tip().await?;
         let now = self.clock.now_unix_secs();
-        let l1_fee_rate_sat_vb = self.backend.estimate_l1_fee_rate().await?;
-        let min_expiry = tip
-            .height
-            .saturating_add(self.expiry_safety_margin_blocks);
-        let pending_refresh_conflicts = self.backend.list_pending_refresh_inputs().await?;
+        let request_hash = compute_spend_request_hash(&cmd);
+
+        let wallet = self.wallet_provider.open_wallet(&cmd.session_id).await?;
+        self.reconcile_inflight_locked(&cmd.session_id, wallet.as_ref(), now)
+            .await?;
+        let cursor_movement_id = wallet.last_movement_id().await?;
 
         let reservation = match self
             .store
@@ -1090,10 +854,9 @@ impl SessionManager {
                 &cmd.session_id,
                 &cmd.idempotency_key,
                 &request_hash,
+                &cmd.destination,
                 cmd.amount_sats,
-                cmd.fee_sats,
-                min_expiry,
-                pending_refresh_conflicts,
+                cursor_movement_id,
                 now,
             )
             .await?
@@ -1110,7 +873,7 @@ impl SessionManager {
                             .map_err(|e| VtxorunError::Storage(e.to_string()))?;
                         auth.replayed = true;
                         if auth.spend_intent_digest_hex.is_empty() {
-                            auth.spend_intent_digest_hex = request_hash.clone();
+                            auth.spend_intent_digest_hex = request_hash;
                         }
                         Ok(auth)
                     }
@@ -1126,39 +889,60 @@ impl SessionManager {
             ReserveOutcome::Reserved(res) => res,
         };
 
-        let policy_lock_hex = reservation.session.policy_lock.canonical_lock_hex();
-        let required_sats = cmd.amount_sats.saturating_add(cmd.fee_sats);
-        let expected_change_sats = reservation.vtxo.amount_sats.saturating_sub(required_sats);
+        // Pessimistic balance check directly against the session's live Bark wallet.
+        let wallet_balance = match wallet.balance().await {
+            Ok(bal) => bal,
+            Err(backend_err) => {
+                self.store
+                    .abort_spend_reservation(
+                        &cmd.session_id,
+                        &reservation.decision_id,
+                        cmd.amount_sats,
+                        None,
+                        now,
+                    )
+                    .await?;
+                return Err(VtxorunError::Backend(backend_err));
+            }
+        };
+        if wallet_balance.spendable_sats < cmd.amount_sats {
+            self.store
+                .abort_spend_reservation(
+                    &cmd.session_id,
+                    &reservation.decision_id,
+                    cmd.amount_sats,
+                    None,
+                    now,
+                )
+                .await?;
+            return Err(VtxorunError::InsufficientSpendableBalance {
+                available_sats: wallet_balance.spendable_sats,
+                required_sats: cmd.amount_sats,
+            });
+        }
 
-        let outputs = match cmd.explicit_outputs {
-            Some(custom) => custom,
-            None => {
-                let mut outs = vec![ArkOutputSpec {
-                    amount_sats: cmd.amount_sats,
-                    lock: ArkOutputLock::ExternalDestination {
-                        destination: cmd.destination.clone(),
-                    },
-                }];
-                if expected_change_sats > 0 {
-                    outs.push(ArkOutputSpec {
-                        amount_sats: expected_change_sats,
-                        lock: ArkOutputLock::SessionPolicy {
-                            policy_lock_hex: policy_lock_hex.clone(),
-                        },
-                    });
-                }
-                outs
+        let l1_fee_rate_sat_vb = match wallet.estimate_l1_fee_rate().await {
+            Ok(rate) => rate,
+            Err(backend_err) => {
+                self.store
+                    .abort_spend_reservation(
+                        &cmd.session_id,
+                        &reservation.decision_id,
+                        cmd.amount_sats,
+                        None,
+                        now,
+                    )
+                    .await?;
+                return Err(VtxorunError::Backend(backend_err));
             }
         };
 
         let sign_req = SignArkoorSpendRequest {
             session: reservation.session.clone(),
-            vtxo: reservation.vtxo.clone(),
             idempotency_key: cmd.idempotency_key.clone(),
             destination: cmd.destination.clone(),
             requested_sats: cmd.amount_sats,
-            fee_sats: cmd.fee_sats,
-            outputs,
+            available_spendable_sats: wallet_balance.spendable_sats,
             exit_floor_policy: self.exit_floor_policy,
             l1_fee_rate_sat_vb,
             current_time: now,
@@ -1175,9 +959,9 @@ impl SessionManager {
                     action: PolicyAction::ArkoorSpend,
                     outcome: DecisionOutcome::Rejected,
                     requested_sats: cmd.amount_sats,
-                    fee_sats: cmd.fee_sats,
+                    fee_sats: 0,
                     destination: Some(cmd.destination),
-                    vtxo_id: Some(reservation.vtxo.vtxo_id.clone()),
+                    movement_id: None,
                     request_hash,
                     rejection_reason: Some(policy_err.to_string()),
                     decision_payload_json: None,
@@ -1186,7 +970,6 @@ impl SessionManager {
                 self.store
                     .abort_spend_reservation(
                         &cmd.session_id,
-                        &reservation.vtxo.vtxo_id,
                         &reservation.decision_id,
                         cmd.amount_sats,
                         Some(rejected_decision),
@@ -1197,29 +980,13 @@ impl SessionManager {
             }
         };
 
-        let receipt = match self
-            .backend
-            .submit_arkoor_tx(ArkoorSubmission {
-                session_id: cmd.session_id.clone(),
-                input_outpoint: reservation.vtxo.outpoint,
-                destination: cmd.destination.clone(),
-                requested_sats: cmd.amount_sats,
-                fee_sats: cmd.fee_sats,
-                change_sats: signature.change_output_sats,
-                policy_lock_hex: policy_lock_hex.clone(),
-                tx_digest_hex: signature.tx_digest_hex.clone(),
-                policy_signature_hex: signature.policy_signature_hex.clone(),
-            })
-            .await
-        {
+        let receipt = match wallet.send_arkoor(&cmd.destination, cmd.amount_sats).await {
             Ok(r) => r,
             Err(backend_err) => {
-                // Release reservation without caching a permanent policy rejection so transient
-                // backend errors do not corrupt spent_sats or lock the vTXO.
+                // Transient backend failure: release reservation without poisoning idempotency key.
                 self.store
                     .abort_spend_reservation(
                         &cmd.session_id,
-                        &reservation.vtxo.vtxo_id,
                         &reservation.decision_id,
                         cmd.amount_sats,
                         None,
@@ -1230,54 +997,34 @@ impl SessionManager {
             }
         };
 
-        let change_vtxo = receipt.change_vtxo.map(|dv| VtxoRecord {
-            vtxo_id: VtxoId::new(),
-            session_id: cmd.session_id.clone(),
-            outpoint: dv.outpoint,
-            amount_sats: dv.amount_sats,
-            status: VtxoStatus::Available,
-            policy_lock_hex: dv.policy_lock_hex,
-            anchor_height: dv.anchor_height,
-            expiry_height: dv.expiry_height,
-            exit_depth: dv.exit_depth,
-            reserved_by_decision_id: None,
-            spent_by_txid: None,
-            created_at: now,
-            updated_at: now,
-        });
-
         let policy_cosign = PolicyCoSignArtifact {
             scheme: "schnorr-secp256k1".to_string(),
             spend_intent_digest_hex: request_hash.clone(),
             policy_digest_hex: signature.tx_digest_hex.clone(),
             agent_pubkey_hex: reservation.session.agent_pubkey_hex(),
-            policy_pubkey_hex: reservation
-                .session
-                .policy_lock
-                .policy_pubkey
-                .to_string(),
+            policy_pubkey_hex: reservation.session.policy_lock.policy_pubkey.to_string(),
             policy_signature_hex: signature.policy_signature_hex.clone(),
         };
-        let change_below_exit_floor = signature.change_output_sats > 0
-            && signature.change_output_sats < signature.exit_floor_sats;
+        let remaining = signature.remaining_spendable_sats;
+        let change_below_exit_floor = remaining > 0 && remaining < signature.exit_floor_sats;
         let dust_change_warning = if change_below_exit_floor && cmd.allow_dust_change {
             Some(DustChangeWarning {
-                change_sats: signature.change_output_sats,
+                remaining_sats: remaining,
                 exit_floor_sats: signature.exit_floor_sats,
             })
         } else {
             None
         };
+
         let auth = SpendAuthorization {
             decision_id: reservation.decision_id.clone(),
             session_id: cmd.session_id.clone(),
             idempotency_key: cmd.idempotency_key.clone(),
-            input_vtxo_id: reservation.vtxo.vtxo_id.clone(),
+            movement_id: receipt.movement_id.clone(),
             arkoor_txid: receipt.arkoor_txid.clone(),
             requested_sats: cmd.amount_sats,
-            fee_sats: cmd.fee_sats,
-            change_sats: signature.change_output_sats,
-            change_vtxo_id: change_vtxo.as_ref().map(|v| v.vtxo_id.clone()),
+            change_sats: receipt.change_sats,
+            input_count: receipt.input_count,
             policy_signature_hex: signature.policy_signature_hex,
             replayed: false,
             spend_intent_digest_hex: request_hash.clone(),
@@ -1292,15 +1039,15 @@ impl SessionManager {
             serde_json::to_string(&auth).map_err(|e| VtxorunError::Storage(e.to_string()))?;
 
         let approved_decision = PolicyDecision {
-            decision_id: reservation.decision_id,
+            decision_id: reservation.decision_id.clone(),
             session_id: cmd.session_id.clone(),
             idempotency_key: cmd.idempotency_key,
             action: PolicyAction::ArkoorSpend,
             outcome: DecisionOutcome::Approved,
             requested_sats: cmd.amount_sats,
-            fee_sats: cmd.fee_sats,
+            fee_sats: 0,
             destination: Some(cmd.destination),
-            vtxo_id: Some(reservation.vtxo.vtxo_id.clone()),
+            movement_id: Some(receipt.movement_id),
             request_hash,
             rejection_reason: None,
             decision_payload_json: Some(payload_json),
@@ -1310,10 +1057,8 @@ impl SessionManager {
         self.store
             .commit_spend_decision(
                 &cmd.session_id,
-                &reservation.vtxo.vtxo_id,
+                &reservation.decision_id,
                 cmd.amount_sats,
-                &receipt.arkoor_txid,
-                change_vtxo,
                 approved_decision,
                 now,
             )
@@ -1322,54 +1067,47 @@ impl SessionManager {
         Ok(auth)
     }
 
-    pub async fn recover_expired_vtxo(
+    /// Session-level recovery drain strictly bound to the session's derived `treasury_address`.
+    ///
+    /// Supports `AUTO` (cooperative offboard with unilateral exit fallback),
+    /// `COOPERATIVE_OFFBOARD`, and `UNILATERAL_EXIT`. Automatically unloads the session's
+    /// Bark wallet once `CLOSED` with zero remaining balance.
+    pub async fn recover_session(
         &self,
-        session_id: &SessionId,
-        vtxo_id: &VtxoId,
-        _sweep_destination: Destination,
-        sweep_fee_sats: u64,
-        idempotency_key: String,
+        cmd: RecoverSessionCommand,
     ) -> Result<RecoverySweepAuthorization, VtxorunError> {
-        self.recover_expired_vtxo_bound(session_id, vtxo_id, sweep_fee_sats, idempotency_key)
-            .await
-    }
-
-    /// Recovery sweep bound strictly to the session's derived treasury address.
-    pub async fn recover_expired_vtxo_bound(
-        &self,
-        session_id: &SessionId,
-        vtxo_id: &VtxoId,
-        sweep_fee_sats: u64,
-        idempotency_key: String,
-    ) -> Result<RecoverySweepAuthorization, VtxorunError> {
-        if idempotency_key.trim().is_empty() {
+        if cmd.idempotency_key.trim().is_empty() {
             return Err(VtxorunError::InvalidRequest(
                 "idempotency_key must not be empty".to_string(),
             ));
         }
 
+        let lock = self.session_lock(&cmd.session_id);
+        let _guard = lock.lock().await;
+
         let session = self
             .store
-            .get_session(session_id)
+            .get_session(&cmd.session_id)
             .await?
-            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
+            .ok_or_else(|| VtxorunError::SessionNotFound(cmd.session_id.0.clone()))?;
         let sweep_destination = Destination(session.treasury_address.clone());
         let request_hash = compute_recovery_request_hash(
-            session_id,
-            vtxo_id,
+            &cmd.session_id,
             &sweep_destination,
-            sweep_fee_sats,
-            &idempotency_key,
+            cmd.mode,
+            cmd.fee_rate_sat_vb,
+            &cmd.idempotency_key,
         );
+
         if let Some(existing) = self
             .store
-            .get_decision_by_idempotency_key(session_id, &idempotency_key)
+            .get_decision_by_idempotency_key(&cmd.session_id, &cmd.idempotency_key)
             .await?
         {
             if existing.request_hash != request_hash
                 || existing.action != PolicyAction::RecoverySweep
             {
-                return Err(VtxorunError::IdempotencyConflict(idempotency_key));
+                return Err(VtxorunError::IdempotencyConflict(cmd.idempotency_key));
             }
             return match existing.outcome {
                 DecisionOutcome::Approved => {
@@ -1381,9 +1119,6 @@ impl SessionManager {
                     let mut auth: RecoverySweepAuthorization = serde_json::from_str(&json)
                         .map_err(|e| VtxorunError::Storage(e.to_string()))?;
                     auth.replayed = true;
-                    if auth.status.is_empty() {
-                        auth.status = "SETTLED".to_string();
-                    }
                     Ok(auth)
                 }
                 DecisionOutcome::Rejected => Err(VtxorunError::Policy(PolicyError::InvalidInput(
@@ -1403,23 +1138,10 @@ impl SessionManager {
             }
         }
 
-        let vtxos = self.store.list_session_vtxos(session_id, None).await?;
-        let vtxo = vtxos
-            .into_iter()
-            .find(|v| &v.vtxo_id == vtxo_id)
-            .ok_or_else(|| VtxorunError::InvalidRequest(format!("vtxo {vtxo_id} not found")))?;
-        if matches!(vtxo.status, VtxoStatus::Settled | VtxoStatus::SpentOffchain) {
-            return Err(VtxorunError::InvalidRequest(format!(
-                "vtxo {} is not eligible for recovery (status: {})",
-                vtxo_id, vtxo.status
-            )));
-        }
-
-        let tip = self.backend.chain_tip().await?;
         let now = self.clock.now_unix_secs();
         let is_recoverable_status = matches!(
             session.status,
-            SessionStatus::ExpiredRecovery | SessionStatus::Closing
+            SessionStatus::ExpiredRecovery | SessionStatus::Closing | SessionStatus::Closed
         );
         if !session.is_expired_at(now) && !is_recoverable_status {
             return Err(VtxorunError::InvalidRequest(format!(
@@ -1428,73 +1150,163 @@ impl SessionManager {
             )));
         }
 
-        let sign_req = SignRecoverySweepRequest {
-            session: session.clone(),
-            vtxo: vtxo.clone(),
-            sweep_destination: sweep_destination.clone(),
-            sweep_fee_sats,
-            current_block_height: tip.height,
-            current_time: now,
-        };
-
-        let sig = self.signer.sign_recovery_sweep(&sign_req).await?;
-        self.store
-            .begin_recovery_sweep(
-                session_id,
-                vtxo_id,
-                &idempotency_key,
-                &request_hash,
-                now,
-            )
+        let wallet = self.wallet_provider.open_wallet(&cmd.session_id).await?;
+        self.reconcile_inflight_locked(&cmd.session_id, wallet.as_ref(), now)
             .await?;
-        let receipt = self
-            .backend
-            .broadcast_recovery_sweep(RecoverySweepSubmission {
-                session_id: session_id.clone(),
-                input_outpoint: vtxo.outpoint,
-                destination: sweep_destination.clone(),
-                sweep_amount_sats: sig.sweep_amount_sats,
-                fee_sats: sweep_fee_sats,
-                sweep_digest_hex: sig.sweep_digest_hex,
-                recovery_signature_hex: sig.recovery_signature_hex.clone(),
-                recovery_pubkey: session.policy_lock.recovery_pubkey,
+        let _ = wallet.sync().await;
+        let wallet_balance = wallet.balance().await?;
+        if wallet_balance.total_sats() == 0 {
+            return Err(VtxorunError::InvalidRequest(format!(
+                "session {} wallet has zero balance to recover",
+                cmd.session_id
+            )));
+        }
+
+        let tip = wallet.chain_tip().await?;
+        let sig = self
+            .signer
+            .sign_session_recovery(&SignSessionRecoveryRequest {
+                session: session.clone(),
+                sweep_destination: sweep_destination.clone(),
+                mode: cmd.mode,
+                fee_rate_sat_vb: cmd.fee_rate_sat_vb,
+                total_balance_sats: wallet_balance.total_sats(),
+                idempotency_key: cmd.idempotency_key.clone(),
+                current_block_height: tip.height,
+                current_time: now,
             })
             .await?;
 
-        let decision_id = DecisionId::new();
-        let auth = RecoverySweepAuthorization {
-            decision_id: decision_id.clone(),
-            session_id: session_id.clone(),
-            vtxo_id: vtxo_id.clone(),
-            sweep_txid: receipt.sweep_txid.clone(),
-            sweep_amount_sats: sig.sweep_amount_sats,
-            recovery_signature_hex: sig.recovery_signature_hex,
-            replayed: false,
-            status: "SETTLED".to_string(),
-            exit_maturing: false,
-        };
-
-        let decision = PolicyDecision {
-            decision_id,
-            session_id: session_id.clone(),
-            idempotency_key,
-            action: PolicyAction::RecoverySweep,
-            outcome: DecisionOutcome::Approved,
-            requested_sats: sig.sweep_amount_sats,
-            fee_sats: sweep_fee_sats,
-            destination: Some(sweep_destination),
-            vtxo_id: Some(vtxo_id.clone()),
-            request_hash,
-            rejection_reason: None,
-            decision_payload_json: Some(
-                serde_json::to_string(&auth).map_err(|e| VtxorunError::Storage(e.to_string()))?,
-            ),
-            created_at: now,
-        };
+        let decision_id = self
+            .store
+            .get_inflight_operation(&cmd.session_id)
+            .await?
+            .filter(|op| {
+                op.op_kind == InflightOpKind::SessionRecovery
+                    && op.idempotency_key == cmd.idempotency_key
+                    && op.request_hash == request_hash
+            })
+            .map(|op| op.decision_id)
+            .unwrap_or_else(DecisionId::new);
 
         self.store
-            .commit_recovery_sweep(session_id, vtxo_id, &receipt.sweep_txid, decision, now)
+            .begin_session_recovery(
+                &cmd.session_id,
+                &decision_id,
+                &cmd.idempotency_key,
+                &request_hash,
+                &sweep_destination,
+                now,
+            )
             .await?;
+
+        let recovery_auth = SessionRecoveryAuth {
+            session_id: cmd.session_id.clone(),
+            destination: sweep_destination.clone(),
+            mode: cmd.mode,
+            fee_rate_sat_vb: cmd.fee_rate_sat_vb,
+            idempotency_key: cmd.idempotency_key.clone(),
+            sweep_digest_hex: sig.sweep_digest_hex,
+            recovery_signature_hex: sig.recovery_signature_hex.clone(),
+            recovery_pubkey: session.policy_lock.recovery_pubkey,
+        };
+
+        let receipt = match cmd.mode {
+            RecoveryMode::CooperativeOffboard => {
+                wallet
+                    .offboard_all(&session.treasury_address, &recovery_auth)
+                    .await?
+            }
+            RecoveryMode::UnilateralExit => {
+                wallet
+                    .progress_unilateral_exit(
+                        &session.treasury_address,
+                        cmd.fee_rate_sat_vb,
+                        &recovery_auth,
+                    )
+                    .await?
+            }
+            RecoveryMode::Auto => {
+                if wallet_balance.pending_exit_sats > 0 {
+                    wallet
+                        .progress_unilateral_exit(
+                            &session.treasury_address,
+                            cmd.fee_rate_sat_vb,
+                            &recovery_auth,
+                        )
+                        .await?
+                } else {
+                    match wallet
+                        .offboard_all(&session.treasury_address, &recovery_auth)
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(BackendError::Unavailable(_)) => {
+                            wallet
+                                .progress_unilateral_exit(
+                                    &session.treasury_address,
+                                    cmd.fee_rate_sat_vb,
+                                    &recovery_auth,
+                                )
+                                .await?
+                        }
+                        Err(other) => return Err(VtxorunError::Backend(other)),
+                    }
+                }
+            }
+        };
+
+        let primary_txid = receipt
+            .sweep_txids
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let settled =
+            receipt.status == RecoveryStatus::Settled && receipt.remaining_balance_sats == 0;
+
+        let auth = RecoverySweepAuthorization {
+            decision_id: decision_id.clone(),
+            session_id: cmd.session_id.clone(),
+            mode_used: receipt.mode_used,
+            sweep_txids: receipt.sweep_txids,
+            sweep_txid: primary_txid,
+            swept_amount_sats: receipt.swept_amount_sats,
+            remaining_balance_sats: receipt.remaining_balance_sats,
+            recovery_signature_hex: sig.recovery_signature_hex,
+            replayed: false,
+            status: receipt.status,
+            exit_maturing: receipt.exit_maturing,
+        };
+
+        if settled {
+            let decision = PolicyDecision {
+                decision_id,
+                session_id: cmd.session_id.clone(),
+                idempotency_key: cmd.idempotency_key,
+                action: PolicyAction::RecoverySweep,
+                outcome: DecisionOutcome::Approved,
+                requested_sats: receipt.swept_amount_sats,
+                fee_sats: 0,
+                destination: Some(sweep_destination),
+                movement_id: receipt.movement_id,
+                request_hash,
+                rejection_reason: None,
+                decision_payload_json: Some(
+                    serde_json::to_string(&auth)
+                        .map_err(|e| VtxorunError::Storage(e.to_string()))?,
+                ),
+                created_at: now,
+            };
+            self.store
+                .commit_session_recovery(&cmd.session_id, true, Some(decision), now)
+                .await?;
+            // Session is now CLOSED with zero remaining balance: unload the Bark wallet handle.
+            let _ = self.wallet_provider.close_wallet(&cmd.session_id).await;
+        } else {
+            self.store
+                .commit_session_recovery(&cmd.session_id, false, None, now)
+                .await?;
+        }
 
         Ok(auth)
     }
@@ -1550,16 +1362,16 @@ fn deterministic_session_id(idempotency_key: &str) -> SessionId {
 
 fn compute_recovery_request_hash(
     session_id: &SessionId,
-    vtxo_id: &VtxoId,
     destination: &Destination,
-    fee_sats: u64,
+    mode: RecoveryMode,
+    fee_rate_sat_vb: Option<u64>,
     idempotency_key: &str,
 ) -> String {
     compute_recovery_intent_digest_hex(
         session_id,
-        vtxo_id,
         destination,
-        fee_sats,
+        mode,
+        fee_rate_sat_vb,
         idempotency_key,
     )
 }
@@ -1569,9 +1381,7 @@ fn compute_spend_request_hash(cmd: &AuthorizeSpendCommand) -> String {
         &cmd.session_id,
         &cmd.destination,
         cmd.amount_sats,
-        cmd.fee_sats,
         &cmd.idempotency_key,
-        cmd.explicit_outputs.as_deref(),
         cmd.allow_dust_change,
     )
 }

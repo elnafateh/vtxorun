@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use tokio::sync::oneshot;
 use vtxorun_core::{
-    Destination, InProcessPolicySigner, MockArkBackend, PolicyLock, SessionId,
+    Destination, InProcessPolicySigner, MockWalletProvider, PolicyLock, SessionId,
 };
 use vtxorun_server::grpc_uds::UdsServer;
 use vtxorun_server::{Clock, CreateSessionCommand, SessionManager};
@@ -58,10 +58,10 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
     let signer = Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk));
     let store = Arc::new(SqliteStore::in_memory().unwrap());
     store.migrate().await.unwrap();
-    let backend = Arc::new(MockArkBackend::new(850_000, 1_700_000_000, 2));
+    let provider = Arc::new(MockWalletProvider::new(850_000, 1_700_000_000, 2));
     let clock = Arc::new(TestClock::new(1_700_000_000));
     let manager = Arc::new(
-        SessionManager::new(store.clone(), signer.clone(), backend.clone())
+        SessionManager::new(store.clone(), signer.clone(), provider.clone())
             .with_clock(clock.clone()),
     );
 
@@ -71,7 +71,6 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
         recovery_pubkey: signer.recovery_pubkey(),
         csv_delay_blocks: 144,
     };
-    let lock_hex = lock.canonical_lock_hex();
 
     let make_session = |expires_at: i64| CreateSessionCommand {
         policy_lock: lock.clone(),
@@ -92,16 +91,8 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
         )
         .await
         .unwrap();
-    let spend_vtxo = backend.fund_session_vtxo(
-        spend_session.session_id.clone(),
-        10_000,
-        lock_hex.clone(),
-        900_000,
-    );
-    manager
-        .fund_and_activate_session(&spend_session.session_id, spend_vtxo)
-        .await
-        .unwrap();
+    provider.fund_spendable(&spend_session.session_id, 10_000, 900_000);
+    manager.sync_session(&spend_session.session_id).await.unwrap();
 
     let recover_session = manager
         .create_session_idempotent_with_treasury(
@@ -114,18 +105,13 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
         )
         .await
         .unwrap();
-    let recover_vtxo = backend.fund_session_vtxo(
-        recover_session.session_id.clone(),
-        10_000,
-        lock_hex,
-        900_000,
-    );
+    provider.fund_spendable(&recover_session.session_id, 10_000, 900_000);
     manager
-        .fund_and_activate_session(&recover_session.session_id, recover_vtxo)
+        .sync_session(&recover_session.session_id)
         .await
         .unwrap();
 
-    backend.advance_blocks(144, 56_400);
+    provider.advance_blocks(144, 56_400);
     clock.advance(56_400);
 
     let socket_path = temp_socket_path();
@@ -180,7 +166,7 @@ async fn uds_smoke_binary_exercises_full_control_plane_contract() {
     assert!(stdout.contains("Recover(conflict_payload): code=Aborted"));
     assert!(stdout.contains("recovery_status=SETTLED"));
     assert!(stdout.contains("exit_maturing=false"));
-    assert_eq!(backend.swept_txids().len(), 1);
+    assert_eq!(provider.all_swept_txids().len(), 1);
 
     let spend_after = manager
         .get_session(&SessionId(spend_session.session_id.0.clone()))

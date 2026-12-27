@@ -2,19 +2,20 @@ use std::sync::Arc;
 
 #[cfg(feature = "bark")]
 use bitcoin::Network;
-use vtxorun_core::InProcessPolicySigner;
-use vtxorun_server::{
-    router, BackendConfig, MockBackendConfig, SessionManager,
-};
-#[cfg(feature = "bark")]
-use vtxorun_server::BarkBackendConfig;
-use vtxorun_store::{SessionStore, SqliteStore};
 use secp256k1::SecretKey;
-
 #[cfg(feature = "bark")]
 use std::io::Write;
 #[cfg(feature = "bark")]
 use std::path::Path;
+#[cfg(feature = "bark")]
+use std::str::FromStr;
+#[cfg(feature = "bark")]
+use vtxorun_core::AutoRefreshMode;
+use vtxorun_core::InProcessPolicySigner;
+#[cfg(feature = "bark")]
+use vtxorun_server::BarkBackendConfig;
+use vtxorun_server::{router, BackendConfig, MockBackendConfig, SessionManager};
+use vtxorun_store::{SessionStore, SqliteStore};
 
 #[cfg(feature = "bark")]
 fn parse_network(value: &str) -> Result<Network, Box<dyn std::error::Error>> {
@@ -56,19 +57,17 @@ fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
 }
 
 #[cfg(feature = "bark")]
-fn load_or_create_bark_seed(data_dir: &Path) -> Result<[u8; 64], Box<dyn std::error::Error>> {
-    use std::str::FromStr;
-
+fn load_or_create_master_seed(root_dir: &Path) -> Result<[u8; 64], Box<dyn std::error::Error>> {
     use bip39::Mnemonic;
 
-    std::fs::create_dir_all(data_dir)?;
-    let mnemonic_path = data_dir.join("mnemonic");
+    std::fs::create_dir_all(root_dir)?;
+    let mnemonic_path = root_dir.join("master_mnemonic");
     let mnemonic = if mnemonic_path.exists() {
         let contents = std::fs::read_to_string(&mnemonic_path).map_err(|e| {
             std::io::Error::new(
                 e.kind(),
                 format!(
-                    "failed to read bark mnemonic {}: {e}",
+                    "failed to read master mnemonic {}: {e}",
                     mnemonic_path.display()
                 ),
             )
@@ -77,7 +76,7 @@ fn load_or_create_bark_seed(data_dir: &Path) -> Result<[u8; 64], Box<dyn std::er
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "invalid bark mnemonic in {}: {e}",
+                    "invalid master mnemonic in {}: {e}",
                     mnemonic_path.display()
                 ),
             )
@@ -86,14 +85,14 @@ fn load_or_create_bark_seed(data_dir: &Path) -> Result<[u8; 64], Box<dyn std::er
         let mnemonic = Mnemonic::generate(24).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::Other,
-                format!("failed to generate bark mnemonic: {e}"),
+                format!("failed to generate master mnemonic: {e}"),
             )
         })?;
         write_private_file(&mnemonic_path, &format!("{mnemonic}\n")).map_err(|e| {
             std::io::Error::new(
                 e.kind(),
                 format!(
-                    "failed to persist bark mnemonic {}: {e}",
+                    "failed to persist master mnemonic {}: {e}",
                     mnemonic_path.display()
                 ),
             )
@@ -108,24 +107,34 @@ fn backend_config_from_env() -> Result<BackendConfig, Box<dyn std::error::Error>
         Ok("bark") => {
             #[cfg(feature = "bark")]
             {
-                let network =
-                    parse_network(&std::env::var("VTXORUN_BARK_NETWORK").unwrap_or_else(|_| {
-                        "signet".to_string()
-                    }))?;
-                let data_dir = std::path::PathBuf::from(
-                    std::env::var("VTXORUN_BARK_DATA_DIR")
+                let network = parse_network(
+                    &std::env::var("VTXORUN_BARK_NETWORK")
+                        .unwrap_or_else(|_| "signet".to_string()),
+                )?;
+                let root_dir = std::path::PathBuf::from(
+                    std::env::var("VTXORUN_BARK_ROOT_DIR")
+                        .or_else(|_| std::env::var("VTXORUN_BARK_DATA_DIR"))
                         .unwrap_or_else(|_| "bark-data".to_string()),
                 );
                 let config_path = std::env::var("VTXORUN_BARK_CONFIG")
                     .ok()
                     .map(std::path::PathBuf::from);
-                let seed = load_or_create_bark_seed(&data_dir)?;
+                let auto_refresh_mode = match std::env::var("VTXORUN_BARK_AUTO_REFRESH") {
+                    Ok(raw) if !raw.trim().is_empty() => AutoRefreshMode::from_str(&raw)?,
+                    _ => AutoRefreshMode::Delegated,
+                };
+                let max_open_wallets = std::env::var("VTXORUN_MAX_OPEN_WALLETS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(vtxorun_core::bark_backend::DEFAULT_MAX_OPEN_WALLETS);
+                let master_seed = load_or_create_master_seed(&root_dir)?;
                 Ok(BackendConfig::Bark(BarkBackendConfig {
-                    data_dir,
+                    root_dir,
                     network,
-                    seed,
+                    master_seed,
                     config_path,
-                    run_daemon: false,
+                    auto_refresh_mode,
+                    max_open_wallets,
                     create_without_server: false,
                     skip_recovery: false,
                 }))
@@ -152,9 +161,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let recovery_sk = SecretKey::from_slice(&[0x22; 32])?;
     let signer = Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk));
 
-    let backend = backend_config_from_env()?.build().await?;
-
-    let manager = Arc::new(SessionManager::new(store, signer, backend));
+    let wallet_provider = backend_config_from_env()?.build().await?;
+    let manager = Arc::new(SessionManager::new(store, signer, wallet_provider));
+    manager.reconcile_on_startup().await?;
 
     #[cfg(all(feature = "grpc-uds", unix))]
     if let Ok(socket_path) = std::env::var("VTXORUN_UDS_SOCKET") {
@@ -187,18 +196,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bark_seed_is_persisted_and_reloaded_from_data_dir() {
+    fn master_seed_is_persisted_and_reloaded_from_root_dir() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let data_dir = std::env::temp_dir().join(format!(
-            "vtxorun-bark-seed-test-{}-{nonce}",
+        let root_dir = std::env::temp_dir().join(format!(
+            "vtxorun-master-seed-test-{}-{nonce}",
             std::process::id()
         ));
 
-        let first = load_or_create_bark_seed(&data_dir).unwrap();
-        let mnemonic_path = data_dir.join("mnemonic");
+        let first = load_or_create_master_seed(&root_dir).unwrap();
+        let mnemonic_path = root_dir.join("master_mnemonic");
         assert!(mnemonic_path.exists());
         let persisted = std::fs::read_to_string(&mnemonic_path).unwrap();
         assert_eq!(persisted.lines().count(), 1);
@@ -215,14 +224,14 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        let second = load_or_create_bark_seed(&data_dir).unwrap();
+        let second = load_or_create_master_seed(&root_dir).unwrap();
         assert_eq!(first, second);
         assert_eq!(
             std::fs::read_to_string(&mnemonic_path).unwrap(),
             persisted
         );
 
-        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 
     #[test]

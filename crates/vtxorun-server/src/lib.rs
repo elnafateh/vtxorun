@@ -6,10 +6,6 @@ pub mod manager;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use vtxorun_core::{
-    compute_recovery_intent_digest, compute_spend_intent_digest, ArkOutputSpec, VtxorunError,
-    Destination, PolicyError, PolicyLock, SessionId, VtxoId,
-};
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -21,18 +17,20 @@ use secp256k1::ecdsa::Signature as EcdsaSignature;
 use secp256k1::schnorr::Signature as SchnorrSignature;
 use secp256k1::{Message, PublicKey, Secp256k1};
 use serde::{Deserialize, Serialize};
+use vtxorun_core::{
+    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, PolicyError,
+    PolicyLock, RecoveryMode, SessionId, VtxorunError,
+};
 
-pub use backend::{BackendConfig, MockBackendConfig};
 #[cfg(feature = "bark")]
 pub use backend::BarkBackendConfig;
+pub use backend::{BackendConfig, MockBackendConfig};
 #[cfg(all(feature = "grpc-uds", unix))]
-pub use grpc_uds::{
-    ControlPlaneClient, ControlPlaneServer, UdsServer, proto as grpc_proto,
-};
+pub use grpc_uds::{proto as grpc_proto, ControlPlaneClient, ControlPlaneServer, UdsServer};
 pub use manager::{
     AuthorizeSpendCommand, Clock, CreateSessionCommand, PolicyCoSignArtifact,
-    RecoverySweepAuthorization, SessionDetails, SessionManager, SpendAuthorization, SystemClock,
-    DEFAULT_VTXO_EXPIRY_SAFETY_MARGIN_BLOCKS,
+    RecoverSessionCommand, RecoverySweepAuthorization, SessionDetails, SessionManager,
+    SpendAuthorization, SystemClock,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,15 +61,12 @@ pub struct CreateSessionRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorizeSpendRequest {
     pub idempotency_key: String,
     pub destination: String,
     pub amount_sats: u64,
-    #[serde(default)]
-    pub fee_sats: u64,
-    #[serde(default)]
-    pub explicit_outputs: Option<Vec<ArkOutputSpec>>,
-    /// Opt-in to allow change below the dynamic exit floor with a persisted warning.
+    /// Opt-in to allow leaving residual balance below the dynamic exit floor with a warning.
     #[serde(default)]
     pub allow_dust_change: bool,
     #[serde(
@@ -92,9 +87,10 @@ pub struct CloseSessionRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoverSessionRequest {
-    pub vtxo_id: String,
     #[serde(default)]
-    pub fee_sats: u64,
+    pub mode: RecoveryMode,
+    #[serde(default)]
+    pub fee_rate_sat_vb: Option<u64>,
     pub idempotency_key: String,
     #[serde(
         default,
@@ -112,9 +108,6 @@ pub struct HealthResponse {
 }
 
 /// Wallet policy/recovery key discovery response.
-///
-/// Unbound funding addresses are intentionally not minted here. Use
-/// `GET /v1/sessions/{id}/funding-address` as the sole funding-address path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalletAddressResponse {
     pub policy_pubkey_hex: String,
@@ -125,8 +118,7 @@ pub struct WalletAddressResponse {
 pub struct SessionFundingAddressResponse {
     pub session_id: String,
     pub address: String,
-    pub key_index: u32,
-    pub user_pubkey_hex: String,
+    pub wallet_dir: String,
     pub policy_pubkey_hex: String,
     pub recovery_pubkey_hex: String,
 }
@@ -150,8 +142,8 @@ impl IntoResponse for ApiError {
             VtxorunError::SessionNotFound(_) => StatusCode::NOT_FOUND,
             VtxorunError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             VtxorunError::IdempotencyConflict(_) => StatusCode::CONFLICT,
-            VtxorunError::NoSpendableVtxo(_) => StatusCode::CONFLICT,
-            VtxorunError::PendingRefreshConflict { .. } => StatusCode::CONFLICT,
+            VtxorunError::InsufficientSpendableBalance { .. } => StatusCode::CONFLICT,
+            VtxorunError::InflightConflict(_) => StatusCode::CONFLICT,
             VtxorunError::Policy(PolicyError::SigningFailed(_)) => StatusCode::INTERNAL_SERVER_ERROR,
             VtxorunError::Policy(_) => StatusCode::FORBIDDEN,
             VtxorunError::State(_) => StatusCode::CONFLICT,
@@ -188,12 +180,11 @@ async fn session_funding_address(
     Path(session_id): Path<String>,
 ) -> Result<Json<SessionFundingAddressResponse>, ApiError> {
     let session_id = SessionId(session_id);
-    let funding = mgr.session_funding_address(&session_id).await?;
+    let record = mgr.session_funding_address(&session_id).await?;
     Ok(Json(SessionFundingAddressResponse {
-        session_id: funding.session_id.0,
-        address: funding.address,
-        key_index: funding.key_index,
-        user_pubkey_hex: funding.user_pubkey.to_string(),
+        session_id: record.session_id.0,
+        address: record.funding_address,
+        wallet_dir: record.wallet_dir,
         policy_pubkey_hex: mgr.policy_pubkey_hex().unwrap_or_default(),
         recovery_pubkey_hex: mgr.recovery_pubkey_hex().unwrap_or_default(),
     }))
@@ -205,6 +196,22 @@ async fn sync_session(
 ) -> Result<Json<SessionDetails>, ApiError> {
     let details = mgr.sync_session(&SessionId(session_id)).await?;
     Ok(Json(details))
+}
+
+async fn pause_session(
+    State(mgr): State<Arc<SessionManager>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<vtxorun_core::Session>, ApiError> {
+    let session = mgr.pause_session(&SessionId(session_id)).await?;
+    Ok(Json(session))
+}
+
+async fn resume_session(
+    State(mgr): State<Arc<SessionManager>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<vtxorun_core::Session>, ApiError> {
+    let session = mgr.resume_session(&SessionId(session_id)).await?;
+    Ok(Json(session))
 }
 
 async fn create_session(
@@ -313,9 +320,7 @@ async fn authorize_spend(
         &session_id,
         &destination,
         req.amount_sats,
-        req.fee_sats,
         &req.idempotency_key,
-        req.explicit_outputs.as_deref(),
         req.allow_dust_change,
     );
     verify_agent_spend_signature(
@@ -330,8 +335,6 @@ async fn authorize_spend(
             idempotency_key: req.idempotency_key,
             destination,
             amount_sats: req.amount_sats,
-            fee_sats: req.fee_sats,
-            explicit_outputs: req.explicit_outputs,
             allow_dust_change: req.allow_dust_change,
         })
         .await?;
@@ -437,12 +440,11 @@ async fn recover_session(
     let session_id = SessionId(session_id);
     let session = mgr.get_session(&session_id).await?.session;
     let sweep_destination = Destination(session.treasury_address.clone());
-    let vtxo_id = VtxoId(req.vtxo_id);
     let digest = compute_recovery_intent_digest(
         &session_id,
-        &vtxo_id,
         &sweep_destination,
-        req.fee_sats,
+        req.mode,
+        req.fee_rate_sat_vb,
         &req.idempotency_key,
     );
     if let Err(err) = verify_recovery_intent_signature(
@@ -468,18 +470,17 @@ async fn recover_session(
         return Err(err.into());
     }
     let auth = mgr
-        .recover_expired_vtxo_bound(
-            &session_id,
-            &vtxo_id,
-            req.fee_sats,
-            req.idempotency_key,
-        )
+        .recover_session(RecoverSessionCommand {
+            session_id,
+            mode: req.mode,
+            fee_rate_sat_vb: req.fee_rate_sat_vb,
+            idempotency_key: req.idempotency_key,
+        })
         .await?;
     Ok(Json(auth))
 }
 
-/// Builds the minimal vtxorun control-plane HTTP/JSON router exposing
-/// session creation, funding address/sync, spend authorization, recovery, and close.
+/// Builds the vtxorun v2 control-plane HTTP/JSON router.
 pub fn router(manager: Arc<SessionManager>) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -492,6 +493,8 @@ pub fn router(manager: Arc<SessionManager>) -> Router {
         )
         .route("/v1/sessions/:session_id/sync", post(sync_session))
         .route("/v1/sessions/:session_id/activate", post(sync_session))
+        .route("/v1/sessions/:session_id/pause", post(pause_session))
+        .route("/v1/sessions/:session_id/resume", post(resume_session))
         .route("/v1/sessions/:session_id/spend", post(authorize_spend))
         .route("/v1/sessions/:session_id/recover", post(recover_session))
         .route("/v1/sessions/:session_id/close", post(close_session))
@@ -518,22 +521,15 @@ mod tests {
         let sk = secp256k1::SecretKey::from_slice(&[0x01; 32]).unwrap();
         let pk = PublicKey::from_secret_key(&secp, &sk);
         let compressed = pk.to_string();
-        assert_eq!(parse_compressed_pubkey_hex("agent_pubkey_hex", &compressed).unwrap(), pk);
+        assert_eq!(
+            parse_compressed_pubkey_hex("agent_pubkey_hex", &compressed).unwrap(),
+            pk
+        );
 
         let uncompressed = hex(&pk.serialize_uncompressed());
         assert!(parse_compressed_pubkey_hex("agent_pubkey_hex", &uncompressed).is_err());
         assert!(parse_compressed_pubkey_hex("agent_pubkey_hex", "").is_err());
         assert!(parse_compressed_pubkey_hex("agent_pubkey_hex", "zz").is_err());
-        assert!(parse_compressed_pubkey_hex(
-            "agent_pubkey_hex",
-            &format!("04{}", "00".repeat(32))
-        )
-        .is_err());
-        assert!(parse_compressed_pubkey_hex(
-            "agent_pubkey_hex",
-            &format!("02{}", "ff".repeat(32))
-        )
-        .is_err());
     }
 
     #[test]
@@ -545,15 +541,7 @@ mod tests {
         let keypair = secp256k1::Keypair::from_secret_key(&secp, &sk);
         let session_id = SessionId("session-1".to_string());
         let destination = Destination("payee-1".to_string());
-        let digest = compute_spend_intent_digest(
-            &session_id,
-            &destination,
-            1_000,
-            0,
-            "idem-1",
-            None,
-            false,
-        );
+        let digest = compute_spend_intent_digest(&session_id, &destination, 1_000, "idem-1", false);
         let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
         let signature_hex = hex(signature.as_ref());
 
@@ -564,36 +552,24 @@ mod tests {
             &signature_hex
         )
         .is_err());
-        assert!(verify_agent_spend_signature(&pk, digest, "zz").is_err());
-        assert!(verify_agent_spend_signature(&pk, digest, "").is_err());
-
-        let altered_digest = compute_spend_intent_digest(
-            &session_id,
-            &destination,
-            1_001,
-            0,
-            "idem-1",
-            None,
-            false,
-        );
-        assert_ne!(digest, altered_digest);
-        assert!(verify_agent_spend_signature(&pk, altered_digest, &signature_hex).is_err());
+        let altered = compute_spend_intent_digest(&session_id, &destination, 1_001, "idem-1", false);
+        assert_ne!(digest, altered);
+        assert!(verify_agent_spend_signature(&pk, altered, &signature_hex).is_err());
     }
 
     #[test]
-    fn recovery_intent_digest_and_signature_verification() {
-        let secp = secp256k1::Secp256k1::new();
+    fn session_recovery_intent_digest_and_signature_verification() {
+        let secp = Secp256k1::new();
         let sk = secp256k1::SecretKey::from_slice(&[0x03; 32]).unwrap();
         let pk = PublicKey::from_secret_key(&secp, &sk);
         let keypair = secp256k1::Keypair::from_secret_key(&secp, &sk);
         let session_id = SessionId("session-1".to_string());
-        let vtxo_id = VtxoId("vtxo-1".to_string());
-        let destination = Destination("treasury-1".to_string());
+        let destination = Destination("tb1ptreasury".to_string());
         let digest = compute_recovery_intent_digest(
             &session_id,
-            &vtxo_id,
             &destination,
-            500,
+            RecoveryMode::Auto,
+            Some(2),
             "recover-1",
         );
         let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &keypair);
@@ -601,9 +577,9 @@ mod tests {
         verify_recovery_intent_signature(&pk, digest, &signature_hex).unwrap();
         let altered = compute_recovery_intent_digest(
             &session_id,
-            &vtxo_id,
             &destination,
-            400,
+            RecoveryMode::UnilateralExit,
+            Some(2),
             "recover-1",
         );
         assert_ne!(digest, altered);

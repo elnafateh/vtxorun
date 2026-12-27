@@ -7,17 +7,16 @@ use sha2::{Digest, Sha256};
 
 use crate::error::PolicyError;
 use crate::signer::{
-    compute_recovery_sweep_digest, ArkOutputLock, ArkoorSpendSignature, CosignRoundTreeRequest,
-    ForfeitSignature, PolicySigner, RecoverySweepSignature, RoundTreeCosignature,
-    SignArkoorSpendRequest, SignForfeitTxRequest, SignRecoverySweepRequest,
+    compute_session_recovery_sweep_digest, ArkoorSpendSignature, CosignRoundTreeRequest,
+    ForfeitSignature, PolicySigner, RoundTreeCosignature, SessionRecoverySignature,
+    SignArkoorSpendRequest, SignForfeitTxRequest, SignSessionRecoveryRequest,
 };
-use crate::types::{bytes_to_hex, SessionStatus, VtxoStatus};
+use crate::types::{bytes_to_hex, SessionStatus};
 
-/// Milestone 1 in-process implementation of [`PolicySigner`].
+/// In-process implementation of [`PolicySigner`].
 ///
-/// Enforces all spend, round-tree, forfeit, and CSV recovery rules inside the signing
-/// boundary using `secp256k1` Schnorr signatures. Designed to be replaced by a remote
-/// enclave/gRPC signer in Milestone 2 with zero changes to [`PolicySigner`] callers.
+/// Enforces all spend, round-tree, forfeit, and session-level recovery rules inside the
+/// signing boundary using `secp256k1` Schnorr signatures.
 pub struct InProcessPolicySigner {
     secp: Secp256k1<secp256k1::All>,
     policy_keypair: Keypair,
@@ -68,26 +67,18 @@ pub(crate) fn compute_round_tree_digest(round_id: &str, tree_root_digest_hex: &s
 }
 
 fn compute_arkoor_digest(req: &SignArkoorSpendRequest) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"vtxorun:arkoor:v1");
-    hasher.update(req.session.session_id.0.as_bytes());
-    hasher.update(req.vtxo.outpoint.to_string().as_bytes());
-    hasher.update(req.idempotency_key.as_bytes());
-    hasher.update(req.requested_sats.to_be_bytes());
-    hasher.update(req.fee_sats.to_be_bytes());
-    for out in &req.outputs {
-        hasher.update(out.amount_sats.to_be_bytes());
-        match &out.lock {
-            ArkOutputLock::SessionPolicy { policy_lock_hex } => {
-                hasher.update(b"policy:");
-                hasher.update(policy_lock_hex.as_bytes());
-            }
-            ArkOutputLock::ExternalDestination { destination } => {
-                hasher.update(b"ext:");
-                hasher.update(destination.0.as_bytes());
-            }
-        }
+    fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
     }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"vtxorun:arkoor:v2:");
+    hash_bytes(&mut hasher, req.session.session_id.0.as_bytes());
+    hash_bytes(&mut hasher, req.idempotency_key.as_bytes());
+    hash_bytes(&mut hasher, req.destination.0.as_bytes());
+    hasher.update(req.requested_sats.to_be_bytes());
+    hasher.update([u8::from(req.allow_dust_change)]);
     hasher.finalize().into()
 }
 
@@ -100,16 +91,6 @@ fn compute_forfeit_digest(req: &SignForfeitTxRequest) -> [u8; 32] {
     hasher.update(req.forfeit_tx.forfeit_amount_sats.to_be_bytes());
     hasher.update(req.forfeit_tx.asp_destination.0.as_bytes());
     hasher.finalize().into()
-}
-
-fn compute_sweep_digest(req: &SignRecoverySweepRequest, sweep_amount_sats: u64) -> [u8; 32] {
-    compute_recovery_sweep_digest(
-        &req.session.session_id,
-        &req.vtxo.outpoint,
-        &req.sweep_destination,
-        sweep_amount_sats,
-        req.sweep_fee_sats,
-    )
 }
 
 #[async_trait]
@@ -176,98 +157,17 @@ impl PolicySigner for InProcessPolicySigner {
             });
         }
 
-        let expected_lock_hex = req.session.policy_lock.canonical_lock_hex();
-        if req.vtxo.session_id != req.session.session_id
-            || req.vtxo.policy_lock_hex != expected_lock_hex
-            || !matches!(req.vtxo.status, VtxoStatus::Available | VtxoStatus::Reserved)
-        {
-            return Err(PolicyError::InvalidInputVtxo(
-                req.vtxo.vtxo_id.0.clone(),
-                req.vtxo.status.as_str().to_string(),
-            ));
-        }
-
-        let required_sats = req
-            .requested_sats
-            .checked_add(req.fee_sats)
-            .ok_or_else(|| PolicyError::InvalidInput("sats overflow".to_string()))?;
-
-        if req.vtxo.amount_sats < required_sats {
-            return Err(PolicyError::InsufficientVtxoValue {
-                vtxo_sats: req.vtxo.amount_sats,
-                required_sats,
+        if req.available_spendable_sats < req.requested_sats {
+            return Err(PolicyError::InsufficientBalance {
+                available_sats: req.available_spendable_sats,
+                required_sats: req.requested_sats,
             });
         }
 
-        let expected_change_sats = req.vtxo.amount_sats - required_sats;
+        let remaining_spendable_sats = req.available_spendable_sats - req.requested_sats;
 
-        // Validate exact output structure:
-        // 1) Exactly one payment output to the requested destination for requested_sats.
-        // 2) If change > 0, exactly one change output locked to the session's 2-of-2 + CSV policy.
-        // 3) No unexpected outputs or value leakage.
-        let mut payment_outputs = 0usize;
-        let mut change_outputs = 0usize;
-        let mut total_output_sats: u64 = 0;
-
-        for out in &req.outputs {
-            total_output_sats = total_output_sats
-                .checked_add(out.amount_sats)
-                .ok_or_else(|| PolicyError::InvalidOutputLayout("output sum overflow".into()))?;
-
-            match &out.lock {
-                ArkOutputLock::ExternalDestination { destination } => {
-                    if destination == &req.destination
-                        && out.amount_sats == req.requested_sats
-                        && payment_outputs == 0
-                    {
-                        payment_outputs += 1;
-                    } else {
-                        return Err(PolicyError::InvalidChangePolicyLock {
-                            expected: expected_lock_hex,
-                            actual: format!("external:{destination}"),
-                        });
-                    }
-                }
-                ArkOutputLock::SessionPolicy { policy_lock_hex } => {
-                    if policy_lock_hex != &expected_lock_hex {
-                        return Err(PolicyError::InvalidChangePolicyLock {
-                            expected: expected_lock_hex,
-                            actual: policy_lock_hex.clone(),
-                        });
-                    }
-                    change_outputs += 1;
-                }
-            }
-        }
-
-        if payment_outputs != 1 {
-            return Err(PolicyError::InvalidOutputLayout(
-                "arkoor tx must include exactly one payment output matching destination and amount"
-                    .to_string(),
-            ));
-        }
-
-        if expected_change_sats == 0 && change_outputs != 0 {
-            return Err(PolicyError::InvalidOutputLayout(
-                "unexpected change output when change is zero".to_string(),
-            ));
-        }
-
-        if expected_change_sats > 0 && change_outputs != 1 {
-            return Err(PolicyError::InvalidOutputLayout(
-                "arkoor tx with non-zero change must include exactly one session-locked change output"
-                    .to_string(),
-            ));
-        }
-
-        if total_output_sats != req.vtxo.amount_sats - req.fee_sats {
-            return Err(PolicyError::InvalidOutputLayout(format!(
-                "output sum ({total_output_sats}) does not match input minus fee ({})",
-                req.vtxo.amount_sats - req.fee_sats
-            )));
-        }
-
-        // Enforce dynamic L1 exit-floor minimum on payment output and any change vTXO.
+        // Enforce dynamic L1 exit-floor minimum on the payment output and, unless opted in,
+        // on any non-zero residual spendable balance left in the session wallet.
         let exit_floor_sats = req
             .exit_floor_policy
             .minimum_exit_floor_sats(req.l1_fee_rate_sat_vb);
@@ -277,12 +177,12 @@ impl PolicySigner for InProcessPolicySigner {
                 exit_floor_sats,
             });
         }
-        if expected_change_sats > 0
-            && expected_change_sats < exit_floor_sats
+        if remaining_spendable_sats > 0
+            && remaining_spendable_sats < exit_floor_sats
             && !req.allow_dust_change
         {
             return Err(PolicyError::BelowExitFloor {
-                amount_sats: expected_change_sats,
+                amount_sats: remaining_spendable_sats,
                 exit_floor_sats,
             });
         }
@@ -293,7 +193,7 @@ impl PolicySigner for InProcessPolicySigner {
         Ok(ArkoorSpendSignature {
             tx_digest_hex: bytes_to_hex(&digest),
             policy_signature_hex,
-            change_output_sats: expected_change_sats,
+            remaining_spendable_sats,
             exit_floor_sats,
         })
     }
@@ -454,7 +354,6 @@ impl PolicySigner for InProcessPolicySigner {
             ));
         }
 
-        // Cryptographically verify that the replacement round tree was cosigned by this signer.
         let cosign_sig = SchnorrSignature::from_str(&proof.verified_cosign_sig_hex).map_err(|e| {
             PolicyError::MissingOrInvalidReplacementProof(format!("invalid cosign signature: {e}"))
         })?;
@@ -479,13 +378,13 @@ impl PolicySigner for InProcessPolicySigner {
         })
     }
 
-    async fn sign_recovery_sweep(
+    async fn sign_session_recovery(
         &self,
-        req: &SignRecoverySweepRequest,
-    ) -> Result<RecoverySweepSignature, PolicyError> {
+        req: &SignSessionRecoveryRequest,
+    ) -> Result<SessionRecoverySignature, PolicyError> {
         let is_recoverable_status = matches!(
             req.session.status,
-            SessionStatus::ExpiredRecovery | SessionStatus::Closing
+            SessionStatus::ExpiredRecovery | SessionStatus::Closing | SessionStatus::Closed
         );
         if !req.session.is_expired_at(req.current_time) && !is_recoverable_status {
             return Err(PolicyError::SessionNotRecoverable(
@@ -500,53 +399,32 @@ impl PolicySigner for InProcessPolicySigner {
             ));
         }
 
-        if req.sweep_destination != req.session.treasury_destination {
+        if req.sweep_destination.0 != req.session.treasury_address {
             return Err(PolicyError::InvalidSweepDestination {
-                expected: req.session.treasury_destination.0.clone(),
+                expected: req.session.treasury_address.clone(),
                 actual: req.sweep_destination.0.clone(),
             });
         }
 
-        let expected_lock_hex = req.session.policy_lock.canonical_lock_hex();
-        if req.vtxo.session_id != req.session.session_id
-            || req.vtxo.policy_lock_hex != expected_lock_hex
-            || matches!(
-                req.vtxo.status,
-                VtxoStatus::Settled | VtxoStatus::SpentOffchain
-            )
-        {
-            return Err(PolicyError::InvalidInputVtxo(
-                req.vtxo.vtxo_id.0.clone(),
-                req.vtxo.status.as_str().to_string(),
-            ));
-        }
-
-        let required_height = req
-            .vtxo
-            .anchor_height
-            .saturating_add(req.session.policy_lock.csv_delay_blocks);
-        if req.current_block_height < required_height {
-            return Err(PolicyError::CsvTimelockNotMet {
-                current_height: req.current_block_height,
-                required_height,
+        if req.total_balance_sats == 0 {
+            return Err(PolicyError::InsufficientBalance {
+                available_sats: 0,
+                required_sats: 1,
             });
         }
 
-        if req.vtxo.amount_sats <= req.sweep_fee_sats {
-            return Err(PolicyError::InsufficientVtxoValue {
-                vtxo_sats: req.vtxo.amount_sats,
-                required_sats: req.sweep_fee_sats.saturating_add(1),
-            });
-        }
-
-        let sweep_amount_sats = req.vtxo.amount_sats - req.sweep_fee_sats;
-        let digest = compute_sweep_digest(req, sweep_amount_sats);
+        let digest = compute_session_recovery_sweep_digest(
+            &req.session.session_id,
+            &req.sweep_destination,
+            req.mode,
+            req.fee_rate_sat_vb,
+            &req.idempotency_key,
+        );
         let recovery_signature_hex = self.sign_digest(&self.recovery_keypair, &digest)?;
 
-        Ok(RecoverySweepSignature {
+        Ok(SessionRecoverySignature {
             sweep_digest_hex: bytes_to_hex(&digest),
             recovery_signature_hex,
-            sweep_amount_sats,
         })
     }
 }

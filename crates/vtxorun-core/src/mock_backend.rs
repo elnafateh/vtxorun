@@ -1,518 +1,946 @@
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use bitcoin::hashes::{sha256d, Hash};
-use bitcoin::{OutPoint, Txid};
+use bitcoin::{Network, OutPoint, Txid};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
 
 use crate::backend::{
-    ArkBackend, ArkoorReceipt, ArkoorSubmission, ChainTip, DiscoveredVtxo, FundingAddress,
-    RecoverySweepReceipt, RecoverySweepSubmission,
+    ArkoorSendReceipt, ChainTip, RecoveryDrainReceipt, SessionRecoveryAuth, SessionWallet,
+    SessionWalletProvider, WalletMovementSummary,
 };
 use crate::error::BackendError;
-use crate::types::{bytes_to_hex, RefreshConflict, SessionId};
+use crate::kdf::{derive_session_bark_seed, validate_session_id_for_path};
+use crate::types::{
+    bytes_to_hex, Destination, PendingRoundSummary, RecoveryMode, RecoveryStatus, SessionId,
+    WalletBalance, WalletVtxoSummary,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MockVtxoBucket {
+    Spendable,
+    NeedsRefresh,
+    PendingBoard,
+    PendingInRound,
+    Exiting { claimable_at_height: u32 },
+    Spent,
+}
 
 #[derive(Debug, Clone)]
-struct MockVtxoEntry {
-    owner_session: Option<SessionId>,
-    funding_address: Option<String>,
-    vtxo: DiscoveredVtxo,
-    spent: bool,
+struct MockVtxo {
+    outpoint: OutPoint,
+    amount_sats: u64,
+    expiry_height: u32,
+    exit_depth: u16,
+    user_pubkey: PublicKey,
+    bucket: MockVtxoBucket,
+}
+
+#[derive(Debug, Clone)]
+struct MockPendingRound {
+    round_id: String,
+    flow_kind: String,
+    scheduled_height: Option<u32>,
+    inputs: Vec<OutPoint>,
+    fee_sats: u64,
 }
 
 #[derive(Debug)]
-struct MockState {
+struct MockSessionWalletState {
+    session_id: SessionId,
+    funding_address: String,
+    key_counter: u32,
+    tx_counter: u64,
+    movement_counter: u64,
+    vtxos: Vec<MockVtxo>,
+    pending_rounds: Vec<MockPendingRound>,
+    movements: Vec<WalletMovementSummary>,
+    swept_txids: Vec<String>,
+    fail_next_send: bool,
+    fail_next_offboard: bool,
+    offboard_unavailable: bool,
+    unilateral_exit_delay_blocks: u32,
+}
+
+impl MockSessionWalletState {
+    fn new(session_id: SessionId, master_seed: &[u8; 64], network: Network) -> Self {
+        let seed = derive_session_bark_seed(master_seed, network, &session_id)
+            .unwrap_or([0x42u8; 64]);
+        let prefix = match network {
+            Network::Bitcoin => "ark1",
+            _ => "tark1",
+        };
+        let funding_address = format!("{prefix}mock{}", bytes_to_hex(&seed[..24]));
+        Self {
+            session_id,
+            funding_address,
+            key_counter: 0,
+            tx_counter: 0,
+            movement_counter: 0,
+            vtxos: Vec::new(),
+            pending_rounds: Vec::new(),
+            movements: Vec::new(),
+            swept_txids: Vec::new(),
+            fail_next_send: false,
+            fail_next_offboard: false,
+            offboard_unavailable: false,
+            unilateral_exit_delay_blocks: 0,
+        }
+    }
+
+    fn next_pubkey(&mut self) -> PublicKey {
+        self.key_counter = self.key_counter.saturating_add(1);
+        let mut hasher = Sha256::new();
+        hasher.update(b"vtxorun:mock_vtxo_key:");
+        hasher.update(self.session_id.0.as_bytes());
+        hasher.update(self.key_counter.to_be_bytes());
+        let mut bytes: [u8; 32] = hasher.finalize().into();
+        bytes[0] = (bytes[0] & 0x7f) | 0x01;
+        let sk = SecretKey::from_slice(&bytes).expect("mock key is valid");
+        let secp = Secp256k1::new();
+        PublicKey::from_secret_key(&secp, &sk)
+    }
+
+    fn next_outpoint(&mut self, tag: &str) -> OutPoint {
+        self.tx_counter = self.tx_counter.saturating_add(1);
+        let mut hasher = Sha256::new();
+        hasher.update(b"vtxorun:mock_outpoint:");
+        hasher.update(self.session_id.0.as_bytes());
+        hasher.update(tag.as_bytes());
+        hasher.update(self.tx_counter.to_be_bytes());
+        let first: [u8; 32] = hasher.finalize().into();
+        OutPoint {
+            txid: Txid::from_raw_hash(sha256d::Hash::hash(&first)),
+            vout: 0,
+        }
+    }
+
+    fn next_txid_hex(&mut self, tag: &str) -> String {
+        self.tx_counter = self.tx_counter.saturating_add(1);
+        let mut hasher = Sha256::new();
+        hasher.update(b"vtxorun:mock_txid:");
+        hasher.update(self.session_id.0.as_bytes());
+        hasher.update(tag.as_bytes());
+        hasher.update(self.tx_counter.to_be_bytes());
+        bytes_to_hex(&hasher.finalize())
+    }
+
+    fn balance(&self) -> WalletBalance {
+        let mut bal = WalletBalance::default();
+        for v in &self.vtxos {
+            match v.bucket {
+                MockVtxoBucket::Spendable => {
+                    bal.spendable_sats = bal.spendable_sats.saturating_add(v.amount_sats);
+                }
+                MockVtxoBucket::NeedsRefresh => {
+                    bal.needs_refresh_sats = bal.needs_refresh_sats.saturating_add(v.amount_sats);
+                }
+                MockVtxoBucket::PendingBoard => {
+                    bal.pending_board_sats = bal.pending_board_sats.saturating_add(v.amount_sats);
+                }
+                MockVtxoBucket::PendingInRound => {
+                    bal.pending_in_round_sats =
+                        bal.pending_in_round_sats.saturating_add(v.amount_sats);
+                }
+                MockVtxoBucket::Exiting { .. } => {
+                    bal.pending_exit_sats = bal.pending_exit_sats.saturating_add(v.amount_sats);
+                }
+                MockVtxoBucket::Spent => {}
+            }
+        }
+        bal
+    }
+}
+
+#[derive(Debug)]
+struct MockGlobalState {
+    network: Network,
+    master_seed: [u8; 64],
     tip: ChainTip,
     l1_fee_rate_sat_vb: u64,
-    vtxos: HashMap<OutPoint, MockVtxoEntry>,
-    tx_counter: u64,
-    swept_txids: Vec<String>,
-    funding_addresses: HashMap<SessionId, FundingAddress>,
-    next_key_index: u32,
-    pending_refresh_inputs: HashMap<OutPoint, RefreshConflict>,
+    wallets: HashMap<SessionId, Arc<RwLock<MockSessionWalletState>>>,
+    open_wallets: HashSet<SessionId>,
+    default_offboard_unavailable: bool,
+    default_unilateral_exit_delay_blocks: u32,
 }
 
-/// Deterministic regtest/in-memory [`ArkBackend`] for offline testing in Milestone 1.
-pub struct MockArkBackend {
-    state: RwLock<MockState>,
+/// Deterministic per-session mock implementation of [`SessionWalletProvider`].
+///
+/// Supports simulating isolated per-session wallets, pessimistic pending boards,
+/// online/offline refresh pubkey rotation & multi-input consolidation, multi-input
+/// arkoor spends, cooperative offboards, unilateral exit maturation, and wallet unload.
+pub struct MockWalletProvider {
+    state: Arc<RwLock<MockGlobalState>>,
 }
 
-impl MockArkBackend {
+impl MockWalletProvider {
     pub fn new(initial_height: u32, initial_unix_time: i64, l1_fee_rate_sat_vb: u64) -> Self {
+        Self::with_network(
+            Network::Signet,
+            [0x55u8; 64],
+            initial_height,
+            initial_unix_time,
+            l1_fee_rate_sat_vb,
+        )
+    }
+
+    pub fn with_network(
+        network: Network,
+        master_seed: [u8; 64],
+        initial_height: u32,
+        initial_unix_time: i64,
+        l1_fee_rate_sat_vb: u64,
+    ) -> Self {
         Self {
-            state: RwLock::new(MockState {
+            state: Arc::new(RwLock::new(MockGlobalState {
+                network,
+                master_seed,
                 tip: ChainTip {
                     height: initial_height,
                     unix_time: initial_unix_time,
                 },
                 l1_fee_rate_sat_vb,
-                vtxos: HashMap::new(),
-                tx_counter: 0,
-                swept_txids: Vec::new(),
-                funding_addresses: HashMap::new(),
-                next_key_index: 0,
-                pending_refresh_inputs: HashMap::new(),
-            }),
+                wallets: HashMap::new(),
+                open_wallets: HashSet::new(),
+                default_offboard_unavailable: false,
+                default_unilateral_exit_delay_blocks: 0,
+            })),
         }
     }
 
     pub fn set_chain_tip(&self, height: u32, unix_time: i64) {
-        let mut guard = self.state.write().expect("mock backend lock poisoned");
+        let mut guard = self.state.write().expect("mock lock poisoned");
         guard.tip = ChainTip { height, unix_time };
     }
 
     pub fn advance_blocks(&self, blocks: u32, seconds_elapsed: i64) {
-        let mut guard = self.state.write().expect("mock backend lock poisoned");
+        let mut guard = self.state.write().expect("mock lock poisoned");
         guard.tip.height = guard.tip.height.saturating_add(blocks);
         guard.tip.unix_time = guard.tip.unix_time.saturating_add(seconds_elapsed);
     }
 
     pub fn set_l1_fee_rate(&self, sat_vb: u64) {
-        let mut guard = self.state.write().expect("mock backend lock poisoned");
+        let mut guard = self.state.write().expect("mock lock poisoned");
         guard.l1_fee_rate_sat_vb = sat_vb;
     }
 
-    /// Allocates (or returns the already allocated) deterministic funding address for a session.
-    pub fn allocate_mock_funding_address(&self, session_id: SessionId) -> FundingAddress {
-        let mut guard = self.state.write().expect("mock backend lock poisoned");
-        ensure_funding_locked(&mut guard, &session_id)
+    pub fn set_default_offboard_unavailable(&self, unavailable: bool) {
+        let mut guard = self.state.write().expect("mock lock poisoned");
+        guard.default_offboard_unavailable = unavailable;
     }
 
-    pub fn fund_session_vtxo(
-        &self,
-        session_id: SessionId,
-        amount_sats: u64,
-        policy_lock_hex: String,
-        expiry_height: u32,
-    ) -> DiscoveredVtxo {
-        self.fund_session_vtxo_with_options(
-            session_id,
-            amount_sats,
-            policy_lock_hex,
-            expiry_height,
-            0,
-        )
+    pub fn set_default_unilateral_exit_delay_blocks(&self, blocks: u32) {
+        let mut guard = self.state.write().expect("mock lock poisoned");
+        guard.default_unilateral_exit_delay_blocks = blocks;
     }
 
-    pub fn fund_session_vtxo_with_options(
+    fn ensure_wallet_state(
         &self,
-        session_id: SessionId,
-        amount_sats: u64,
-        policy_lock_hex: String,
-        expiry_height: u32,
-        exit_depth: u16,
-    ) -> DiscoveredVtxo {
-        let mut guard = self.state.write().expect("mock backend lock poisoned");
-        let funding = ensure_funding_locked(&mut guard, &session_id);
-        let outpoint = next_outpoint(&mut guard, "fund");
-        let vtxo = DiscoveredVtxo {
-            outpoint,
-            amount_sats,
-            policy_lock_hex,
-            anchor_height: guard.tip.height,
-            expiry_height,
-            exit_depth,
-            user_pubkey: funding.user_pubkey,
-        };
-        guard.vtxos.insert(
-            outpoint,
-            MockVtxoEntry {
-                owner_session: Some(session_id),
-                funding_address: Some(funding.address),
-                vtxo: vtxo.clone(),
-                spent: false,
-            },
-        );
-        vtxo
+        session_id: &SessionId,
+    ) -> Arc<RwLock<MockSessionWalletState>> {
+        let mut guard = self.state.write().expect("mock lock poisoned");
+        let network = guard.network;
+        let master_seed = guard.master_seed;
+        let offboard_unavailable = guard.default_offboard_unavailable;
+        let exit_delay = guard.default_unilateral_exit_delay_blocks;
+        Arc::clone(guard.wallets.entry(session_id.clone()).or_insert_with(|| {
+            let mut ws = MockSessionWalletState::new(session_id.clone(), &master_seed, network);
+            ws.offboard_unavailable = offboard_unavailable;
+            ws.unilateral_exit_delay_blocks = exit_delay;
+            Arc::new(RwLock::new(ws))
+        }))
     }
 
-    /// Inserts a wallet vTXO not necessarily associated with any session funding address.
-    pub fn fund_wallet_vtxo(
+    /// Funds a confirmed, spendable vTXO directly into `session_id`'s isolated wallet.
+    pub fn fund_spendable(
         &self,
-        owner_session: Option<SessionId>,
-        funding_address: Option<String>,
-        user_pubkey: PublicKey,
+        session_id: &SessionId,
         amount_sats: u64,
-        policy_lock_hex: String,
         expiry_height: u32,
-        exit_depth: u16,
-    ) -> DiscoveredVtxo {
-        let mut guard = self.state.write().expect("mock backend lock poisoned");
-        let outpoint = next_outpoint(&mut guard, "fund");
-        let vtxo = DiscoveredVtxo {
+    ) -> OutPoint {
+        let ws = self.ensure_wallet_state(session_id);
+        let mut guard = ws.write().expect("wallet lock poisoned");
+        let outpoint = guard.next_outpoint("fund");
+        let user_pubkey = guard.next_pubkey();
+        guard.vtxos.push(MockVtxo {
             outpoint,
             amount_sats,
-            policy_lock_hex,
-            anchor_height: guard.tip.height,
             expiry_height,
-            exit_depth,
+            exit_depth: 0,
             user_pubkey,
-        };
-        guard.vtxos.insert(
-            outpoint,
-            MockVtxoEntry {
-                owner_session,
-                funding_address,
-                vtxo: vtxo.clone(),
-                spent: false,
-            },
-        );
-        vtxo
+            bucket: MockVtxoBucket::Spendable,
+        });
+        outpoint
     }
 
-    /// Simulates a Bark refresh replacing a wallet outpoint with a new one.
-    pub fn simulate_refresh_replace(&self, outpoint: OutPoint) -> Option<DiscoveredVtxo> {
-        let mut guard = self.state.write().expect("mock backend lock poisoned");
-        let old = guard.vtxos.remove(&outpoint)?;
-        let new_outpoint = next_outpoint(&mut guard, "refresh");
-        let mut vtxo = old.vtxo;
-        vtxo.outpoint = new_outpoint;
-        vtxo.expiry_height = vtxo.expiry_height.saturating_add(1);
-        guard.vtxos.insert(
-            new_outpoint,
-            MockVtxoEntry {
-                owner_session: old.owner_session,
-                funding_address: old.funding_address,
-                vtxo: vtxo.clone(),
-                spent: false,
-            },
-        );
-        Some(vtxo)
-    }
-
-    pub fn swept_txids(&self) -> Vec<String> {
-        let guard = self.state.read().expect("mock backend lock poisoned");
-        guard.swept_txids.clone()
-    }
-
-    pub fn spent_outpoints(&self) -> Vec<OutPoint> {
-        let guard = self.state.read().expect("mock backend lock poisoned");
-        guard
-            .vtxos
-            .values()
-            .filter(|entry| entry.spent)
-            .map(|entry| entry.vtxo.outpoint)
-            .collect()
-    }
-
-    pub fn funding_address_for_session(&self, session_id: &SessionId) -> Option<FundingAddress> {
-        let guard = self.state.read().expect("mock backend lock poisoned");
-        guard.funding_addresses.get(session_id).cloned()
-    }
-
-    pub fn allocated_key_index_count(&self) -> u32 {
-        let guard = self.state.read().expect("mock backend lock poisoned");
-        guard.next_key_index
-    }
-
-    /// Simulates a Bark pending refresh/non-interactive round holding an input outpoint.
-    pub fn mark_pending_refresh_input(
+    /// Funds an unconfirmed pending board (NOT spendable until confirmed).
+    pub fn fund_pending_board(
         &self,
-        outpoint: OutPoint,
-        round_id: Option<String>,
-        movement_id: Option<String>,
-        state: Option<String>,
-    ) -> RefreshConflict {
-        let conflict = RefreshConflict {
+        session_id: &SessionId,
+        amount_sats: u64,
+        expiry_height: u32,
+    ) -> OutPoint {
+        let ws = self.ensure_wallet_state(session_id);
+        let mut guard = ws.write().expect("wallet lock poisoned");
+        let outpoint = guard.next_outpoint("board");
+        let user_pubkey = guard.next_pubkey();
+        guard.vtxos.push(MockVtxo {
             outpoint,
-            reason: "PENDING_REFRESH_ROUND".to_string(),
-            round_id,
-            movement_id,
-            state,
+            amount_sats,
+            expiry_height,
+            exit_depth: 0,
+            user_pubkey,
+            bucket: MockVtxoBucket::PendingBoard,
+        });
+        outpoint
+    }
+
+    /// Confirms all pending boards in `session_id`'s wallet into spendable vTXOs.
+    pub fn confirm_pending_boards(&self, session_id: &SessionId) {
+        let ws = self.ensure_wallet_state(session_id);
+        let mut guard = ws.write().expect("wallet lock poisoned");
+        for v in &mut guard.vtxos {
+            if v.bucket == MockVtxoBucket::PendingBoard {
+                v.bucket = MockVtxoBucket::Spendable;
+            }
+        }
+    }
+
+    /// Funds a vTXO that requires refresh before arkoor spend (`needs_refresh`).
+    pub fn fund_needs_refresh(
+        &self,
+        session_id: &SessionId,
+        amount_sats: u64,
+        expiry_height: u32,
+    ) -> OutPoint {
+        let ws = self.ensure_wallet_state(session_id);
+        let mut guard = ws.write().expect("wallet lock poisoned");
+        let outpoint = guard.next_outpoint("needs_refresh");
+        let user_pubkey = guard.next_pubkey();
+        guard.vtxos.push(MockVtxo {
+            outpoint,
+            amount_sats,
+            expiry_height,
+            exit_depth: 6,
+            user_pubkey,
+            bucket: MockVtxoBucket::NeedsRefresh,
+        });
+        outpoint
+    }
+
+    /// Simulates a pending delegated/interactive Bark refresh round locking all spendable
+    /// and needs_refresh vTXOs of `session_id` into `pending_in_round`.
+    pub fn start_pending_refresh_round(
+        &self,
+        session_id: &SessionId,
+        flow_kind: &str,
+        scheduled_height: Option<u32>,
+        fee_sats: u64,
+    ) -> String {
+        let ws = self.ensure_wallet_state(session_id);
+        let mut guard = ws.write().expect("wallet lock poisoned");
+        let mut inputs = Vec::new();
+        for v in &mut guard.vtxos {
+            if matches!(
+                v.bucket,
+                MockVtxoBucket::Spendable | MockVtxoBucket::NeedsRefresh
+            ) {
+                v.bucket = MockVtxoBucket::PendingInRound;
+                inputs.push(v.outpoint);
+            }
+        }
+        let round_id = format!("round-{}", guard.tx_counter + 1);
+        guard.tx_counter += 1;
+        guard.pending_rounds.push(MockPendingRound {
+            round_id: round_id.clone(),
+            flow_kind: flow_kind.to_string(),
+            scheduled_height,
+            inputs,
+            fee_sats,
+        });
+        round_id
+    }
+
+    /// Completes all pending refresh rounds for `session_id`, consolidating inputs into ONE
+    /// new vTXO under a brand-new synthetic/HD pubkey and extended expiry height.
+    pub fn complete_pending_refresh_rounds(
+        &self,
+        session_id: &SessionId,
+        new_expiry_height: u32,
+    ) -> Option<(OutPoint, PublicKey)> {
+        let ws = self.ensure_wallet_state(session_id);
+        let mut guard = ws.write().expect("wallet lock poisoned");
+        let rounds = std::mem::take(&mut guard.pending_rounds);
+        if rounds.is_empty() {
+            return None;
+        }
+        let mut last = None;
+        for round in rounds {
+            let mut total_in = 0u64;
+            for v in &mut guard.vtxos {
+                if round.inputs.contains(&v.outpoint) {
+                    total_in = total_in.saturating_add(v.amount_sats);
+                    v.bucket = MockVtxoBucket::Spent;
+                }
+            }
+            let out_sats = total_in.saturating_sub(round.fee_sats);
+            if out_sats > 0 {
+                let new_outpoint = guard.next_outpoint("refresh_out");
+                let new_pubkey = guard.next_pubkey();
+                guard.vtxos.push(MockVtxo {
+                    outpoint: new_outpoint,
+                    amount_sats: out_sats,
+                    expiry_height: new_expiry_height,
+                    exit_depth: 0,
+                    user_pubkey: new_pubkey,
+                    bucket: MockVtxoBucket::Spendable,
+                });
+                last = Some((new_outpoint, new_pubkey));
+            }
+        }
+        last
+    }
+
+    /// Convenience: runs a full Bark-style refresh (consolidate + rotate pubkey) in one step.
+    pub fn simulate_refresh_round(
+        &self,
+        session_id: &SessionId,
+        fee_sats: u64,
+        new_expiry_height: u32,
+    ) -> Option<(OutPoint, PublicKey)> {
+        self.start_pending_refresh_round(session_id, "delegated-pending", None, fee_sats);
+        self.complete_pending_refresh_rounds(session_id, new_expiry_height)
+    }
+
+    pub fn set_fail_next_send(&self, session_id: &SessionId, fail: bool) {
+        let ws = self.ensure_wallet_state(session_id);
+        ws.write().expect("wallet lock poisoned").fail_next_send = fail;
+    }
+
+    pub fn set_offboard_unavailable(&self, session_id: &SessionId, unavailable: bool) {
+        let ws = self.ensure_wallet_state(session_id);
+        ws.write().expect("wallet lock poisoned").offboard_unavailable = unavailable;
+    }
+
+    pub fn set_fail_next_offboard(&self, session_id: &SessionId, fail: bool) {
+        let ws = self.ensure_wallet_state(session_id);
+        ws.write().expect("wallet lock poisoned").fail_next_offboard = fail;
+    }
+
+    pub fn set_unilateral_exit_delay_blocks(&self, session_id: &SessionId, blocks: u32) {
+        let ws = self.ensure_wallet_state(session_id);
+        ws.write()
+            .expect("wallet lock poisoned")
+            .unilateral_exit_delay_blocks = blocks;
+    }
+
+    pub fn swept_txids(&self, session_id: &SessionId) -> Vec<String> {
+        let ws = self.ensure_wallet_state(session_id);
+        let txids = ws.read().expect("wallet lock poisoned").swept_txids.clone();
+        txids
+    }
+
+    pub fn all_swept_txids(&self) -> Vec<String> {
+        let guard = self.state.read().expect("mock lock poisoned");
+        let mut all = Vec::new();
+        for ws in guard.wallets.values() {
+            all.extend(ws.read().expect("wallet lock poisoned").swept_txids.clone());
+        }
+        all
+    }
+
+    pub fn open_wallet_count(&self) -> usize {
+        self.state
+            .read()
+            .expect("mock lock poisoned")
+            .open_wallets
+            .len()
+    }
+
+    /// Injects a completed outgoing arkoor movement directly into the mock wallet (for crash-recovery tests).
+    pub fn inject_completed_arkoor_movement(
+        &self,
+        session_id: &SessionId,
+        destination: &Destination,
+        amount_sats: u64,
+    ) -> WalletMovementSummary {
+        let ws = self.ensure_wallet_state(session_id);
+        let mut guard = ws.write().expect("wallet lock poisoned");
+        // Deduct from spendable vTXOs.
+        let mut remaining = amount_sats;
+        let mut change_sats = 0u64;
+        let mut expiry = 900_000u32;
+        for v in &mut guard.vtxos {
+            if v.bucket == MockVtxoBucket::Spendable && remaining > 0 {
+                v.bucket = MockVtxoBucket::Spent;
+                expiry = v.expiry_height;
+                if v.amount_sats >= remaining {
+                    change_sats = v.amount_sats - remaining;
+                    remaining = 0;
+                } else {
+                    remaining -= v.amount_sats;
+                }
+            }
+        }
+        if change_sats > 0 {
+            let outpoint = guard.next_outpoint("arkoor_change");
+            let pubkey = guard.next_pubkey();
+            guard.vtxos.push(MockVtxo {
+                outpoint,
+                amount_sats: change_sats,
+                expiry_height: expiry,
+                exit_depth: 1,
+                user_pubkey: pubkey,
+                bucket: MockVtxoBucket::Spendable,
+            });
+        }
+        guard.movement_counter += 1;
+        let mid = guard.movement_counter;
+        let txid = guard.next_txid_hex("arkoor");
+        let summary = WalletMovementSummary {
+            movement_id: mid,
+            kind: "arkoor-send".to_string(),
+            status: "successful".to_string(),
+            destination: Some(destination.0.clone()),
+            sent_sats: amount_sats,
+            txid: Some(txid),
         };
-        let mut guard = self.state.write().expect("mock backend lock poisoned");
-        guard
-            .pending_refresh_inputs
-            .insert(outpoint, conflict.clone());
-        conflict
-    }
-
-    pub fn clear_pending_refresh_input(&self, outpoint: OutPoint) {
-        let mut guard = self.state.write().expect("mock backend lock poisoned");
-        guard.pending_refresh_inputs.remove(&outpoint);
-    }
-
-    pub fn pending_refresh_conflicts(&self) -> Vec<RefreshConflict> {
-        let guard = self.state.read().expect("mock backend lock poisoned");
-        let mut out: Vec<_> = guard.pending_refresh_inputs.values().cloned().collect();
-        out.sort_by_key(|c| c.outpoint.to_string());
-        out
+        guard.movements.push(summary.clone());
+        summary
     }
 }
 
-fn mock_pubkey_for_index(index: u32) -> PublicKey {
-    let mut bytes = [0u8; 32];
-    bytes[0] = 0x42;
-    bytes[28..32].copy_from_slice(&index.to_be_bytes());
-    bytes[31] |= 1;
-    let sk = SecretKey::from_slice(&bytes).expect("mock funding key is valid");
-    let secp = Secp256k1::new();
-    PublicKey::from_secret_key(&secp, &sk)
-}
-
-fn ensure_funding_locked(state: &mut MockState, session_id: &SessionId) -> FundingAddress {
-    if let Some(existing) = state.funding_addresses.get(session_id) {
-        return existing.clone();
-    }
-    let key_index = state.next_key_index;
-    state.next_key_index = state.next_key_index.saturating_add(1);
-    let funding = FundingAddress {
-        address: format!("ark1mockfundingaddress{:048}", key_index),
-        key_index,
-        user_pubkey: mock_pubkey_for_index(key_index),
-    };
-    state
-        .funding_addresses
-        .insert(session_id.clone(), funding.clone());
-    funding
-}
-
-fn next_outpoint(state: &mut MockState, tag: &str) -> OutPoint {
-    state.tx_counter += 1;
-    deterministic_outpoint(tag, state.tx_counter, 0)
-}
-
-fn deterministic_txid(tag: &str, nonce: u64) -> Txid {
-    let mut hasher = Sha256::new();
-    hasher.update(b"vtxorun:mock_tx:");
-    hasher.update(tag.as_bytes());
-    hasher.update(nonce.to_be_bytes());
-    let first: [u8; 32] = hasher.finalize().into();
-    Txid::from_raw_hash(sha256d::Hash::hash(&first))
-}
-
-fn deterministic_outpoint(tag: &str, nonce: u64, vout: u32) -> OutPoint {
-    OutPoint {
-        txid: deterministic_txid(tag, nonce),
-        vout,
-    }
+struct MockSessionWallet {
+    global: Arc<RwLock<MockGlobalState>>,
+    wallet: Arc<RwLock<MockSessionWalletState>>,
 }
 
 #[async_trait]
-impl ArkBackend for MockArkBackend {
+impl SessionWallet for MockSessionWallet {
+    async fn funding_address(&self) -> Result<String, BackendError> {
+        let guard = self
+            .wallet
+            .read()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        Ok(guard.funding_address.clone())
+    }
+
+    async fn sync(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn balance(&self) -> Result<WalletBalance, BackendError> {
+        let guard = self
+            .wallet
+            .read()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        Ok(guard.balance())
+    }
+
+    async fn list_vtxos(&self) -> Result<Vec<WalletVtxoSummary>, BackendError> {
+        let guard = self
+            .wallet
+            .read()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        Ok(guard
+            .vtxos
+            .iter()
+            .filter(|v| v.bucket != MockVtxoBucket::Spent)
+            .map(|v| {
+                let (state, needs_refresh) = match v.bucket {
+                    MockVtxoBucket::Spendable => ("SPENDABLE", false),
+                    MockVtxoBucket::NeedsRefresh => ("SPENDABLE", true),
+                    MockVtxoBucket::PendingBoard => ("PENDING_BOARD", false),
+                    MockVtxoBucket::PendingInRound => ("LOCKED", false),
+                    MockVtxoBucket::Exiting { .. } => ("EXITED", false),
+                    MockVtxoBucket::Spent => ("SPENT", false),
+                };
+                WalletVtxoSummary {
+                    outpoint: v.outpoint,
+                    amount_sats: v.amount_sats,
+                    state: state.to_string(),
+                    expiry_height: v.expiry_height,
+                    exit_depth: v.exit_depth,
+                    user_pubkey_hex: v.user_pubkey.to_string(),
+                    needs_refresh,
+                }
+            })
+            .collect())
+    }
+
+    async fn list_pending_rounds(&self) -> Result<Vec<PendingRoundSummary>, BackendError> {
+        let guard = self
+            .wallet
+            .read()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        Ok(guard
+            .pending_rounds
+            .iter()
+            .map(|r| PendingRoundSummary {
+                round_id: r.round_id.clone(),
+                flow_kind: r.flow_kind.clone(),
+                scheduled_height: r.scheduled_height,
+                input_outpoints: r.inputs.clone(),
+                movement_id: None,
+            })
+            .collect())
+    }
+
     async fn chain_tip(&self) -> Result<ChainTip, BackendError> {
         let guard = self
-            .state
+            .global
             .read()
-            .map_err(|_| BackendError::Internal("lock poisoned".into()))?;
+            .map_err(|_| BackendError::Internal("global lock poisoned".into()))?;
         Ok(guard.tip)
     }
 
     async fn estimate_l1_fee_rate(&self) -> Result<u64, BackendError> {
         let guard = self
-            .state
+            .global
             .read()
-            .map_err(|_| BackendError::Internal("lock poisoned".into()))?;
+            .map_err(|_| BackendError::Internal("global lock poisoned".into()))?;
         Ok(guard.l1_fee_rate_sat_vb)
     }
 
-    async fn funding_address(&self) -> Result<String, BackendError> {
-        Ok("ark1mockfundingaddress0000000000000000000000000000000000000000".to_string())
-    }
-
-    async fn allocate_funding_address(
+    async fn send_arkoor(
         &self,
-        session_id: &SessionId,
-    ) -> Result<FundingAddress, BackendError> {
-        Ok(self.allocate_mock_funding_address(session_id.clone()))
-    }
-
-    async fn list_funding_vtxos(
-        &self,
-        _session_id: &SessionId,
-        funding_address: &str,
-        _policy_lock_hex: &str,
-        user_pubkey: &PublicKey,
-    ) -> Result<Vec<DiscoveredVtxo>, BackendError> {
-        let guard = self
-            .state
-            .read()
-            .map_err(|_| BackendError::Internal("lock poisoned".into()))?;
-        Ok(guard
-            .vtxos
-            .values()
-            .filter(|entry| {
-                !entry.spent
-                    && entry.funding_address.as_deref() == Some(funding_address)
-                    && &entry.vtxo.user_pubkey == user_pubkey
-            })
-            .map(|entry| entry.vtxo.clone())
-            .collect())
-    }
-
-    async fn list_wallet_outpoints(&self) -> Result<Option<Vec<OutPoint>>, BackendError> {
-        let guard = self
-            .state
-            .read()
-            .map_err(|_| BackendError::Internal("lock poisoned".into()))?;
-        Ok(Some(
-            guard
-                .vtxos
-                .values()
-                .filter(|entry| !entry.spent)
-                .map(|entry| entry.vtxo.outpoint)
-                .collect(),
-        ))
-    }
-
-    async fn list_pending_refresh_inputs(&self) -> Result<Vec<RefreshConflict>, BackendError> {
-        Ok(self.pending_refresh_conflicts())
-    }
-
-    async fn list_session_vtxos(
-        &self,
-        session_id: &SessionId,
-        policy_lock_hex: &str,
-    ) -> Result<Vec<DiscoveredVtxo>, BackendError> {
-        let guard = self
-            .state
-            .read()
-            .map_err(|_| BackendError::Internal("lock poisoned".into()))?;
-        Ok(guard
-            .vtxos
-            .values()
-            .filter(|entry| {
-                !entry.spent
-                    && entry.owner_session.as_ref() == Some(session_id)
-                    && entry.vtxo.policy_lock_hex == policy_lock_hex
-            })
-            .map(|entry| entry.vtxo.clone())
-            .collect())
-    }
-
-    async fn submit_arkoor_tx(
-        &self,
-        submission: ArkoorSubmission,
-    ) -> Result<ArkoorReceipt, BackendError> {
+        destination: &Destination,
+        amount_sats: u64,
+    ) -> Result<ArkoorSendReceipt, BackendError> {
         let mut guard = self
-            .state
+            .wallet
             .write()
-            .map_err(|_| BackendError::Internal("lock poisoned".into()))?;
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        if guard.fail_next_send {
+            guard.fail_next_send = false;
+            return Err(BackendError::Unavailable(
+                "simulated arkoor backend failure".to_string(),
+            ));
+        }
 
-        let tip_height = guard.tip.height;
-        let (anchor_height, expiry_height, owner_session, funding_address, user_pubkey, exit_depth) = {
-            let entry = guard
-                .vtxos
-                .get_mut(&submission.input_outpoint)
-                .ok_or_else(|| {
-                    BackendError::VtxoNotFound(submission.input_outpoint.to_string())
-                })?;
-
-            if entry.spent {
-                return Err(BackendError::TxRejected(format!(
-                    "vTXO {} already spent",
-                    submission.input_outpoint
-                )));
-            }
-
-            if entry.vtxo.policy_lock_hex != submission.policy_lock_hex {
-                return Err(BackendError::TxRejected(
-                    "input vTXO policy lock mismatch".to_string(),
-                ));
-            }
-
-            let expected_total = submission
-                .requested_sats
-                .saturating_add(submission.fee_sats)
-                .saturating_add(submission.change_sats);
-            if entry.vtxo.amount_sats != expected_total {
-                return Err(BackendError::TxRejected(
-                    "arkoor tx outputs do not match input vTXO value".to_string(),
-                ));
-            }
-
-            entry.spent = true;
-            (
-                tip_height,
-                entry.vtxo.expiry_height,
-                entry.owner_session.clone(),
-                entry.funding_address.clone(),
-                entry.vtxo.user_pubkey,
-                entry.vtxo.exit_depth,
-            )
-        };
-
-        let change_outpoint = if submission.change_sats > 0 {
-            Some(next_outpoint(&mut guard, "arkoor_change"))
-        } else {
-            None
-        };
-        let tx_hash_bytes = Sha256::digest(
-            format!(
-                "arkoor:{}:{}:{}",
-                submission.input_outpoint, submission.tx_digest_hex, guard.tx_counter
-            )
-            .as_bytes(),
-        );
-        let arkoor_txid = bytes_to_hex(&tx_hash_bytes);
-
-        let change_vtxo = if let Some(change_outpoint) = change_outpoint {
-            let discovered = DiscoveredVtxo {
-                outpoint: change_outpoint,
-                amount_sats: submission.change_sats,
-                policy_lock_hex: submission.policy_lock_hex.clone(),
-                anchor_height,
-                expiry_height,
-                exit_depth,
-                user_pubkey,
-            };
-            guard.vtxos.insert(
-                change_outpoint,
-                MockVtxoEntry {
-                    owner_session,
-                    funding_address,
-                    vtxo: discovered.clone(),
-                    spent: false,
-                },
-            );
-            Some(discovered)
-        } else {
-            None
-        };
-
-        Ok(ArkoorReceipt {
-            arkoor_txid,
-            change_vtxo,
-        })
-    }
-
-    async fn broadcast_recovery_sweep(
-        &self,
-        submission: RecoverySweepSubmission,
-    ) -> Result<RecoverySweepReceipt, BackendError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| BackendError::Internal("lock poisoned".into()))?;
-
-        let entry = guard
+        // Native multi-input coin selection (soonest-expiring spendable vTXOs first).
+        let mut candidate_indices: Vec<usize> = guard
             .vtxos
-            .get_mut(&submission.input_outpoint)
-            .ok_or_else(|| BackendError::VtxoNotFound(submission.input_outpoint.to_string()))?;
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.bucket == MockVtxoBucket::Spendable)
+            .map(|(idx, _)| idx)
+            .collect();
+        candidate_indices.sort_by_key(|&idx| (guard.vtxos[idx].expiry_height, guard.vtxos[idx].amount_sats));
 
-        if entry.spent {
+        let mut selected = Vec::new();
+        let mut total_in = 0u64;
+        for idx in candidate_indices {
+            selected.push(idx);
+            total_in = total_in.saturating_add(guard.vtxos[idx].amount_sats);
+            if total_in >= amount_sats {
+                break;
+            }
+        }
+        if total_in < amount_sats {
             return Err(BackendError::TxRejected(format!(
-                "vTXO {} already spent",
-                submission.input_outpoint
+                "insufficient spendable balance: have {total_in} sats, need {amount_sats} sats"
             )));
         }
 
-        entry.spent = true;
-        guard.tx_counter += 1;
-        let sweep_txid = bytes_to_hex(&Sha256::digest(
-            format!(
-                "sweep:{}:{}:{}",
-                submission.input_outpoint, submission.sweep_digest_hex, guard.tx_counter
-            )
-            .as_bytes(),
-        ));
-        guard.swept_txids.push(sweep_txid.clone());
+        let mut max_expiry = 0u32;
+        let mut max_depth = 0u16;
+        for &idx in &selected {
+            guard.vtxos[idx].bucket = MockVtxoBucket::Spent;
+            max_expiry = max_expiry.max(guard.vtxos[idx].expiry_height);
+            max_depth = max_depth.max(guard.vtxos[idx].exit_depth);
+        }
 
-        Ok(RecoverySweepReceipt {
-            sweep_txid,
-            broadcast_height: guard.tip.height,
+        let change_sats = total_in - amount_sats;
+        if change_sats > 0 {
+            let change_outpoint = guard.next_outpoint("arkoor_change");
+            let change_pubkey = guard.next_pubkey();
+            guard.vtxos.push(MockVtxo {
+                outpoint: change_outpoint,
+                amount_sats: change_sats,
+                expiry_height: max_expiry,
+                exit_depth: max_depth.saturating_add(1),
+                user_pubkey: change_pubkey,
+                bucket: MockVtxoBucket::Spendable,
+            });
+        }
+
+        guard.movement_counter += 1;
+        let movement_id = guard.movement_counter;
+        let arkoor_txid = guard.next_txid_hex("arkoor");
+        guard.movements.push(WalletMovementSummary {
+            movement_id,
+            kind: "arkoor-send".to_string(),
+            status: "successful".to_string(),
+            destination: Some(destination.0.clone()),
+            sent_sats: amount_sats,
+            txid: Some(arkoor_txid.clone()),
+        });
+
+        Ok(ArkoorSendReceipt {
+            movement_id: format!("mock:movement:{movement_id}"),
+            arkoor_txid,
+            amount_sats,
+            change_sats,
+            input_count: selected.len(),
         })
+    }
+
+    async fn offboard_all(
+        &self,
+        treasury_address: &str,
+        _auth: &SessionRecoveryAuth,
+    ) -> Result<RecoveryDrainReceipt, BackendError> {
+        let tip = self.chain_tip().await?;
+        let mut guard = self
+            .wallet
+            .write()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        if guard.offboard_unavailable {
+            return Err(BackendError::Unavailable(
+                "simulated ASP unavailable for cooperative offboard".to_string(),
+            ));
+        }
+        if guard.fail_next_offboard {
+            guard.fail_next_offboard = false;
+            return Err(BackendError::Unavailable(
+                "simulated transient offboard failure".to_string(),
+            ));
+        }
+
+        let mut swept = 0u64;
+        for v in &mut guard.vtxos {
+            if matches!(
+                v.bucket,
+                MockVtxoBucket::Spendable | MockVtxoBucket::NeedsRefresh
+            ) {
+                swept = swept.saturating_add(v.amount_sats);
+                v.bucket = MockVtxoBucket::Spent;
+            }
+        }
+        let remaining = guard.balance().total_sats();
+        if swept == 0 {
+            if remaining > 0 {
+                return Ok(RecoveryDrainReceipt {
+                    mode_used: RecoveryMode::CooperativeOffboard,
+                    status: RecoveryStatus::OffboardPending,
+                    sweep_txids: Vec::new(),
+                    swept_amount_sats: 0,
+                    remaining_balance_sats: remaining,
+                    broadcast_height: tip.height,
+                    exit_maturing: false,
+                    movement_id: None,
+                });
+            }
+            return Err(BackendError::TxRejected(
+                "no spendable vTXOs available to offboard".to_string(),
+            ));
+        }
+
+        guard.movement_counter += 1;
+        let movement_id = guard.movement_counter;
+        let txid = guard.next_txid_hex("offboard");
+        guard.swept_txids.push(txid.clone());
+        guard.movements.push(WalletMovementSummary {
+            movement_id,
+            kind: "offboard".to_string(),
+            status: "successful".to_string(),
+            destination: Some(treasury_address.to_string()),
+            sent_sats: swept,
+            txid: Some(txid.clone()),
+        });
+
+        let status = if remaining == 0 {
+            RecoveryStatus::Settled
+        } else {
+            RecoveryStatus::OffboardPending
+        };
+
+        Ok(RecoveryDrainReceipt {
+            mode_used: RecoveryMode::CooperativeOffboard,
+            status,
+            sweep_txids: vec![txid],
+            swept_amount_sats: swept,
+            remaining_balance_sats: remaining,
+            broadcast_height: tip.height,
+            exit_maturing: false,
+            movement_id: Some(format!("mock:movement:{movement_id}")),
+        })
+    }
+
+    async fn progress_unilateral_exit(
+        &self,
+        treasury_address: &str,
+        _fee_rate_sat_vb: Option<u64>,
+        _auth: &SessionRecoveryAuth,
+    ) -> Result<RecoveryDrainReceipt, BackendError> {
+        let tip = self.chain_tip().await?;
+        let mut guard = self
+            .wallet
+            .write()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        let delay = guard.unilateral_exit_delay_blocks;
+
+        // 1. Start exits for any spendable or needs_refresh vTXOs not yet exiting.
+        for v in &mut guard.vtxos {
+            if matches!(
+                v.bucket,
+                MockVtxoBucket::Spendable | MockVtxoBucket::NeedsRefresh
+            ) {
+                v.bucket = MockVtxoBucket::Exiting {
+                    claimable_at_height: tip.height.saturating_add(delay),
+                };
+            }
+        }
+
+        // 2. Claim any exits whose timelock height has been reached.
+        let mut claimed_sats = 0u64;
+        let mut still_maturing = false;
+        for v in &mut guard.vtxos {
+            if let MockVtxoBucket::Exiting {
+                claimable_at_height,
+            } = v.bucket
+            {
+                if tip.height >= claimable_at_height {
+                    claimed_sats = claimed_sats.saturating_add(v.amount_sats);
+                    v.bucket = MockVtxoBucket::Spent;
+                } else {
+                    still_maturing = true;
+                }
+            }
+        }
+
+        let remaining = guard.balance().total_sats();
+        let mut sweep_txids = Vec::new();
+        let mut movement_id_str = None;
+        if claimed_sats > 0 {
+            guard.movement_counter += 1;
+            let movement_id = guard.movement_counter;
+            let txid = guard.next_txid_hex("unilateral_claim");
+            guard.swept_txids.push(txid.clone());
+            guard.movements.push(WalletMovementSummary {
+                movement_id,
+                kind: "unilateral-exit-claim".to_string(),
+                status: "successful".to_string(),
+                destination: Some(treasury_address.to_string()),
+                sent_sats: claimed_sats,
+                txid: Some(txid.clone()),
+            });
+            sweep_txids.push(txid);
+            movement_id_str = Some(format!("mock:movement:{movement_id}"));
+        }
+
+        let (status, exit_maturing) = if remaining == 0 && claimed_sats > 0 {
+            (RecoveryStatus::Settled, false)
+        } else if still_maturing || remaining > 0 {
+            (RecoveryStatus::Exiting, true)
+        } else {
+            return Err(BackendError::TxRejected(
+                "no vTXOs available for unilateral exit".to_string(),
+            ));
+        };
+
+        Ok(RecoveryDrainReceipt {
+            mode_used: RecoveryMode::UnilateralExit,
+            status,
+            sweep_txids,
+            swept_amount_sats: claimed_sats,
+            remaining_balance_sats: remaining,
+            broadcast_height: tip.height,
+            exit_maturing,
+            movement_id: movement_id_str,
+        })
+    }
+
+    async fn last_movement_id(&self) -> Result<Option<u64>, BackendError> {
+        let guard = self
+            .wallet
+            .read()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        Ok(if guard.movement_counter == 0 {
+            None
+        } else {
+            Some(guard.movement_counter)
+        })
+    }
+
+    async fn history_since(
+        &self,
+        after_movement_id: Option<u64>,
+    ) -> Result<Vec<WalletMovementSummary>, BackendError> {
+        let guard = self
+            .wallet
+            .read()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        let threshold = after_movement_id.unwrap_or(0);
+        Ok(guard
+            .movements
+            .iter()
+            .filter(|m| m.movement_id > threshold)
+            .cloned()
+            .collect())
+    }
+}
+
+#[async_trait]
+impl SessionWalletProvider for MockWalletProvider {
+    fn network(&self) -> Network {
+        self.state
+            .read()
+            .expect("mock lock poisoned")
+            .network
+    }
+
+    async fn chain_tip(&self) -> Result<ChainTip, BackendError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| BackendError::Internal("mock lock poisoned".into()))?;
+        Ok(guard.tip)
+    }
+
+    async fn open_wallet(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Arc<dyn SessionWallet>, BackendError> {
+        validate_session_id_for_path(session_id)
+            .map_err(|e| BackendError::TxRejected(e.to_string()))?;
+        let wallet = self.ensure_wallet_state(session_id);
+        {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| BackendError::Internal("mock lock poisoned".into()))?;
+            guard.open_wallets.insert(session_id.clone());
+        }
+        Ok(Arc::new(MockSessionWallet {
+            global: Arc::clone(&self.state),
+            wallet,
+        }))
+    }
+
+    fn wallet_dir(&self, session_id: &SessionId) -> Result<String, BackendError> {
+        validate_session_id_for_path(session_id)
+            .map_err(|e| BackendError::TxRejected(e.to_string()))?;
+        Ok(format!("mock://sessions/{}", session_id.0))
+    }
+
+    async fn close_wallet(&self, session_id: &SessionId) -> Result<(), BackendError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| BackendError::Internal("mock lock poisoned".into()))?;
+        guard.open_wallets.remove(session_id);
+        Ok(())
+    }
+
+    fn is_wallet_open(&self, session_id: &SessionId) -> bool {
+        self.state
+            .read()
+            .expect("mock lock poisoned")
+            .open_wallets
+            .contains(session_id)
     }
 }

@@ -15,14 +15,14 @@ use bitcoin::consensus::encode::serialize;
 use bitcoin::{Address, Amount, Network, Transaction, Txid};
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use vtxorun_core::{
-    ArkBackend, VtxorunError, BarkImportVtxoArgs, DefaultBarkRecoverySweepDriver, Destination,
-    DiscoveredVtxo, InProcessPolicySigner, PolicyAction, PolicyDecision, PolicyLock,
-    SessionFunding, SessionStatus, VtxoStatus,
+    AutoRefreshMode, BarkImportVtxoArgs, Destination, InProcessPolicySigner, PolicyLock,
+    RecoveryMode, RecoveryStatus, SessionStatus, SessionWalletProvider, VtxorunError,
 };
 use vtxorun_server::{
-    AuthorizeSpendCommand, BarkBackendConfig, CreateSessionCommand, SessionManager,
+    AuthorizeSpendCommand, BarkBackendConfig, CreateSessionCommand, RecoverSessionCommand,
+    SessionManager,
 };
-use vtxorun_store::{ReserveOutcome, SessionStore, SqliteStore};
+use vtxorun_store::{SessionStore, SqliteStore};
 
 #[derive(Clone)]
 struct FakeEsploraState {
@@ -35,10 +35,7 @@ async fn genesis_hash(State(state): State<FakeEsploraState>) -> String {
     state.genesis_hash
 }
 
-async fn block_hash(
-    State(state): State<FakeEsploraState>,
-    Path(_height): Path<u32>,
-) -> String {
+async fn block_hash(State(state): State<FakeEsploraState>, Path(_height): Path<u32>) -> String {
     state.genesis_hash
 }
 
@@ -102,10 +99,7 @@ fn temp_data_dir(label: &str) -> std::path::PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!(
-        "vtxorun-{label}-{}-{nonce}",
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("vtxorun-{label}-{}-{nonce}", std::process::id()))
 }
 
 fn regtest_address(secp: &Secp256k1<secp256k1::All>, seed: u8) -> Address {
@@ -115,32 +109,31 @@ fn regtest_address(secp: &Secp256k1<secp256k1::All>, seed: u8) -> Address {
 }
 
 #[tokio::test]
-async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
-    let tip = 850_144;
+async fn per_session_bark_wallets_isolate_sessions_and_drive_unilateral_exit_offline() {
+    // DummyTestVtxoSpec defaults to expiry_height=10_000, so tip=5_000 keeps it unexpired & spendable.
+    let tip = 5_000;
     let (esplora_url, esplora_state, esplora_handle) = start_fake_esplora(tip).await;
 
-    let data_dir = temp_data_dir("bark-store-integration");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    let config_path = data_dir.join("bark.toml");
+    let root_dir = temp_data_dir("bark-v2-integration");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    let config_path = root_dir.join("bark.toml");
     std::fs::write(
         &config_path,
-        format!(
-            "esplora_address = \"{esplora_url}\"\nserver_address = \"http://127.0.0.1:1\"\n"
-        ),
+        format!("esplora_address = \"{esplora_url}\"\nserver_address = \"http://127.0.0.1:1\"\n"),
     )
     .unwrap();
 
     let config = BarkBackendConfig {
-        data_dir: data_dir.clone(),
+        root_dir: root_dir.clone(),
         network: Network::Regtest,
-        seed: [0x55; 64],
+        master_seed: [0x55; 64],
         config_path: Some(config_path),
-        run_daemon: false,
+        auto_refresh_mode: AutoRefreshMode::Delegated,
+        max_open_wallets: 16,
         create_without_server: true,
         skip_recovery: true,
     };
-    let backend = Arc::new(config.open().await.unwrap());
-    assert_eq!(backend.wallet().config().auto_refresh_strategy.to_string(), "disabled");
+    let provider = Arc::new(config.build_provider().unwrap());
 
     let store = Arc::new(SqliteStore::in_memory().unwrap());
     store.migrate().await.unwrap();
@@ -155,33 +148,45 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         &SecretKey::from_slice(&[0x04; 32]).unwrap(),
     );
     let signer = Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk));
-
-    let treasury_addr = regtest_address(&secp, 0x31);
-    let payee_addr = regtest_address(&secp, 0x32);
-    let treasury = Destination(treasury_addr.to_string());
-    let payee = Destination(payee_addr.to_string());
+    let payee = Destination(regtest_address(&secp, 0x32).to_string());
 
     let manager = Arc::new(SessionManager::new(
         store.clone(),
         signer.clone(),
-        backend.clone(),
+        provider.clone(),
     ));
 
-    let tip = backend.chain_tip().await.unwrap();
-    let session = manager
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let make_cmd = || CreateSessionCommand {
+        policy_lock: PolicyLock {
+            agent_pubkey: agent_pk,
+            policy_pubkey: signer.policy_pubkey(),
+            recovery_pubkey: signer.recovery_pubkey(),
+            csv_delay_blocks: 144,
+        },
+        treasury_destination: Destination(String::new()),
+        cap_sats: 15_000,
+        allowlisted_destinations: vec![payee.clone()],
+        expires_at: now + 10_000,
+    };
+
+    let s1 = manager
         .create_session_idempotent_with_treasury(
-            CreateSessionCommand {
-                policy_lock: PolicyLock {
-                    agent_pubkey: agent_pk,
-                    policy_pubkey: signer.policy_pubkey(),
-                    recovery_pubkey: signer.recovery_pubkey(),
-                    csv_delay_blocks: 144,
-                },
-                treasury_destination: Destination(String::new()),
-                cap_sats: 50_000,
-                allowlisted_destinations: vec![payee.clone()],
-                expires_at: tip.unix_time + 10_000,
-            },
+            make_cmd(),
+            None,
+            None,
+            Some(agent_recovery_pk),
+            Some(signer.recovery_pubkey()),
+            Some(144),
+        )
+        .await
+        .unwrap();
+    let s2 = manager
+        .create_session_idempotent_with_treasury(
+            make_cmd(),
             None,
             None,
             Some(agent_recovery_pk),
@@ -191,28 +196,28 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         .await
         .unwrap();
 
-    // The offline test has no reachable Ark server, so seed the persisted funding record
-    // directly from a wallet-derived keypair instead of calling new_address_with_index().
-    let (user_keypair, funding_key_index) = backend
-        .wallet()
-        .derive_store_next_keypair()
-        .await
-        .unwrap();
-    let funding_pubkey = user_keypair.public_key();
-    let funding = store
-        .insert_session_funding(SessionFunding {
-            session_id: session.session_id.clone(),
-            address: format!("tark1offlinefunding{:055}", funding_key_index),
-            key_index: funding_key_index,
-            user_pubkey: funding_pubkey,
-            created_at: tip.unix_time,
-        })
-        .await
-        .unwrap();
+    // Open both isolated per-session Bark wallets; confirm Delegated strategy & distinct keys.
+    let w1 = provider.open_bark_wallet(&s1.session_id).await.unwrap();
+    let w2 = provider.open_bark_wallet(&s2.session_id).await.unwrap();
+    assert_eq!(
+        w1.wallet().config().auto_refresh_strategy.to_string(),
+        "delegated"
+    );
+    assert_ne!(w1.data_dir(), w2.data_dir());
+
+    let (kp1, _) = w1.wallet().derive_store_next_keypair().await.unwrap();
+    let (kp2, _) = w2.wallet().derive_store_next_keypair().await.unwrap();
+    assert_ne!(
+        kp1.public_key(),
+        kp2.public_key(),
+        "HKDF-derived per-session Bark wallets must derive distinct keys"
+    );
+
+    // Import a 20_000 sat vTXO into s1's wallet (above its 15_000 cap -> 5_000 excess).
     let spec = DummyTestVtxoSpec {
         amount: Amount::from_sat(20_000),
         fee: Amount::from_sat(330),
-        user_keypair,
+        user_keypair: kp1,
         ..Default::default()
     };
     let (funding_tx, bark_vtxo) = spec.build();
@@ -221,8 +226,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         txs.insert(funding_tx.compute_txid(), funding_tx.clone());
         txs.insert(bark_vtxo.chain_anchor().txid, funding_tx);
     }
-    backend
-        .wallet()
+    w1.wallet()
         .import_vtxos(
             std::slice::from_ref(&bark_vtxo),
             BarkImportVtxoArgs {
@@ -233,222 +237,78 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
         .await
         .unwrap();
 
-    let bark_vtxo_amount = bark_vtxo.amount().to_sat();
-    let lock_hex = session.policy_lock.canonical_lock_hex();
-    let bark_discovered = DiscoveredVtxo {
-        outpoint: bark_vtxo.point(),
-        amount_sats: bark_vtxo_amount,
-        policy_lock_hex: lock_hex.clone(),
-        anchor_height: 850_000,
-        expiry_height: 900_001,
-        exit_depth: bark_vtxo.exit_depth(),
-        user_pubkey: funding.user_pubkey,
-    };
+    let vtxo_sats = bark_vtxo.amount().to_sat();
+    assert_eq!(vtxo_sats, 19_670);
 
-    // Second store-only vTXO is used to verify store reservation + idempotency bookkeeping
-    // alongside the same Bark-backed session. Bind both transactionally while PENDING_FUNDING.
-    let store_only_outpoint: bitcoin::OutPoint =
-        format!("{}:1", "bb".repeat(32)).parse().unwrap();
-    store
-        .bind_pending_funding_vtxos(
-            &session.session_id,
-            &funding.user_pubkey,
-            &lock_hex,
-            vec![
-                bark_discovered,
-                DiscoveredVtxo {
-                    outpoint: store_only_outpoint,
-                    amount_sats: 5_000,
-                    policy_lock_hex: lock_hex.clone(),
-                    anchor_height: 850_000,
-                    expiry_height: 900_000,
-                    exit_depth: 0,
-                    user_pubkey: funding.user_pubkey,
-                },
-            ],
-            tip.unix_time,
-        )
-        .await
-        .unwrap();
+    // Sync s1 -> activates with pessimistic balance; s2 stays PENDING_FUNDING with 0 balance.
+    let d1 = manager.sync_session(&s1.session_id).await.unwrap();
+    let d2 = manager.sync_session(&s2.session_id).await.unwrap();
+    assert_eq!(d1.session.status, SessionStatus::Active);
+    assert_eq!(d1.balance.spendable_sats, vtxo_sats);
+    assert_eq!(d1.balance.remaining_cap_sats, 15_000);
+    assert_eq!(d1.balance.effective_spendable_sats, 15_000);
+    assert_eq!(d1.balance.excess_above_cap_sats, vtxo_sats - 15_000);
+    assert_eq!(d1.vtxos.len(), 1);
+    assert_eq!(d2.session.status, SessionStatus::PendingFunding);
+    assert_eq!(d2.balance.total_sats, 0);
 
-    // A spend that reaches Bark but is rejected by the wallet must roll back the reservation
-    // and must not poison the idempotency key.
+    // Failed arkoor spend (offline/invalid Ark dest) rolls back reservation & does not poison key.
     let failed_spend = manager
         .authorize_spend(AuthorizeSpendCommand {
-            session_id: session.session_id.clone(),
+            session_id: s1.session_id.clone(),
             idempotency_key: "bark-failed-spend".to_string(),
             destination: payee.clone(),
             amount_sats: 10_000,
-            fee_sats: 0,
-            explicit_outputs: None,
             allow_dust_change: false,
         })
         .await
         .unwrap_err();
-    assert!(matches!(failed_spend, VtxorunError::Backend(_)), "{failed_spend:?}");
+    assert!(matches!(failed_spend, VtxorunError::Backend(_)));
     assert!(store
-        .get_decision_by_idempotency_key(&session.session_id, "bark-failed-spend")
+        .get_decision_by_idempotency_key(&s1.session_id, "bark-failed-spend")
         .await
         .unwrap()
         .is_none());
-    let details = manager.get_session(&session.session_id).await.unwrap();
-    assert_eq!(details.session.spent_sats, 0);
-    assert_eq!(details.session.reserved_sats, 0);
-    assert_eq!(
-        details
-            .vtxos
-            .iter()
-            .filter(|v| v.status == VtxoStatus::Available)
-            .count(),
-        2
-    );
+    let after_fail = manager.get_session(&s1.session_id).await.unwrap();
+    assert_eq!(after_fail.session.spent_sats, 0);
+    assert_eq!(after_fail.session.reserved_sats, 0);
 
-    // Direct store reservation/commit/replay/conflict checks on the same SQLite store.
-    let request_hash = "store-request-hash-1";
-    let reservation = match store
-        .reserve_spend_or_replay(
-            &session.session_id,
-            "store-idem-key",
-            request_hash,
-            4_000,
-            0,
-            tip.height,
-            Vec::new(),
-            tip.unix_time,
-        )
-        .await
-        .unwrap()
-    {
-        ReserveOutcome::Reserved(reservation) => reservation,
-        ReserveOutcome::Replayed(_) => panic!("unexpected replay before commit"),
-    };
-    assert_eq!(reservation.vtxo.outpoint, store_only_outpoint);
-    let approved_decision = PolicyDecision {
-        decision_id: reservation.decision_id.clone(),
-        session_id: session.session_id.clone(),
-        idempotency_key: "store-idem-key".to_string(),
-        action: PolicyAction::ArkoorSpend,
-        outcome: vtxorun_core::DecisionOutcome::Approved,
-        requested_sats: 4_000,
-        fee_sats: 0,
-        destination: Some(payee.clone()),
-        vtxo_id: Some(reservation.vtxo.vtxo_id.clone()),
-        request_hash: request_hash.to_string(),
-        rejection_reason: None,
-        decision_payload_json: Some("{}".to_string()),
-        created_at: tip.unix_time,
-    };
-    store
-        .commit_spend_decision(
-            &session.session_id,
-            &reservation.vtxo.vtxo_id,
-            4_000,
-            "store-spent-txid",
-            None,
-            approved_decision,
-            tip.unix_time,
-        )
+    // Close s1 and run session-level recovery (AUTO falls back to UNILATERAL_EXIT offline).
+    let closing = manager.close_session(&s1.session_id).await.unwrap();
+    assert_eq!(closing.status, SessionStatus::Closing);
+
+    let rec = manager
+        .recover_session(RecoverSessionCommand {
+            session_id: s1.session_id.clone(),
+            mode: RecoveryMode::Auto,
+            fee_rate_sat_vb: Some(2),
+            idempotency_key: "bark-session-recover".to_string(),
+        })
         .await
         .unwrap();
+    assert_eq!(rec.mode_used, RecoveryMode::UnilateralExit);
+    assert_eq!(rec.status, RecoveryStatus::Exiting);
+    assert!(rec.exit_maturing);
 
-    match store
-        .reserve_spend_or_replay(
-            &session.session_id,
-            "store-idem-key",
-            request_hash,
-            4_000,
-            0,
-            tip.height,
-            Vec::new(),
-            tip.unix_time + 1,
-        )
-        .await
-        .unwrap()
-    {
-        ReserveOutcome::Replayed(decision) => {
-            assert_eq!(decision.decision_id, reservation.decision_id);
-            assert_eq!(decision.requested_sats, 4_000);
-        }
-        ReserveOutcome::Reserved(_) => panic!("expected cached idempotent replay"),
-    }
-    let conflict = store
-        .reserve_spend_or_replay(
-            &session.session_id,
-            "store-idem-key",
-            "different-request-hash",
-            4_000,
-            0,
-            tip.height,
-            Vec::new(),
-            tip.unix_time + 1,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(conflict, VtxorunError::IdempotencyConflict(_)));
-    let details = manager.get_session(&session.session_id).await.unwrap();
-    assert_eq!(details.session.spent_sats, 4_000);
-    assert_eq!(details.session.reserved_sats, 0);
-
-    // Move the session to CLOSING, then exercise the real BarkBackend +
-    // DefaultBarkRecoverySweepDriver path. The exit cannot become claimable offline, so the
-    // store must remain uncommitted (vTXO still AVAILABLE, session still CLOSING, no decision).
-    let closed_or_closing = manager.close_session(&session.session_id).await.unwrap();
-    assert_eq!(closed_or_closing.status, SessionStatus::Closing);
-
-    let bark_record = details
-        .vtxos
-        .iter()
-        .find(|v| v.outpoint == bark_vtxo.point())
-        .unwrap()
-        .clone();
-    let sweep_err = manager
-        .recover_expired_vtxo(
-            &session.session_id,
-            &bark_record.vtxo_id,
-            treasury,
-            500,
-            "bark-sweep-key".to_string(),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(sweep_err, VtxorunError::Backend(_)),
-        "unexpected recovery error: {sweep_err:?}"
-    );
-
+    // Verify Bark's real unilateral exit state machine started tracking the vTXO.
     let ark_vtxo_id: ArkVtxoId = bark_vtxo.point().into();
-    assert!(
-        backend
-            .wallet()
-            .exit_mgr()
-            .get_exit_status(ark_vtxo_id, false, false)
-            .await
-            .unwrap()
-            .is_some(),
-        "default driver should have started a Bark unilateral exit; sweep error was: {sweep_err:?}"
-    );
-
-    let after_sweep = manager.get_session(&session.session_id).await.unwrap();
-    assert_eq!(after_sweep.session.status, SessionStatus::Closing);
-    let bark_after = after_sweep
-        .vtxos
-        .iter()
-        .find(|v| v.vtxo_id == bark_record.vtxo_id)
-        .unwrap();
-    assert_eq!(bark_after.status, VtxoStatus::Sweeping);
-    assert_eq!(after_sweep.recovery_status, "SWEEPING");
-    assert!(after_sweep.exit_maturing);
-    assert!(store
-        .get_decision_by_idempotency_key(&session.session_id, "bark-sweep-key")
+    assert!(w1
+        .wallet()
+        .exit_mgr()
+        .get_exit_status(ark_vtxo_id, false, false)
         .await
         .unwrap()
-        .is_none());
+        .is_some());
 
-    // Keep the type referenced so the test fails if the server drops the default driver export.
-    let _default_driver = DefaultBarkRecoverySweepDriver::new();
+    // Closing empty s2 unloads its Bark wallet from the pool automatically.
+    let s2_closed = manager.close_session(&s2.session_id).await.unwrap();
+    assert_eq!(s2_closed.status, SessionStatus::Closed);
+    assert!(!provider.is_wallet_open(&s2.session_id));
 
+    drop(w1);
+    drop(w2);
     drop(manager);
-    drop(backend);
+    drop(provider);
     esplora_handle.abort();
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&root_dir);
 }

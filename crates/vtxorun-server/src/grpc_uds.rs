@@ -7,13 +7,14 @@ use std::sync::Arc;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use vtxorun_core::{
-    compute_recovery_intent_digest, compute_spend_intent_digest, ArkOutputLock, ArkOutputSpec,
-    VtxorunError, Destination, PolicyError, PolicyLock, Session, SessionId, VtxoId, VtxoRecord,
+    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, PendingRoundSummary,
+    PolicyError, PolicyLock, RecoveryMode, Session, SessionBalance, SessionId, VtxorunError,
+    WalletVtxoSummary,
 };
 
 use crate::manager::{
-    AuthorizeSpendCommand, CreateSessionCommand, PolicyCoSignArtifact, RecoverySweepAuthorization,
-    SessionDetails, SessionManager, SpendAuthorization,
+    AuthorizeSpendCommand, CreateSessionCommand, PolicyCoSignArtifact, RecoverSessionCommand,
+    RecoverySweepAuthorization, SessionDetails, SessionManager, SpendAuthorization,
 };
 use crate::{
     parse_compressed_pubkey_hex, verify_agent_spend_signature, verify_recovery_intent_signature,
@@ -49,10 +50,7 @@ impl UdsServer {
             if !metadata.file_type().is_socket() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!(
-                        "refusing to remove non-socket path {}",
-                        path.display()
-                    ),
+                    format!("refusing to remove non-socket path {}", path.display()),
                 ));
             }
             match std::os::unix::net::UnixStream::connect(&path) {
@@ -131,12 +129,8 @@ fn vtxorun_status(err: VtxorunError) -> Status {
         VtxorunError::SessionNotFound(message) => Status::not_found(message),
         VtxorunError::InvalidRequest(message) => Status::invalid_argument(message),
         VtxorunError::IdempotencyConflict(message) => Status::aborted(message),
-        VtxorunError::NoSpendableVtxo(amount) => {
-            Status::aborted(format!("no available vTXO can cover {amount} sats"))
-        }
-        VtxorunError::PendingRefreshConflict { .. } => {
-            Status::aborted(err.to_string())
-        }
+        VtxorunError::InsufficientSpendableBalance { .. } => Status::aborted(err.to_string()),
+        VtxorunError::InflightConflict(message) => Status::aborted(message),
         VtxorunError::Policy(PolicyError::SigningFailed(message)) => Status::internal(message),
         VtxorunError::Policy(err) => Status::permission_denied(err.to_string()),
         VtxorunError::State(err) => Status::aborted(err.to_string()),
@@ -183,52 +177,58 @@ fn session_message(session: Session) -> proto::SessionMessage {
     }
 }
 
-fn vtxo_message(vtxo: VtxoRecord) -> proto::VtxoMessage {
-    proto::VtxoMessage {
-        vtxo_id: vtxo.vtxo_id.0,
-        session_id: vtxo.session_id.0,
-        outpoint: vtxo.outpoint.to_string(),
-        amount_sats: vtxo.amount_sats,
-        status: vtxo.status.as_str().to_string(),
-        policy_lock_hex: vtxo.policy_lock_hex,
-        anchor_height: vtxo.anchor_height,
-        expiry_height: vtxo.expiry_height,
-        exit_depth: vtxo.exit_depth.into(),
-        reserved_by_decision_id: vtxo.reserved_by_decision_id.map(|id| id.0),
-        spent_by_txid: vtxo.spent_by_txid,
-        created_at: vtxo.created_at,
-        updated_at: vtxo.updated_at,
+fn balance_message(bal: SessionBalance) -> proto::SessionBalanceMessage {
+    proto::SessionBalanceMessage {
+        spendable_sats: bal.spendable_sats,
+        needs_refresh_sats: bal.needs_refresh_sats,
+        pending_sats: bal.pending_sats,
+        total_sats: bal.total_sats,
+        remaining_cap_sats: bal.remaining_cap_sats,
+        effective_spendable_sats: bal.effective_spendable_sats,
+        excess_above_cap_sats: bal.excess_above_cap_sats,
     }
 }
 
-fn unassigned_funding_message(late: vtxorun_core::UnassignedFunding) -> proto::UnassignedFundingMessage {
-    proto::UnassignedFundingMessage {
-        outpoint: late.outpoint.to_string(),
-        session_id: late.session_id.0,
-        address: late.address,
-        user_pubkey_hex: late.user_pubkey.to_string(),
-        amount_sats: late.amount_sats,
-        anchor_height: late.anchor_height,
-        expiry_height: late.expiry_height,
-        exit_depth: late.exit_depth.into(),
-        reason: late.reason,
-        discovered_at: late.discovered_at,
+fn wallet_vtxo_message(vtxo: WalletVtxoSummary) -> proto::WalletVtxoMessage {
+    proto::WalletVtxoMessage {
+        outpoint: vtxo.outpoint.to_string(),
+        amount_sats: vtxo.amount_sats,
+        state: vtxo.state,
+        expiry_height: vtxo.expiry_height,
+        exit_depth: vtxo.exit_depth.into(),
+        user_pubkey_hex: vtxo.user_pubkey_hex,
+        needs_refresh: vtxo.needs_refresh,
+    }
+}
+
+fn pending_round_message(round: PendingRoundSummary) -> proto::PendingRoundMessage {
+    proto::PendingRoundMessage {
+        round_id: round.round_id,
+        flow_kind: round.flow_kind,
+        scheduled_height: round.scheduled_height,
+        input_outpoints: round
+            .input_outpoints
+            .into_iter()
+            .map(|op| op.to_string())
+            .collect(),
+        movement_id: round.movement_id,
     }
 }
 
 fn session_details_message(details: SessionDetails) -> proto::SessionDetailsMessage {
     proto::SessionDetailsMessage {
         session: Some(session_message(details.session)),
-        vtxos: details.vtxos.into_iter().map(vtxo_message).collect(),
-        recovery_status: details.recovery_status,
+        balance: Some(balance_message(details.balance)),
+        vtxos: details.vtxos.into_iter().map(wallet_vtxo_message).collect(),
+        pending_rounds: details
+            .pending_rounds
+            .into_iter()
+            .map(pending_round_message)
+            .collect(),
+        recovery_status: details.recovery_status.as_str().to_string(),
         sweep_txid: details.sweep_txid,
         exit_maturing: details.exit_maturing,
         funding_address: details.funding_address.unwrap_or_default(),
-        late_vtxos: details
-            .late_vtxos
-            .into_iter()
-            .map(unassigned_funding_message)
-            .collect(),
     }
 }
 
@@ -248,12 +248,11 @@ fn spend_response(auth: SpendAuthorization) -> proto::SpendResponse {
         decision_id: auth.decision_id.0,
         session_id: auth.session_id.0,
         idempotency_key: auth.idempotency_key,
-        input_vtxo_id: auth.input_vtxo_id.0,
+        movement_id: auth.movement_id,
         arkoor_txid: auth.arkoor_txid,
         requested_sats: auth.requested_sats,
-        fee_sats: auth.fee_sats,
         change_sats: auth.change_sats,
-        change_vtxo_id: auth.change_vtxo_id.map(|id| id.0),
+        input_count: auth.input_count as u32,
         policy_signature_hex: auth.policy_signature_hex,
         replayed: auth.replayed,
         spend_intent_digest_hex: auth.spend_intent_digest_hex,
@@ -269,48 +268,16 @@ fn recovery_response(auth: RecoverySweepAuthorization) -> proto::RecoveryRespons
     proto::RecoveryResponse {
         decision_id: auth.decision_id.0,
         session_id: auth.session_id.0,
-        vtxo_id: auth.vtxo_id.0,
+        mode_used: auth.mode_used.as_str().to_string(),
+        sweep_txids: auth.sweep_txids,
         sweep_txid: auth.sweep_txid,
-        sweep_amount_sats: auth.sweep_amount_sats,
+        swept_amount_sats: auth.swept_amount_sats,
+        remaining_balance_sats: auth.remaining_balance_sats,
         recovery_signature_hex: auth.recovery_signature_hex,
         replayed: auth.replayed,
-        status: auth.status,
+        status: auth.status.as_str().to_string(),
         exit_maturing: auth.exit_maturing,
     }
-}
-
-fn convert_ark_outputs(
-    outputs: Vec<proto::ArkOutputSpecMessage>,
-) -> Result<Vec<ArkOutputSpec>, Status> {
-    outputs
-        .into_iter()
-        .map(|output| {
-            let lock_type = proto::ArkOutputLockType::try_from(output.lock_type).map_err(|_| {
-                Status::invalid_argument("invalid ArkOutputSpec lock_type".to_string())
-            })?;
-            let lock = match lock_type {
-                proto::ArkOutputLockType::ArkOutputLockUnspecified => {
-                    return Err(Status::invalid_argument(
-                        "ArkOutputSpec lock_type must be specified".to_string(),
-                    ));
-                }
-                proto::ArkOutputLockType::ArkOutputLockSessionPolicy => {
-                    ArkOutputLock::SessionPolicy {
-                        policy_lock_hex: output.policy_lock_hex,
-                    }
-                }
-                proto::ArkOutputLockType::ArkOutputLockExternalDestination => {
-                    ArkOutputLock::ExternalDestination {
-                        destination: Destination(output.destination),
-                    }
-                }
-            };
-            Ok(ArkOutputSpec {
-                amount_sats: output.amount_sats,
-                lock,
-            })
-        })
-        .collect()
 }
 
 #[tonic::async_trait]
@@ -320,9 +287,8 @@ impl ControlPlane for ControlPlaneService {
         request: Request<proto::CreateSessionRequest>,
     ) -> Result<Response<proto::SessionMessage>, Status> {
         let req = request.into_inner();
-        let agent_pubkey =
-            parse_compressed_pubkey_hex("agent_pubkey_hex", &req.agent_pubkey_hex)
-                .map_err(vtxorun_status)?;
+        let agent_pubkey = parse_compressed_pubkey_hex("agent_pubkey_hex", &req.agent_pubkey_hex)
+            .map_err(vtxorun_status)?;
         let agent_recovery_pubkey = if req.agent_recovery_pubkey_hex.trim().is_empty() {
             None
         } else {
@@ -410,6 +376,32 @@ impl ControlPlane for ControlPlaneService {
         Ok(Response::new(session_details_message(details)))
     }
 
+    async fn sync_session(
+        &self,
+        request: Request<proto::SyncSessionRequest>,
+    ) -> Result<Response<proto::SessionDetailsMessage>, Status> {
+        let req = request.into_inner();
+        let details = self
+            .manager
+            .sync_session(&SessionId(req.session_id))
+            .await
+            .map_err(vtxorun_status)?;
+        Ok(Response::new(session_details_message(details)))
+    }
+
+    async fn close_session(
+        &self,
+        request: Request<proto::CloseSessionRequest>,
+    ) -> Result<Response<proto::SessionMessage>, Status> {
+        let req = request.into_inner();
+        let session = self
+            .manager
+            .close_session(&SessionId(req.session_id))
+            .await
+            .map_err(vtxorun_status)?;
+        Ok(Response::new(session_message(session)))
+    }
+
     async fn spend(
         &self,
         request: Request<proto::SpendRequest>,
@@ -423,18 +415,11 @@ impl ControlPlane for ControlPlaneService {
             .map_err(vtxorun_status)?
             .session;
         let destination = Destination(req.destination);
-        let explicit_outputs = if req.explicit_outputs.is_empty() {
-            None
-        } else {
-            Some(convert_ark_outputs(req.explicit_outputs)?)
-        };
         let digest = compute_spend_intent_digest(
             &session_id,
             &destination,
             req.amount_sats,
-            req.fee_sats,
             &req.idempotency_key,
-            explicit_outputs.as_deref(),
             req.allow_dust_change,
         );
         verify_agent_spend_signature(
@@ -451,8 +436,6 @@ impl ControlPlane for ControlPlaneService {
                 idempotency_key: req.idempotency_key,
                 destination,
                 amount_sats: req.amount_sats,
-                fee_sats: req.fee_sats,
-                explicit_outputs,
                 allow_dust_change: req.allow_dust_change,
             })
             .await
@@ -466,6 +449,8 @@ impl ControlPlane for ControlPlaneService {
     ) -> Result<Response<proto::RecoveryResponse>, Status> {
         let req = request.into_inner();
         let session_id = SessionId(req.session_id);
+        let mode = RecoveryMode::from_str(&req.mode)
+            .map_err(|e| Status::invalid_argument(format!("invalid recovery mode: {e}")))?;
         let session = self
             .manager
             .get_session(&session_id)
@@ -473,12 +458,11 @@ impl ControlPlane for ControlPlaneService {
             .map_err(vtxorun_status)?
             .session;
         let destination = Destination(session.treasury_address.clone());
-        let vtxo_id = VtxoId(req.vtxo_id);
         let digest = compute_recovery_intent_digest(
             &session_id,
-            &vtxo_id,
             &destination,
-            req.fee_sats,
+            mode,
+            req.fee_rate_sat_vb,
             &req.idempotency_key,
         );
         if let Err(err) = verify_recovery_intent_signature(
@@ -504,12 +488,12 @@ impl ControlPlane for ControlPlaneService {
 
         let auth = self
             .manager
-            .recover_expired_vtxo_bound(
-                &session_id,
-                &vtxo_id,
-                req.fee_sats,
-                req.idempotency_key,
-            )
+            .recover_session(RecoverSessionCommand {
+                session_id,
+                mode,
+                fee_rate_sat_vb: req.fee_rate_sat_vb,
+                idempotency_key: req.idempotency_key,
+            })
             .await
             .map_err(vtxorun_status)?;
         Ok(Response::new(recovery_response(auth)))

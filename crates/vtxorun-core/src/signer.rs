@@ -6,36 +6,18 @@ use sha2::{Digest, Sha256};
 
 use crate::error::PolicyError;
 use crate::types::{
-    bytes_to_hex, Destination, ExitFloorPolicy, RoundId, Session, SessionId, VtxoId, VtxoRecord,
+    bytes_to_hex, Destination, ExitFloorPolicy, RecoveryMode, RoundId, Session, SessionId,
+    VtxoRecord,
 };
-
-/// Locking policy for an Ark out-of-round (arkoor) transaction output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ArkOutputLock {
-    /// Locked back to the session's `2-of-2 (Agent_PubKey + Policy_PubKey) + CSV recovery` policy.
-    SessionPolicy { policy_lock_hex: String },
-    /// Payment output locked to an external payee destination.
-    ExternalDestination { destination: Destination },
-}
-
-/// Explicit output specification inspected by [`PolicySigner::sign_arkoor_spend`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArkOutputSpec {
-    pub amount_sats: u64,
-    pub lock: ArkOutputLock,
-}
 
 /// Request payload sent across the signing boundary for an arkoor spend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignArkoorSpendRequest {
     pub session: Session,
-    pub vtxo: VtxoRecord,
     pub idempotency_key: String,
     pub destination: Destination,
     pub requested_sats: u64,
-    pub fee_sats: u64,
-    pub outputs: Vec<ArkOutputSpec>,
+    pub available_spendable_sats: u64,
     pub exit_floor_policy: ExitFloorPolicy,
     pub l1_fee_rate_sat_vb: u64,
     pub current_time: i64,
@@ -48,7 +30,7 @@ pub struct SignArkoorSpendRequest {
 pub struct ArkoorSpendSignature {
     pub tx_digest_hex: String,
     pub policy_signature_hex: String,
-    pub change_output_sats: u64,
+    pub remaining_spendable_sats: u64,
     pub exit_floor_sats: u64,
 }
 
@@ -120,21 +102,32 @@ pub struct ForfeitSignature {
     pub policy_signature_hex: String,
 }
 
-/// Canonical digest signed by the recovery key for a policy-approved recovery sweep.
-pub fn compute_recovery_sweep_digest(
+/// Canonical digest signed by the server recovery key for a policy-approved session recovery drain.
+pub fn compute_session_recovery_sweep_digest(
     session_id: &SessionId,
-    input_outpoint: &OutPoint,
     destination: &Destination,
-    sweep_amount_sats: u64,
-    fee_sats: u64,
+    mode: RecoveryMode,
+    fee_rate_sat_vb: Option<u64>,
+    idempotency_key: &str,
 ) -> [u8; 32] {
+    fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
     let mut hasher = Sha256::new();
-    hasher.update(b"vtxorun:recovery_sweep:v1");
-    hasher.update(session_id.0.as_bytes());
-    hasher.update(input_outpoint.to_string().as_bytes());
-    hasher.update(destination.0.as_bytes());
-    hasher.update(sweep_amount_sats.to_be_bytes());
-    hasher.update(fee_sats.to_be_bytes());
+    hasher.update(b"vtxorun:session_recovery_sweep:v2:");
+    hash_bytes(&mut hasher, session_id.0.as_bytes());
+    hash_bytes(&mut hasher, destination.0.as_bytes());
+    hash_bytes(&mut hasher, mode.as_str().as_bytes());
+    match fee_rate_sat_vb {
+        Some(rate) => {
+            hasher.update([1u8]);
+            hasher.update(rate.to_be_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    hash_bytes(&mut hasher, idempotency_key.as_bytes());
     hasher.finalize().into()
 }
 
@@ -143,9 +136,7 @@ pub fn compute_spend_intent_digest(
     session_id: &SessionId,
     destination: &Destination,
     amount_sats: u64,
-    fee_sats: u64,
     idempotency_key: &str,
-    explicit_outputs: Option<&[ArkOutputSpec]>,
     allow_dust_change: bool,
 ) -> [u8; 32] {
     fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
@@ -154,33 +145,12 @@ pub fn compute_spend_intent_digest(
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"vtxorun:spend_intent:v1:");
+    hasher.update(b"vtxorun:spend_intent:v2:");
     hash_bytes(&mut hasher, session_id.0.as_bytes());
     hash_bytes(&mut hasher, destination.0.as_bytes());
     hasher.update(amount_sats.to_be_bytes());
-    hasher.update(fee_sats.to_be_bytes());
     hasher.update([u8::from(allow_dust_change)]);
     hash_bytes(&mut hasher, idempotency_key.as_bytes());
-    match explicit_outputs {
-        None => hasher.update([0u8]),
-        Some(outputs) => {
-            hasher.update([1u8]);
-            hasher.update((outputs.len() as u64).to_be_bytes());
-            for output in outputs {
-                hasher.update(output.amount_sats.to_be_bytes());
-                match &output.lock {
-                    ArkOutputLock::SessionPolicy { policy_lock_hex } => {
-                        hasher.update([0u8]);
-                        hash_bytes(&mut hasher, policy_lock_hex.as_bytes());
-                    }
-                    ArkOutputLock::ExternalDestination { destination } => {
-                        hasher.update([1u8]);
-                        hash_bytes(&mut hasher, destination.0.as_bytes());
-                    }
-                }
-            }
-        }
-    }
     hasher.finalize().into()
 }
 
@@ -189,28 +159,24 @@ pub fn compute_spend_intent_digest_hex(
     session_id: &SessionId,
     destination: &Destination,
     amount_sats: u64,
-    fee_sats: u64,
     idempotency_key: &str,
-    explicit_outputs: Option<&[ArkOutputSpec]>,
     allow_dust_change: bool,
 ) -> String {
     bytes_to_hex(&compute_spend_intent_digest(
         session_id,
         destination,
         amount_sats,
-        fee_sats,
         idempotency_key,
-        explicit_outputs,
         allow_dust_change,
     ))
 }
 
-/// Canonical, domain-separated recovery intent digest signed by the session's recovery key.
+/// Canonical, domain-separated session-level recovery intent digest signed by the agent recovery key.
 pub fn compute_recovery_intent_digest(
     session_id: &SessionId,
-    vtxo_id: &VtxoId,
     destination: &Destination,
-    fee_sats: u64,
+    mode: RecoveryMode,
+    fee_rate_sat_vb: Option<u64>,
     idempotency_key: &str,
 ) -> [u8; 32] {
     fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
@@ -219,11 +185,17 @@ pub fn compute_recovery_intent_digest(
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"vtxorun:recovery_intent:v1:");
+    hasher.update(b"vtxorun:recovery_intent:v2:");
     hash_bytes(&mut hasher, session_id.0.as_bytes());
-    hash_bytes(&mut hasher, vtxo_id.0.as_bytes());
     hash_bytes(&mut hasher, destination.0.as_bytes());
-    hasher.update(fee_sats.to_be_bytes());
+    hash_bytes(&mut hasher, mode.as_str().as_bytes());
+    match fee_rate_sat_vb {
+        Some(rate) => {
+            hasher.update([1u8]);
+            hasher.update(rate.to_be_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
     hash_bytes(&mut hasher, idempotency_key.as_bytes());
     hasher.finalize().into()
 }
@@ -231,41 +203,42 @@ pub fn compute_recovery_intent_digest(
 /// Hex-encoded canonical recovery intent digest.
 pub fn compute_recovery_intent_digest_hex(
     session_id: &SessionId,
-    vtxo_id: &VtxoId,
     destination: &Destination,
-    fee_sats: u64,
+    mode: RecoveryMode,
+    fee_rate_sat_vb: Option<u64>,
     idempotency_key: &str,
 ) -> String {
     bytes_to_hex(&compute_recovery_intent_digest(
         session_id,
-        vtxo_id,
         destination,
-        fee_sats,
+        mode,
+        fee_rate_sat_vb,
         idempotency_key,
     ))
 }
 
-/// Request payload for signing a CSV-locked recovery sweep back to the master treasury.
+/// Request payload for authorizing a session-level recovery drain back to the derived treasury.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignRecoverySweepRequest {
+pub struct SignSessionRecoveryRequest {
     pub session: Session,
-    pub vtxo: VtxoRecord,
     pub sweep_destination: Destination,
-    pub sweep_fee_sats: u64,
+    pub mode: RecoveryMode,
+    pub fee_rate_sat_vb: Option<u64>,
+    pub total_balance_sats: u64,
+    pub idempotency_key: String,
     pub current_block_height: u32,
     pub current_time: i64,
 }
 
-/// Policy signer response for an approved recovery sweep.
+/// Policy signer response for an approved session recovery drain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoverySweepSignature {
+pub struct SessionRecoverySignature {
     pub sweep_digest_hex: String,
     pub recovery_signature_hex: String,
-    pub sweep_amount_sats: u64,
 }
 
 /// Cryptographic and policy-enforcement boundary isolating key material and rule checks
-/// from the control plane (`InProcessPolicySigner` in M1; enclave/gRPC daemon in M2).
+/// from the control plane (`InProcessPolicySigner` locally; enclave/gRPC daemon in prod).
 #[async_trait]
 pub trait PolicySigner: Send + Sync {
     /// Returns the active policy public key when the signer exposes one.
@@ -278,8 +251,8 @@ pub trait PolicySigner: Send + Sync {
         None
     }
 
-    /// Validates destination allowlist, cumulative session cap, TTL, dynamic L1 exit-floor,
-    /// and change output `2-of-2 + CSV` policy lock before signing an arkoor spend.
+    /// Validates destination allowlist, cumulative session cap, TTL, spendable balance,
+    /// and dynamic L1 exit-floor before signing an arkoor spend authorization.
     async fn sign_arkoor_spend(
         &self,
         req: &SignArkoorSpendRequest,
@@ -298,10 +271,9 @@ pub trait PolicySigner: Send + Sync {
         req: &SignForfeitTxRequest,
     ) -> Result<ForfeitSignature, PolicyError>;
 
-    /// Signs a recovery sweep back to the master treasury once the relative CSV timelock
-    /// condition is satisfied.
-    async fn sign_recovery_sweep(
+    /// Authorizes a session-level recovery drain strictly to the session's derived treasury.
+    async fn sign_session_recovery(
         &self,
-        req: &SignRecoverySweepRequest,
-    ) -> Result<RecoverySweepSignature, PolicyError>;
+        req: &SignSessionRecoveryRequest,
+    ) -> Result<SessionRecoverySignature, PolicyError>;
 }

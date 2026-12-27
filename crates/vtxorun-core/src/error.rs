@@ -22,8 +22,11 @@ pub enum PolicyError {
         cap_sats: u64,
     },
 
-    #[error("insufficient vTXO balance: vtxo has {vtxo_sats} sats, required {required_sats} sats")]
-    InsufficientVtxoValue { vtxo_sats: u64, required_sats: u64 },
+    #[error("insufficient spendable balance: available {available_sats} sats, required {required_sats} sats")]
+    InsufficientBalance {
+        available_sats: u64,
+        required_sats: u64,
+    },
 
     #[error("output amount {amount_sats} sats is below dynamic L1 exit floor {exit_floor_sats} sats")]
     BelowExitFloor {
@@ -75,7 +78,7 @@ pub enum StateTransitionError {
     UnknownState(String),
 }
 
-/// Errors returned by an [`crate::ArkBackend`] implementation.
+/// Errors returned by a [`crate::SessionWallet`] or [`crate::SessionWalletProvider`].
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum BackendError {
     #[error("backend unavailable: {0}")]
@@ -106,20 +109,17 @@ pub enum VtxorunError {
     #[error("session not found: {0}")]
     SessionNotFound(String),
 
-    #[error("no available vTXO can cover {0} sats")]
-    NoSpendableVtxo(u64),
-
-    #[error("vtxo {outpoint} is locked in a pending refresh round (round={round_id:?}, movement={movement_id:?}, state={state:?}, reason={reason})")]
-    PendingRefreshConflict {
-        outpoint: String,
-        round_id: Option<String>,
-        movement_id: Option<String>,
-        state: Option<String>,
-        reason: String,
+    #[error("insufficient spendable balance: available {available_sats} sats, required {required_sats} sats")]
+    InsufficientSpendableBalance {
+        available_sats: u64,
+        required_sats: u64,
     },
 
     #[error("idempotency key '{0}' already used with a different request payload")]
     IdempotencyConflict(String),
+
+    #[error("in-flight operation conflict: {0}")]
+    InflightConflict(String),
 
     #[error("storage error: {0}")]
     Storage(String),

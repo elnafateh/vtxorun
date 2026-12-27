@@ -1,10 +1,15 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use bitcoin::{Network, OutPoint};
+use bitcoin::Network;
 use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::error::BackendError;
-use crate::types::{Destination, RefreshConflict, SessionId};
+use crate::types::{
+    Destination, PendingRoundSummary, RecoveryMode, RecoveryStatus, SessionId, WalletBalance,
+    WalletVtxoSummary,
+};
 
 /// Current L1 chain tip observed by the Ark backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,149 +18,140 @@ pub struct ChainTip {
     pub unix_time: i64,
 }
 
-/// Funding address allocated by the backend for a session.
+/// Receipt returned after a session wallet executes an arkoor send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FundingAddress {
-    pub address: String,
-    pub key_index: u32,
-    pub user_pubkey: PublicKey,
-}
-
-/// vTXO discovered or created on the Ark backend.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveredVtxo {
-    pub outpoint: OutPoint,
-    pub amount_sats: u64,
-    pub policy_lock_hex: String,
-    pub anchor_height: u32,
-    pub expiry_height: u32,
-    pub exit_depth: u16,
-    pub user_pubkey: PublicKey,
-}
-
-/// Submission of a policy-signed arkoor spend to the Ark backend.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArkoorSubmission {
-    pub session_id: SessionId,
-    pub input_outpoint: OutPoint,
-    pub destination: Destination,
-    pub requested_sats: u64,
-    pub fee_sats: u64,
-    pub change_sats: u64,
-    pub policy_lock_hex: String,
-    pub tx_digest_hex: String,
-    pub policy_signature_hex: String,
-}
-
-/// Receipt returned after an arkoor spend is accepted by the Ark backend.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArkoorReceipt {
+pub struct ArkoorSendReceipt {
+    pub movement_id: String,
     pub arkoor_txid: String,
-    pub change_vtxo: Option<DiscoveredVtxo>,
+    pub amount_sats: u64,
+    pub change_sats: u64,
+    pub input_count: usize,
 }
 
-/// Submission of a CSV recovery sweep transaction to L1/Ark backend.
+/// Policy-signed recovery authorization passed into the session wallet recovery driver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoverySweepSubmission {
+pub struct SessionRecoveryAuth {
     pub session_id: SessionId,
-    pub input_outpoint: OutPoint,
     pub destination: Destination,
-    pub sweep_amount_sats: u64,
-    pub fee_sats: u64,
+    pub mode: RecoveryMode,
+    pub fee_rate_sat_vb: Option<u64>,
+    pub idempotency_key: String,
     pub sweep_digest_hex: String,
     pub recovery_signature_hex: String,
     pub recovery_pubkey: PublicKey,
 }
 
-/// Receipt returned after a recovery sweep transaction is broadcast.
+/// Receipt returned by a session-level recovery drain (offboard or unilateral exit).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoverySweepReceipt {
-    pub sweep_txid: String,
+pub struct RecoveryDrainReceipt {
+    pub mode_used: RecoveryMode,
+    pub status: RecoveryStatus,
+    pub sweep_txids: Vec<String>,
+    pub swept_amount_sats: u64,
+    pub remaining_balance_sats: u64,
     pub broadcast_height: u32,
+    pub exit_maturing: bool,
+    pub movement_id: Option<String>,
 }
 
-/// Abstraction over Ark protocol transport and Bitcoin chain state
-/// (backed by a deterministic in-memory/regtest mock in M1, ready for `bark`/`ark-rs`).
+/// Lightweight movement record used to reconcile in-flight operations after a crash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletMovementSummary {
+    pub movement_id: u64,
+    pub kind: String,
+    pub status: String,
+    pub destination: Option<String>,
+    pub sent_sats: u64,
+    pub txid: Option<String>,
+}
+
+/// Dedicated per-session Ark wallet abstraction (backed 1:1 by a `bark::Wallet` in production
+/// or a per-session `MockSessionWallet` in tests).
+///
+/// The wallet is the single source of truth for vTXOs, coin selection, online/offline refreshes,
+/// pending rounds, offboards, and unilateral exits.
 #[async_trait]
-pub trait ArkBackend: Send + Sync {
+pub trait SessionWallet: Send + Sync {
+    /// Returns the session wallet's stable Ark funding address (derived once or persisted).
+    async fn funding_address(&self) -> Result<String, BackendError>;
+
+    /// Syncs the wallet natively with the Ark server & chain (including pending rounds/refreshes).
+    async fn sync(&self) -> Result<(), BackendError>;
+
+    /// Returns the live pessimistic balance breakdown across all non-overlapping buckets.
+    async fn balance(&self) -> Result<WalletBalance, BackendError>;
+
+    /// Lists live vTXO summaries directly from the wallet.
+    async fn list_vtxos(&self) -> Result<Vec<WalletVtxoSummary>, BackendError>;
+
+    /// Lists pending interactive or delegated rounds directly from the wallet.
+    async fn list_pending_rounds(&self) -> Result<Vec<PendingRoundSummary>, BackendError>;
+
+    /// Returns the current L1 chain tip observed by this wallet.
     async fn chain_tip(&self) -> Result<ChainTip, BackendError>;
 
+    /// Estimates the current L1 fee rate in sat/vB.
     async fn estimate_l1_fee_rate(&self) -> Result<u64, BackendError>;
 
-    /// Bitcoin network used for deterministic treasury address derivation.
-    fn network(&self) -> Network {
-        Network::Signet
-    }
+    /// Sends an arkoor payment using the wallet's native coin selection (single or multi-input).
+    async fn send_arkoor(
+        &self,
+        destination: &Destination,
+        amount_sats: u64,
+    ) -> Result<ArkoorSendReceipt, BackendError>;
 
-    /// Returns an Ark receive address for funding wallet vTXOs.
-    async fn funding_address(&self) -> Result<String, BackendError> {
-        Err(BackendError::Unavailable(
-            "backend does not expose an Ark funding address".to_string(),
-        ))
-    }
+    /// Cooperatively offboards all eligible vTXOs in this session wallet to `treasury_address`.
+    async fn offboard_all(
+        &self,
+        treasury_address: &str,
+        auth: &SessionRecoveryAuth,
+    ) -> Result<RecoveryDrainReceipt, BackendError>;
 
-    /// Best-effort wallet sync so newly received vTXOs become discoverable.
-    async fn sync_wallet(&self) -> Result<(), BackendError> {
+    /// Starts or progresses a unilateral L1 exit for the entire session wallet, draining
+    /// claimable exits strictly to `treasury_address`.
+    async fn progress_unilateral_exit(
+        &self,
+        treasury_address: &str,
+        fee_rate_sat_vb: Option<u64>,
+        auth: &SessionRecoveryAuth,
+    ) -> Result<RecoveryDrainReceipt, BackendError>;
+
+    /// Returns the latest Bark movement ID (cursor recorded before an in-flight spend).
+    async fn last_movement_id(&self) -> Result<Option<u64>, BackendError>;
+
+    /// Returns movements created strictly after `after_movement_id` for crash reconciliation.
+    async fn history_since(
+        &self,
+        after_movement_id: Option<u64>,
+    ) -> Result<Vec<WalletMovementSummary>, BackendError>;
+
+    /// Flushes scheduled refreshes (if any) and cleanly shuts down wallet background tasks.
+    async fn shutdown(&self) -> Result<(), BackendError> {
         Ok(())
     }
+}
 
-    /// Allocates a fresh, session-bound Ark funding address.
-    async fn allocate_funding_address(
-        &self,
-        _session_id: &SessionId,
-    ) -> Result<FundingAddress, BackendError> {
-        Err(BackendError::Unavailable(
-            "backend does not support allocating session funding addresses".to_string(),
-        ))
-    }
+/// Factory & lifecycle pool managing 1:1 per-session [`SessionWallet`] instances.
+#[async_trait]
+pub trait SessionWalletProvider: Send + Sync {
+    /// Bitcoin network used for deterministic treasury derivation and session seed KDF.
+    fn network(&self) -> Network;
 
-    /// Lists wallet vTXOs owned by the session's funding address user pubkey.
-    async fn list_funding_vtxos(
-        &self,
-        session_id: &SessionId,
-        _funding_address: &str,
-        policy_lock_hex: &str,
-        user_pubkey: &PublicKey,
-    ) -> Result<Vec<DiscoveredVtxo>, BackendError> {
-        let vtxos = self
-            .list_session_vtxos(session_id, policy_lock_hex)
-            .await?;
-        Ok(vtxos
-            .into_iter()
-            .filter(|vtxo| &vtxo.user_pubkey == user_pubkey)
-            .collect())
-    }
+    /// Returns the current chain tip (for session creation/close validation without opening a wallet).
+    async fn chain_tip(&self) -> Result<ChainTip, BackendError>;
 
-    /// Lists the outpoints the backend wallet still considers unspent.
-    ///
-    /// Returns `Ok(None)` when the backend cannot enumerate wallet state; callers
-    /// skip refresh/outpoint-replacement detection in that case.
-    async fn list_wallet_outpoints(&self) -> Result<Option<Vec<OutPoint>>, BackendError> {
-        Ok(None)
-    }
-
-    /// Enumerates inputs of pending refresh/non-interactive rounds observed by the backend.
-    ///
-    /// These outpoints must never be bound as spendable funding, and spending them must fail
-    /// closed with a pending-refresh conflict. vtxorun exposes them but never cancels or
-    /// progresses the round itself.
-    async fn list_pending_refresh_inputs(&self) -> Result<Vec<RefreshConflict>, BackendError> {
-        Ok(Vec::new())
-    }
-
-    async fn list_session_vtxos(
+    /// Opens (or returns cached) isolated [`SessionWallet`] for `session_id`.
+    async fn open_wallet(
         &self,
         session_id: &SessionId,
-        policy_lock_hex: &str,
-    ) -> Result<Vec<DiscoveredVtxo>, BackendError>;
+    ) -> Result<Arc<dyn SessionWallet>, BackendError>;
 
-    async fn submit_arkoor_tx(
-        &self,
-        submission: ArkoorSubmission,
-    ) -> Result<ArkoorReceipt, BackendError>;
+    /// Returns the deterministic directory path for `session_id`'s wallet storage.
+    fn wallet_dir(&self, session_id: &SessionId) -> Result<String, BackendError>;
 
-    async fn broadcast_recovery_sweep(
-        &self,
-        submission: RecoverySweepSubmission,
-    ) -> Result<RecoverySweepReceipt, BackendError>;
+    /// Unloads and shuts down the cached [`SessionWallet`] for `session_id` (e.g., when CLOSED + empty).
+    async fn close_wallet(&self, session_id: &SessionId) -> Result<(), BackendError>;
+
+    /// Whether `session_id`'s wallet is currently loaded in the provider's in-memory cache.
+    fn is_wallet_open(&self, session_id: &SessionId) -> bool;
 }

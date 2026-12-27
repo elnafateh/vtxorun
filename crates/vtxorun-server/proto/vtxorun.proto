@@ -5,8 +5,10 @@ package vtxorun;
 service ControlPlane {
   rpc CreateSession(CreateSessionRequest) returns (SessionMessage);
   rpc GetSession(GetSessionRequest) returns (SessionDetailsMessage);
+  rpc SyncSession(SyncSessionRequest) returns (SessionDetailsMessage);
   rpc Spend(SpendRequest) returns (SpendResponse);
   rpc Recover(RecoverRequest) returns (RecoveryResponse);
+  rpc CloseSession(CloseSessionRequest) returns (SessionMessage);
 }
 
 message PolicyLockMessage {
@@ -36,43 +38,43 @@ message SessionMessage {
   string treasury_internal_key_hex = 17;
 }
 
-message VtxoMessage {
-  string vtxo_id = 1;
-  string session_id = 2;
-  string outpoint = 3;
-  uint64 amount_sats = 4;
-  string status = 5;
-  string policy_lock_hex = 6;
-  uint32 anchor_height = 7;
-  uint32 expiry_height = 8;
-  optional string reserved_by_decision_id = 9;
-  optional string spent_by_txid = 10;
-  int64 created_at = 11;
-  int64 updated_at = 12;
-  uint32 exit_depth = 13;
+message SessionBalanceMessage {
+  uint64 spendable_sats = 1;
+  uint64 needs_refresh_sats = 2;
+  uint64 pending_sats = 3;
+  uint64 total_sats = 4;
+  uint64 remaining_cap_sats = 5;
+  uint64 effective_spendable_sats = 6;
+  uint64 excess_above_cap_sats = 7;
 }
 
-message UnassignedFundingMessage {
+message WalletVtxoMessage {
   string outpoint = 1;
-  string session_id = 2;
-  string address = 3;
-  string user_pubkey_hex = 4;
-  uint64 amount_sats = 5;
-  uint32 anchor_height = 6;
-  uint32 expiry_height = 7;
-  uint32 exit_depth = 8;
-  string reason = 9;
-  int64 discovered_at = 10;
+  uint64 amount_sats = 2;
+  string state = 3;
+  uint32 expiry_height = 4;
+  uint32 exit_depth = 5;
+  string user_pubkey_hex = 6;
+  bool needs_refresh = 7;
+}
+
+message PendingRoundMessage {
+  string round_id = 1;
+  string flow_kind = 2;
+  optional uint32 scheduled_height = 3;
+  repeated string input_outpoints = 4;
+  optional string movement_id = 5;
 }
 
 message SessionDetailsMessage {
   SessionMessage session = 1;
-  repeated VtxoMessage vtxos = 2;
-  string recovery_status = 3;
-  optional string sweep_txid = 4;
-  bool exit_maturing = 5;
-  string funding_address = 6;
-  repeated UnassignedFundingMessage late_vtxos = 7;
+  SessionBalanceMessage balance = 2;
+  repeated WalletVtxoMessage vtxos = 3;
+  repeated PendingRoundMessage pending_rounds = 4;
+  string recovery_status = 5;
+  optional string sweep_txid = 6;
+  bool exit_maturing = 7;
+  string funding_address = 8;
 }
 
 message CreateSessionRequest {
@@ -96,17 +98,12 @@ message GetSessionRequest {
   string session_id = 1;
 }
 
-enum ArkOutputLockType {
-  ARK_OUTPUT_LOCK_UNSPECIFIED = 0;
-  ARK_OUTPUT_LOCK_SESSION_POLICY = 1;
-  ARK_OUTPUT_LOCK_EXTERNAL_DESTINATION = 2;
+message SyncSessionRequest {
+  string session_id = 1;
 }
 
-message ArkOutputSpecMessage {
-  uint64 amount_sats = 1;
-  ArkOutputLockType lock_type = 2;
-  string policy_lock_hex = 3;
-  string destination = 4;
+message CloseSessionRequest {
+  string session_id = 1;
 }
 
 message SpendRequest {
@@ -114,10 +111,8 @@ message SpendRequest {
   string idempotency_key = 2;
   string destination = 3;
   uint64 amount_sats = 4;
-  uint64 fee_sats = 5;
-  string agent_signature_hex = 6;
-  repeated ArkOutputSpecMessage explicit_outputs = 7;
-  bool allow_dust_change = 8;
+  string agent_signature_hex = 5;
+  bool allow_dust_change = 6;
 }
 
 message PolicyCoSignArtifactMessage {
@@ -133,40 +128,40 @@ message SpendResponse {
   string decision_id = 1;
   string session_id = 2;
   string idempotency_key = 3;
-  string input_vtxo_id = 4;
+  string movement_id = 4;
   string arkoor_txid = 5;
   uint64 requested_sats = 6;
-  uint64 fee_sats = 7;
-  uint64 change_sats = 8;
-  optional string change_vtxo_id = 9;
-  string policy_signature_hex = 10;
-  bool replayed = 11;
-  string spend_intent_digest_hex = 12;
-  PolicyCoSignArtifactMessage policy_cosign = 13;
-  bool allow_dust_change = 14;
-  bool change_below_exit_floor = 15;
-  bool dust_change_warning = 16;
-  uint64 exit_floor_sats = 17;
+  uint64 change_sats = 7;
+  uint32 input_count = 8;
+  string policy_signature_hex = 9;
+  bool replayed = 10;
+  string spend_intent_digest_hex = 11;
+  PolicyCoSignArtifactMessage policy_cosign = 12;
+  bool allow_dust_change = 13;
+  bool change_below_exit_floor = 14;
+  bool dust_change_warning = 15;
+  uint64 exit_floor_sats = 16;
 }
 
 message RecoverRequest {
   string session_id = 1;
-  string vtxo_id = 2;
-  // Removed: destination override; recovery is strictly bound to the derived treasury_address.
-  reserved 3;
-  uint64 fee_sats = 4;
-  string idempotency_key = 5;
-  string agent_recovery_signature_hex = 6;
+  // Session-level recovery mode: "AUTO" (default), "COOPERATIVE_OFFBOARD", or "UNILATERAL_EXIT".
+  string mode = 2;
+  optional uint64 fee_rate_sat_vb = 3;
+  string idempotency_key = 4;
+  string agent_recovery_signature_hex = 5;
 }
 
 message RecoveryResponse {
   string decision_id = 1;
   string session_id = 2;
-  string vtxo_id = 3;
-  string sweep_txid = 4;
-  uint64 sweep_amount_sats = 5;
-  string recovery_signature_hex = 6;
-  bool replayed = 7;
-  string status = 8;
-  bool exit_maturing = 9;
+  string mode_used = 3;
+  repeated string sweep_txids = 4;
+  string sweep_txid = 5;
+  uint64 swept_amount_sats = 6;
+  uint64 remaining_balance_sats = 7;
+  string recovery_signature_hex = 8;
+  bool replayed = 9;
+  string status = 10;
+  bool exit_maturing = 11;
 }

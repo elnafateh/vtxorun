@@ -1,36 +1,37 @@
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use vtxorun_core::{
-    VtxorunError, DecisionId, DecisionOutcome, Destination, DiscoveredVtxo, PolicyAction,
-    PolicyDecision, PolicyError, PolicyLock, RefreshConflict, Session, SessionFunding, SessionId,
-    SessionStatus, UnassignedFunding, VtxoId, VtxoRecord, VtxoStatus,
-};
 use async_trait::async_trait;
-use bitcoin::OutPoint;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use secp256k1::PublicKey;
+use vtxorun_core::{
+    DecisionId, DecisionOutcome, Destination, InflightOpKind, InflightOperation, PolicyAction,
+    PolicyDecision, PolicyError, PolicyLock, Session, SessionId, SessionStatus,
+    SessionWalletRecord, VtxorunError,
+};
 
 /// Embedded initial SQLite migration SQL.
 pub const INIT_MIGRATION_SQL: &str = include_str!("../../../migrations/0001_init.sql");
 /// Embedded session-scoped idempotency migration SQL.
 pub const SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0002_session_scoped_idempotency.sql");
-/// Embedded in-flight recovery intent migration SQL.
+/// Embedded legacy recovery intent migration SQL.
 pub const RECOVERY_INTENTS_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0003_recovery_intents.sql");
 /// Embedded session treasury metadata migration SQL.
 pub const SESSION_TREASURY_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0004_session_treasury.sql");
-/// Embedded session funding address and late/unassigned funding migration SQL.
+/// Embedded legacy session funding migration SQL.
 pub const SESSION_FUNDING_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0005_session_funding.sql");
+/// Embedded v2 Bark-as-Source-of-Truth wrapper migration SQL.
+pub const BARK_WRAPPER_V2_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0006_bark_wrapper_v2.sql");
 
-/// Atomic reservation returned when reserving a vTXO and session budget for a spend.
+/// Atomic reservation returned when reserving session budget for a spend.
 #[derive(Debug, Clone)]
 pub struct SpendReservation {
     pub session: Session,
-    pub vtxo: VtxoRecord,
     pub decision_id: DecisionId,
 }
 
@@ -41,7 +42,10 @@ pub enum ReserveOutcome {
     Replayed(PolicyDecision),
 }
 
-/// Persistence contract for sessions, vTXO inventory, and idempotent policy decisions.
+/// Persistence contract for session policies, budget reservations, crash-recovery journals,
+/// per-session wallet bindings, and idempotent policy decisions.
+///
+/// vTXO inventory, rounds, and exits are owned exclusively by each session's Bark wallet.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn migrate(&self) -> Result<(), VtxorunError>;
@@ -49,6 +53,11 @@ pub trait SessionStore: Send + Sync {
     async fn create_session(&self, session: Session) -> Result<Session, VtxorunError>;
 
     async fn get_session(&self, session_id: &SessionId) -> Result<Option<Session>, VtxorunError>;
+
+    async fn list_sessions_by_status(
+        &self,
+        statuses: &[SessionStatus],
+    ) -> Result<Vec<Session>, VtxorunError>;
 
     async fn update_session_status(
         &self,
@@ -58,18 +67,15 @@ pub trait SessionStore: Send + Sync {
         updated_at: i64,
     ) -> Result<Session, VtxorunError>;
 
-    async fn insert_vtxo(&self, vtxo: VtxoRecord) -> Result<VtxoRecord, VtxorunError>;
-
-    async fn vtxo_exists_by_outpoint(
+    async fn upsert_session_wallet(
         &self,
-        outpoint: &OutPoint,
-    ) -> Result<bool, VtxorunError>;
+        record: SessionWalletRecord,
+    ) -> Result<SessionWalletRecord, VtxorunError>;
 
-    async fn list_session_vtxos(
+    async fn get_session_wallet(
         &self,
         session_id: &SessionId,
-        status_filter: Option<VtxoStatus>,
-    ) -> Result<Vec<VtxoRecord>, VtxorunError>;
+    ) -> Result<Option<SessionWalletRecord>, VtxorunError>;
 
     async fn get_decision_by_idempotency_key(
         &self,
@@ -77,27 +83,32 @@ pub trait SessionStore: Send + Sync {
         idempotency_key: &str,
     ) -> Result<Option<PolicyDecision>, VtxorunError>;
 
-    async fn record_decision(&self, decision: PolicyDecision) -> Result<(), VtxorunError>;
+    async fn list_session_decisions(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<PolicyDecision>, VtxorunError>;
+
+    async fn get_inflight_operation(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<InflightOperation>, VtxorunError>;
 
     async fn reserve_spend_or_replay(
         &self,
         session_id: &SessionId,
         idempotency_key: &str,
         request_hash: &str,
+        destination: &Destination,
         requested_sats: u64,
-        fee_sats: u64,
-        min_expiry_height_exclusive: u32,
-        pending_refresh_conflicts: Vec<RefreshConflict>,
+        bark_cursor_movement_id: Option<u64>,
         now: i64,
     ) -> Result<ReserveOutcome, VtxorunError>;
 
     async fn commit_spend_decision(
         &self,
         session_id: &SessionId,
-        vtxo_id: &VtxoId,
+        decision_id: &DecisionId,
         reserved_sats: u64,
-        spent_txid: &str,
-        change_vtxo: Option<VtxoRecord>,
         decision: PolicyDecision,
         now: i64,
     ) -> Result<(), VtxorunError>;
@@ -105,72 +116,33 @@ pub trait SessionStore: Send + Sync {
     async fn abort_spend_reservation(
         &self,
         session_id: &SessionId,
-        vtxo_id: &VtxoId,
         decision_id: &DecisionId,
         reserved_sats: u64,
         rejected_decision: Option<PolicyDecision>,
         now: i64,
     ) -> Result<(), VtxorunError>;
 
-    async fn commit_recovery_sweep(
+    async fn begin_session_recovery(
         &self,
         session_id: &SessionId,
-        vtxo_id: &VtxoId,
-        sweep_txid: &str,
-        decision: PolicyDecision,
-        now: i64,
-    ) -> Result<(), VtxorunError>;
-
-    async fn begin_recovery_sweep(
-        &self,
-        session_id: &SessionId,
-        vtxo_id: &VtxoId,
+        decision_id: &DecisionId,
         idempotency_key: &str,
         request_hash: &str,
+        destination: &Destination,
         now: i64,
     ) -> Result<(), VtxorunError>;
 
-    async fn get_session_funding(
+    async fn commit_session_recovery(
         &self,
         session_id: &SessionId,
-    ) -> Result<Option<SessionFunding>, VtxorunError>;
-
-    async fn insert_session_funding(
-        &self,
-        funding: SessionFunding,
-    ) -> Result<SessionFunding, VtxorunError>;
-
-    async fn get_vtxo_by_outpoint(
-        &self,
-        outpoint: &OutPoint,
-    ) -> Result<Option<VtxoRecord>, VtxorunError>;
-
-    async fn bind_pending_funding_vtxos(
-        &self,
-        session_id: &SessionId,
-        expected_user_pubkey: &PublicKey,
-        expected_policy_lock_hex: &str,
-        vtxos: Vec<DiscoveredVtxo>,
+        settled: bool,
+        decision: Option<PolicyDecision>,
         now: i64,
-    ) -> Result<Session, VtxorunError>;
-
-    async fn record_unassigned_funding(
-        &self,
-        record: UnassignedFunding,
     ) -> Result<(), VtxorunError>;
-
-    async fn list_unassigned_funding(
-        &self,
-        session_id: Option<&SessionId>,
-    ) -> Result<Vec<UnassignedFunding>, VtxorunError>;
-
-    /// Whether this session predates the session-funding migration and therefore
-    /// has no stable funding-address binding.
-    async fn is_legacy_session(&self, session_id: &SessionId) -> Result<bool, VtxorunError>;
 }
 
 /// SQLite-backed implementation of [`SessionStore`] using `BEGIN IMMEDIATE` transactions
-/// for atomic spend reservations and strict `idempotency_key` enforcement.
+/// for atomic budget reservations and strict `idempotency_key` enforcement.
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
@@ -316,35 +288,40 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> Result<Session, VtxorunError> {
     let stored_treasury_internal_key_hex =
         row.get::<_, Option<String>>(19).map_err(map_sqlite_err)?;
 
-    let (agent_recovery_pubkey, server_recovery_pubkey, recovery_csv_blocks, treasury_address, treasury_internal_key_hex) =
-        match (
-            agent_recovery_pubkey,
-            server_recovery_pubkey,
-            stored_recovery_csv_blocks,
-            stored_treasury_address.clone(),
-            stored_treasury_internal_key_hex.clone(),
-        ) {
-            (Some(agent), Some(server), Some(csv), Some(address), Some(internal)) => {
-                (agent, server, csv, address, internal)
-            }
-            _ => {
-                let agent = agent_recovery_pubkey.unwrap_or(recovery_pubkey);
-                let server = server_recovery_pubkey.unwrap_or(recovery_pubkey);
-                let csv = stored_recovery_csv_blocks.unwrap_or(csv_delay_blocks);
-                (
-                    agent,
-                    server,
-                    csv,
-                    stored_treasury_address.unwrap_or_else(|| treasury_destination.0.clone()),
-                    stored_treasury_internal_key_hex.unwrap_or_default(),
-                )
-            }
-        };
+    let (
+        agent_recovery_pubkey,
+        server_recovery_pubkey,
+        recovery_csv_blocks,
+        treasury_address,
+        treasury_internal_key_hex,
+    ) = match (
+        agent_recovery_pubkey,
+        server_recovery_pubkey,
+        stored_recovery_csv_blocks,
+        stored_treasury_address.clone(),
+        stored_treasury_internal_key_hex.clone(),
+    ) {
+        (Some(agent), Some(server), Some(csv), Some(address), Some(internal)) => {
+            (agent, server, csv, address, internal)
+        }
+        _ => {
+            let agent = agent_recovery_pubkey.unwrap_or(recovery_pubkey);
+            let server = server_recovery_pubkey.unwrap_or(recovery_pubkey);
+            let csv = stored_recovery_csv_blocks.unwrap_or(csv_delay_blocks);
+            (
+                agent,
+                server,
+                csv,
+                stored_treasury_address.unwrap_or_else(|| treasury_destination.0.clone()),
+                stored_treasury_internal_key_hex.unwrap_or_default(),
+            )
+        }
+    };
 
     if treasury_address.trim().is_empty() || bitcoin::Address::from_str(&treasury_address).is_err()
     {
         return Err(VtxorunError::Storage(format!(
-            "legacy session {} requires migration: invalid Bitcoin treasury address",
+            "session {} has invalid Bitcoin treasury address",
             session_id.0
         )));
     }
@@ -374,54 +351,6 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> Result<Session, VtxorunError> {
     })
 }
 
-fn row_to_vtxo(row: &rusqlite::Row<'_>) -> Result<VtxoRecord, VtxorunError> {
-    let vtxo_id = VtxoId(row.get::<_, String>(0).map_err(map_sqlite_err)?);
-    let session_id = SessionId(row.get::<_, String>(1).map_err(map_sqlite_err)?);
-    let outpoint_str = row.get::<_, String>(2).map_err(map_sqlite_err)?;
-    let outpoint = OutPoint::from_str(&outpoint_str)
-        .map_err(|e| VtxorunError::Storage(format!("invalid outpoint '{outpoint_str}': {e}")))?;
-    let amount_sats = i64_to_u64(
-        row.get::<_, i64>(3).map_err(map_sqlite_err)?,
-        "amount_sats",
-    )?;
-    let status = VtxoStatus::from_str(&row.get::<_, String>(4).map_err(map_sqlite_err)?)?;
-    let policy_lock_hex = row.get::<_, String>(5).map_err(map_sqlite_err)?;
-    let anchor_height = i64_to_u32(
-        row.get::<_, i64>(6).map_err(map_sqlite_err)?,
-        "anchor_height",
-    )?;
-    let expiry_height = i64_to_u32(
-        row.get::<_, i64>(7).map_err(map_sqlite_err)?,
-        "expiry_height",
-    )?;
-    let exit_depth = u16::try_from(row.get::<_, i64>(8).map_err(map_sqlite_err)?).map_err(|_| {
-        VtxorunError::Storage("invalid exit_depth value".to_string())
-    })?;
-    let reserved_by_decision_id = row
-        .get::<_, Option<String>>(9)
-        .map_err(map_sqlite_err)?
-        .map(DecisionId);
-    let spent_by_txid = row.get::<_, Option<String>>(10).map_err(map_sqlite_err)?;
-    let created_at = row.get::<_, i64>(11).map_err(map_sqlite_err)?;
-    let updated_at = row.get::<_, i64>(12).map_err(map_sqlite_err)?;
-
-    Ok(VtxoRecord {
-        vtxo_id,
-        session_id,
-        outpoint,
-        amount_sats,
-        status,
-        policy_lock_hex,
-        anchor_height,
-        expiry_height,
-        exit_depth,
-        reserved_by_decision_id,
-        spent_by_txid,
-        created_at,
-        updated_at,
-    })
-}
-
 fn row_to_decision(row: &rusqlite::Row<'_>) -> Result<PolicyDecision, VtxorunError> {
     let decision_id = DecisionId(row.get::<_, String>(0).map_err(map_sqlite_err)?);
     let session_id = SessionId(row.get::<_, String>(1).map_err(map_sqlite_err)?);
@@ -437,10 +366,7 @@ fn row_to_decision(row: &rusqlite::Row<'_>) -> Result<PolicyDecision, VtxorunErr
         .get::<_, Option<String>>(7)
         .map_err(map_sqlite_err)?
         .map(Destination);
-    let vtxo_id = row
-        .get::<_, Option<String>>(8)
-        .map_err(map_sqlite_err)?
-        .map(VtxoId);
+    let movement_id = row.get::<_, Option<String>>(8).map_err(map_sqlite_err)?;
     let request_hash = row.get::<_, String>(9).map_err(map_sqlite_err)?;
     let rejection_reason = row.get::<_, Option<String>>(10).map_err(map_sqlite_err)?;
     let decision_payload_json = row.get::<_, Option<String>>(11).map_err(map_sqlite_err)?;
@@ -455,11 +381,43 @@ fn row_to_decision(row: &rusqlite::Row<'_>) -> Result<PolicyDecision, VtxorunErr
         requested_sats,
         fee_sats,
         destination,
-        vtxo_id,
+        movement_id,
         request_hash,
         rejection_reason,
         decision_payload_json,
         created_at,
+    })
+}
+
+fn row_to_inflight(row: &rusqlite::Row<'_>) -> Result<InflightOperation, VtxorunError> {
+    let session_id = SessionId(row.get::<_, String>(0).map_err(map_sqlite_err)?);
+    let decision_id = DecisionId(row.get::<_, String>(1).map_err(map_sqlite_err)?);
+    let idempotency_key = row.get::<_, String>(2).map_err(map_sqlite_err)?;
+    let op_kind = InflightOpKind::from_str(&row.get::<_, String>(3).map_err(map_sqlite_err)?)?;
+    let request_hash = row.get::<_, String>(4).map_err(map_sqlite_err)?;
+    let amount_sats = i64_to_u64(
+        row.get::<_, i64>(5).map_err(map_sqlite_err)?,
+        "amount_sats",
+    )?;
+    let destination = Destination(row.get::<_, String>(6).map_err(map_sqlite_err)?);
+    let bark_cursor_movement_id = match row.get::<_, Option<i64>>(7).map_err(map_sqlite_err)? {
+        Some(v) => Some(i64_to_u64(v, "bark_cursor_movement_id")?),
+        None => None,
+    };
+    let created_at = row.get::<_, i64>(8).map_err(map_sqlite_err)?;
+    let updated_at = row.get::<_, i64>(9).map_err(map_sqlite_err)?;
+
+    Ok(InflightOperation {
+        session_id,
+        decision_id,
+        idempotency_key,
+        op_kind,
+        request_hash,
+        amount_sats,
+        destination,
+        bark_cursor_movement_id,
+        created_at,
+        updated_at,
     })
 }
 
@@ -492,7 +450,7 @@ fn query_decision_by_key(
     let mut stmt = conn
         .prepare(
             "SELECT decision_id, session_id, idempotency_key, action, outcome,
-                    requested_sats, fee_sats, destination, vtxo_id, request_hash,
+                    requested_sats, fee_sats, destination, movement_id, request_hash,
                     rejection_reason, decision_payload_json, created_at
              FROM policy_decisions
              WHERE session_id = ?1 AND idempotency_key = ?2",
@@ -507,128 +465,57 @@ fn query_decision_by_key(
     }
 }
 
-fn query_session_funding(
+fn query_inflight(
     conn: &Connection,
     session_id: &str,
-) -> Result<Option<SessionFunding>, VtxorunError> {
+) -> Result<Option<InflightOperation>, VtxorunError> {
     let mut stmt = conn
         .prepare(
-            "SELECT session_id, address, key_index, user_pubkey, created_at
-             FROM session_funding
+            "SELECT session_id, decision_id, idempotency_key, op_kind, request_hash,
+                    amount_sats, destination, bark_cursor_movement_id, created_at, updated_at
+             FROM inflight_operations
              WHERE session_id = ?1",
         )
         .map_err(map_sqlite_err)?;
     let mut rows = stmt.query(params![session_id]).map_err(map_sqlite_err)?;
     match rows.next().map_err(map_sqlite_err)? {
-        Some(row) => {
-            let sid = SessionId(row.get::<_, String>(0).map_err(map_sqlite_err)?);
-            let address = row.get::<_, String>(1).map_err(map_sqlite_err)?;
-            let key_index = i64_to_u32(
-                row.get::<_, i64>(2).map_err(map_sqlite_err)?,
-                "key_index",
-            )?;
-            let pubkey_hex = row.get::<_, String>(3).map_err(map_sqlite_err)?;
-            let user_pubkey = PublicKey::from_str(&pubkey_hex)
-                .map_err(|e| VtxorunError::Storage(format!("invalid session funding pubkey: {e}")))?;
-            let created_at = row.get::<_, i64>(4).map_err(map_sqlite_err)?;
-            Ok(Some(SessionFunding {
-                session_id: sid,
-                address,
-                key_index,
-                user_pubkey,
-                created_at,
-            }))
-        }
+        Some(row) => Ok(Some(row_to_inflight(row)?)),
         None => Ok(None),
     }
 }
 
-const VTXO_COLUMNS: &str = "vtxo_id, session_id, outpoint, amount_sats, status, policy_lock_hex, anchor_height, expiry_height, exit_depth, reserved_by_decision_id, spent_by_txid, created_at, updated_at";
-
-fn query_vtxo_by_outpoint(
+fn query_session_wallet(
     conn: &Connection,
-    outpoint: &str,
-) -> Result<Option<VtxoRecord>, VtxorunError> {
+    session_id: &str,
+) -> Result<Option<SessionWalletRecord>, VtxorunError> {
     let mut stmt = conn
-        .prepare(&format!(
-            "SELECT {VTXO_COLUMNS} FROM vtxo_inventory WHERE outpoint = ?1"
-        ))
+        .prepare(
+            "SELECT session_id, funding_address, wallet_dir, seed_derivation_version, created_at
+             FROM session_wallets
+             WHERE session_id = ?1",
+        )
         .map_err(map_sqlite_err)?;
-    let mut rows = stmt.query(params![outpoint]).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(params![session_id]).map_err(map_sqlite_err)?;
     match rows.next().map_err(map_sqlite_err)? {
-        Some(row) => Ok(Some(row_to_vtxo(row)?)),
+        Some(row) => Ok(Some(SessionWalletRecord {
+            session_id: SessionId(row.get::<_, String>(0).map_err(map_sqlite_err)?),
+            funding_address: row.get::<_, String>(1).map_err(map_sqlite_err)?,
+            wallet_dir: row.get::<_, String>(2).map_err(map_sqlite_err)?,
+            seed_derivation_version: i64_to_u32(
+                row.get::<_, i64>(3).map_err(map_sqlite_err)?,
+                "seed_derivation_version",
+            )?,
+            created_at: row.get::<_, i64>(4).map_err(map_sqlite_err)?,
+        })),
         None => Ok(None),
     }
-}
-
-fn row_to_unassigned(row: &rusqlite::Row<'_>) -> Result<UnassignedFunding, VtxorunError> {
-    let outpoint_str = row.get::<_, String>(0).map_err(map_sqlite_err)?;
-    let outpoint = OutPoint::from_str(&outpoint_str)
-        .map_err(|e| VtxorunError::Storage(format!("invalid unassigned outpoint: {e}")))?;
-    let session_id = SessionId(row.get::<_, String>(1).map_err(map_sqlite_err)?);
-    let address = row.get::<_, String>(2).map_err(map_sqlite_err)?;
-    let pubkey_hex = row.get::<_, String>(3).map_err(map_sqlite_err)?;
-    let user_pubkey = PublicKey::from_str(&pubkey_hex)
-        .map_err(|e| VtxorunError::Storage(format!("invalid unassigned pubkey: {e}")))?;
-    let amount_sats = i64_to_u64(row.get::<_, i64>(4).map_err(map_sqlite_err)?, "amount_sats")?;
-    let anchor_height = i64_to_u32(
-        row.get::<_, i64>(5).map_err(map_sqlite_err)?,
-        "anchor_height",
-    )?;
-    let expiry_height = i64_to_u32(
-        row.get::<_, i64>(6).map_err(map_sqlite_err)?,
-        "expiry_height",
-    )?;
-    let exit_depth = u16::try_from(row.get::<_, i64>(7).map_err(map_sqlite_err)?)
-        .map_err(|_| VtxorunError::Storage("invalid unassigned exit_depth".to_string()))?;
-    let reason = row.get::<_, String>(8).map_err(map_sqlite_err)?;
-    let discovered_at = row.get::<_, i64>(9).map_err(map_sqlite_err)?;
-    Ok(UnassignedFunding {
-        outpoint,
-        session_id,
-        address,
-        user_pubkey,
-        amount_sats,
-        anchor_height,
-        expiry_height,
-        exit_depth,
-        reason,
-        discovered_at,
-    })
-}
-
-fn insert_vtxo_tx(conn: &Connection, vtxo: &VtxoRecord) -> Result<(), VtxorunError> {
-    conn.execute(
-        "INSERT INTO vtxo_inventory (
-            vtxo_id, session_id, outpoint, amount_sats, status, policy_lock_hex,
-            anchor_height, expiry_height, exit_depth, reserved_by_decision_id,
-            spent_by_txid, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            vtxo.vtxo_id.0,
-            vtxo.session_id.0,
-            vtxo.outpoint.to_string(),
-            u64_to_i64(vtxo.amount_sats, "amount_sats")?,
-            vtxo.status.as_str(),
-            vtxo.policy_lock_hex,
-            i64::from(vtxo.anchor_height),
-            i64::from(vtxo.expiry_height),
-            i64::from(vtxo.exit_depth),
-            vtxo.reserved_by_decision_id.as_ref().map(|d| &d.0),
-            vtxo.spent_by_txid,
-            vtxo.created_at,
-            vtxo.updated_at,
-        ],
-    )
-    .map_err(map_sqlite_err)?;
-    Ok(())
 }
 
 fn insert_decision_tx(conn: &Connection, d: &PolicyDecision) -> Result<(), VtxorunError> {
     conn.execute(
         "INSERT INTO policy_decisions (
             decision_id, session_id, idempotency_key, action, outcome,
-            requested_sats, fee_sats, destination, vtxo_id, request_hash,
+            requested_sats, fee_sats, destination, movement_id, request_hash,
             rejection_reason, decision_payload_json, created_at
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
@@ -640,7 +527,7 @@ fn insert_decision_tx(conn: &Connection, d: &PolicyDecision) -> Result<(), Vtxor
             u64_to_i64(d.requested_sats, "requested_sats")?,
             u64_to_i64(d.fee_sats, "fee_sats")?,
             d.destination.as_ref().map(|x| &x.0),
-            d.vtxo_id.as_ref().map(|x| &x.0),
+            d.movement_id,
             d.request_hash,
             d.rejection_reason,
             d.decision_payload_json,
@@ -655,49 +542,49 @@ fn insert_decision_tx(conn: &Connection, d: &PolicyDecision) -> Result<(), Vtxor
 impl SessionStore for SqliteStore {
     async fn migrate(&self) -> Result<(), VtxorunError> {
         self.with_conn(|conn| {
-            conn.execute_batch(INIT_MIGRATION_SQL)
-                .map_err(map_sqlite_err)?;
-            conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
-                .map_err(map_sqlite_err)?;
-            conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
-                .map_err(map_sqlite_err)?;
-            conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
-                .map_err(map_sqlite_err)?;
-            let had_session_funding = table_exists(conn, "session_funding")?;
-            let had_legacy_markers = table_exists(conn, "legacy_sessions")?;
-            conn.execute_batch(SESSION_FUNDING_MIGRATION_SQL)
-                .map_err(map_sqlite_err)?;
-            if !had_session_funding || !had_legacy_markers {
-                conn.execute(
-                    "INSERT OR IGNORE INTO legacy_sessions (session_id, marked_at)
-                     SELECT s.session_id, 0
-                     FROM sessions s
-                     LEFT JOIN session_funding f ON f.session_id = s.session_id
-                     WHERE f.session_id IS NULL",
-                    [],
-                )
-                .map_err(map_sqlite_err)?;
+            let already_v2 = table_exists(conn, "session_wallets")?
+                && table_exists(conn, "inflight_operations")?
+                && !table_exists(conn, "vtxo_inventory")?;
+            if already_v2 {
+                return Ok(());
             }
-            let has_exit_depth = {
-                let mut stmt = conn
-                    .prepare("PRAGMA table_info(vtxo_inventory)")
+
+            if !table_exists(conn, "sessions")? {
+                conn.execute_batch(INIT_MIGRATION_SQL)
                     .map_err(map_sqlite_err)?;
-                let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-                let mut found = false;
-                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                    if row.get::<_, String>(1).map_err(map_sqlite_err)? == "exit_depth" {
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            };
-            if !has_exit_depth {
-                conn.execute_batch(
-                    "ALTER TABLE vtxo_inventory ADD COLUMN exit_depth INTEGER NOT NULL DEFAULT 0;",
-                )
-                .map_err(map_sqlite_err)?;
             }
+            if table_exists(conn, "vtxo_inventory")? {
+                // Ensure pre-v2 intermediate tables exist before v2 migration copies decisions.
+                conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+                conn.execute_batch(SESSION_FUNDING_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+
+                // Preflight safety guard: refuse destructive drop if v1 has live unsettled vTXOs.
+                let active_legacy: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM vtxo_inventory
+                         WHERE status NOT IN ('SETTLED', 'SPENT_OFFCHAIN')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                if active_legacy > 0 {
+                    return Err(VtxorunError::Storage(format!(
+                        "refusing v2 migration: legacy vtxo_inventory still has {active_legacy} unsettled vTXO(s); drain or reset v1 database first"
+                    )));
+                }
+            } else {
+                conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+            }
+
+            conn.execute_batch(BARK_WRAPPER_V2_MIGRATION_SQL)
+                .map_err(map_sqlite_err)?;
             Ok(())
         })
         .await
@@ -781,6 +668,46 @@ impl SessionStore for SqliteStore {
         self.with_conn(move |conn| query_session(conn, &id)).await
     }
 
+    async fn list_sessions_by_status(
+        &self,
+        statuses: &[SessionStatus],
+    ) -> Result<Vec<Session>, VtxorunError> {
+        let status_strs: Vec<String> = statuses.iter().map(|s| s.as_str().to_string()).collect();
+        self.with_conn(move |conn| {
+            if status_strs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders = (1..=status_strs.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT s.session_id, s.status, s.agent_pubkey, s.policy_pubkey, s.recovery_pubkey,
+                        s.treasury_destination, s.policy_lock_hex, s.csv_delay_blocks,
+                        s.cap_sats, s.spent_sats, s.reserved_sats, s.allowlist_json,
+                        s.expires_at, s.created_at, s.updated_at,
+                        t.agent_recovery_pubkey, t.server_recovery_pubkey, t.recovery_csv_blocks,
+                        t.treasury_address, t.treasury_internal_key_hex
+                 FROM sessions s
+                 LEFT JOIN session_treasury t ON t.session_id = s.session_id
+                 WHERE s.status IN ({placeholders})
+                 ORDER BY s.created_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let params_refs: Vec<&dyn rusqlite::ToSql> = status_strs
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
+            let mut rows = stmt.query(params_refs.as_slice()).map_err(map_sqlite_err)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                out.push(row_to_session(row)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     async fn update_session_status(
         &self,
         session_id: &SessionId,
@@ -816,79 +743,44 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn insert_vtxo(&self, vtxo: VtxoRecord) -> Result<VtxoRecord, VtxorunError> {
-        self.with_conn(move |conn| {
-            insert_vtxo_tx(conn, &vtxo)?;
-            Ok(vtxo)
-        })
-        .await
-    }
-
-    async fn vtxo_exists_by_outpoint(
+    async fn upsert_session_wallet(
         &self,
-        outpoint: &OutPoint,
-    ) -> Result<bool, VtxorunError> {
-        let outpoint = outpoint.to_string();
+        record: SessionWalletRecord,
+    ) -> Result<SessionWalletRecord, VtxorunError> {
         self.with_conn(move |conn| {
-            let exists: i64 = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM vtxo_inventory WHERE outpoint = ?1)",
-                    params![outpoint],
-                    |row| row.get(0),
-                )
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
-            Ok(exists != 0)
+            if let Some(existing) = query_session_wallet(&tx, &record.session_id.0)? {
+                tx.commit().map_err(map_sqlite_err)?;
+                return Ok(existing);
+            }
+            tx.execute(
+                "INSERT INTO session_wallets (
+                    session_id, funding_address, wallet_dir, seed_derivation_version, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    record.session_id.0,
+                    record.funding_address,
+                    record.wallet_dir,
+                    i64::from(record.seed_derivation_version),
+                    record.created_at,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(record)
         })
         .await
     }
 
-    async fn list_session_vtxos(
+    async fn get_session_wallet(
         &self,
         session_id: &SessionId,
-        status_filter: Option<VtxoStatus>,
-    ) -> Result<Vec<VtxoRecord>, VtxorunError> {
+    ) -> Result<Option<SessionWalletRecord>, VtxorunError> {
         let sid = session_id.0.clone();
-        self.with_conn(move |conn| {
-            let mut out = Vec::new();
-            match status_filter {
-                Some(status) => {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT vtxo_id, session_id, outpoint, amount_sats, status,
-                                    policy_lock_hex, anchor_height, expiry_height, exit_depth,
-                                    reserved_by_decision_id, spent_by_txid, created_at, updated_at
-                             FROM vtxo_inventory
-                             WHERE session_id = ?1 AND status = ?2
-                             ORDER BY created_at ASC, amount_sats ASC",
-                        )
-                        .map_err(map_sqlite_err)?;
-                    let mut rows = stmt
-                        .query(params![sid, status.as_str()])
-                        .map_err(map_sqlite_err)?;
-                    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                        out.push(row_to_vtxo(row)?);
-                    }
-                }
-                None => {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT vtxo_id, session_id, outpoint, amount_sats, status,
-                                    policy_lock_hex, anchor_height, expiry_height, exit_depth,
-                                    reserved_by_decision_id, spent_by_txid, created_at, updated_at
-                             FROM vtxo_inventory
-                             WHERE session_id = ?1
-                             ORDER BY created_at ASC, amount_sats ASC",
-                        )
-                        .map_err(map_sqlite_err)?;
-                    let mut rows = stmt.query(params![sid]).map_err(map_sqlite_err)?;
-                    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                        out.push(row_to_vtxo(row)?);
-                    }
-                }
-            }
-            Ok(out)
-        })
-        .await
+        self.with_conn(move |conn| query_session_wallet(conn, &sid))
+            .await
     }
 
     async fn get_decision_by_idempotency_key(
@@ -902,9 +794,38 @@ impl SessionStore for SqliteStore {
             .await
     }
 
-    async fn record_decision(&self, decision: PolicyDecision) -> Result<(), VtxorunError> {
-        self.with_conn(move |conn| insert_decision_tx(conn, &decision))
-            .await
+    async fn list_session_decisions(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<PolicyDecision>, VtxorunError> {
+        let sid = session_id.0.clone();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT decision_id, session_id, idempotency_key, action, outcome,
+                            requested_sats, fee_sats, destination, movement_id, request_hash,
+                            rejection_reason, decision_payload_json, created_at
+                     FROM policy_decisions
+                     WHERE session_id = ?1
+                     ORDER BY created_at ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut rows = stmt.query(params![sid]).map_err(map_sqlite_err)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                out.push(row_to_decision(row)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn get_inflight_operation(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<InflightOperation>, VtxorunError> {
+        let sid = session_id.0.clone();
+        self.with_conn(move |conn| query_inflight(conn, &sid)).await
     }
 
     async fn reserve_spend_or_replay(
@@ -912,15 +833,15 @@ impl SessionStore for SqliteStore {
         session_id: &SessionId,
         idempotency_key: &str,
         request_hash: &str,
+        destination: &Destination,
         requested_sats: u64,
-        fee_sats: u64,
-        min_expiry_height_exclusive: u32,
-        pending_refresh_conflicts: Vec<RefreshConflict>,
+        bark_cursor_movement_id: Option<u64>,
         now: i64,
     ) -> Result<ReserveOutcome, VtxorunError> {
         let sid = session_id.0.clone();
         let idem_key = idempotency_key.to_string();
         let req_hash = request_hash.to_string();
+        let dest_str = destination.0.clone();
 
         self.with_conn(move |conn| {
             let tx = conn
@@ -936,7 +857,15 @@ impl SessionStore for SqliteStore {
                 return Ok(ReserveOutcome::Replayed(existing));
             }
 
-            // 2. Load session & check status, expiry, and cap atomically.
+            // 2. Refuse overlapping in-flight operations until reconciled.
+            if let Some(inflight) = query_inflight(&tx, &sid)? {
+                return Err(VtxorunError::InflightConflict(format!(
+                    "session {sid} already has an in-flight {:?} operation (key={})",
+                    inflight.op_kind, inflight.idempotency_key
+                )));
+            }
+
+            // 3. Load session & check status, expiry, and cumulative cap atomically.
             let session = query_session(&tx, &sid)?
                 .ok_or_else(|| VtxorunError::SessionNotFound(sid.clone()))?;
 
@@ -969,56 +898,14 @@ impl SessionStore for SqliteStore {
                 .into());
             }
 
-            // 3. Select the smallest AVAILABLE vTXO covering requested_sats + fee_sats.
-            let required_vtxo_sats = requested_sats
-                .checked_add(fee_sats)
-                .ok_or_else(|| VtxorunError::InvalidRequest("sats overflow".to_string()))?;
-
-            let candidate: Option<VtxoRecord> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT vtxo_id, session_id, outpoint, amount_sats, status,
-                                policy_lock_hex, anchor_height, expiry_height, exit_depth,
-                                reserved_by_decision_id, spent_by_txid, created_at, updated_at
-                         FROM vtxo_inventory
-                         WHERE session_id = ?1
-                           AND status = 'AVAILABLE'
-                           AND amount_sats >= ?2
-                           AND expiry_height > ?3
-                         ORDER BY expiry_height ASC, exit_depth DESC, amount_sats ASC, created_at ASC
-                         LIMIT 1",
-                    )
-                    .map_err(map_sqlite_err)?;
-                stmt.query_row(
-                    params![
-                        sid,
-                        u64_to_i64(required_vtxo_sats, "required_vtxo_sats")?,
-                        i64::from(min_expiry_height_exclusive)
-                    ],
-                    |row| Ok(row_to_vtxo(row)),
-                )
-                .optional()
-                .map_err(map_sqlite_err)?
-                .transpose()?
+            let decision_id = DecisionId::new();
+            let req_i64 = u64_to_i64(requested_sats, "requested_sats")?;
+            let cursor_i64 = match bark_cursor_movement_id {
+                Some(v) => Some(u64_to_i64(v, "bark_cursor_movement_id")?),
+                None => None,
             };
 
-            let mut vtxo = candidate.ok_or(VtxorunError::NoSpendableVtxo(required_vtxo_sats))?;
-            if let Some(conflict) = pending_refresh_conflicts
-                .iter()
-                .find(|conflict| conflict.outpoint == vtxo.outpoint)
-            {
-                return Err(VtxorunError::PendingRefreshConflict {
-                    outpoint: conflict.outpoint.to_string(),
-                    round_id: conflict.round_id.clone(),
-                    movement_id: conflict.movement_id.clone(),
-                    state: conflict.state.clone(),
-                    reason: conflict.reason.clone(),
-                });
-            }
-            let decision_id = DecisionId::new();
-
-            // 4. Atomically reserve budget on `sessions` and lock vTXO in `vtxo_inventory`.
-            let req_i64 = u64_to_i64(requested_sats, "requested_sats")?;
+            // 4. Atomically reserve budget and journal the in-flight spend.
             let sess_rows = tx
                 .execute(
                     "UPDATE sessions
@@ -1039,34 +926,31 @@ impl SessionStore for SqliteStore {
                 .into());
             }
 
-            let vtxo_rows = tx
-                .execute(
-                    "UPDATE vtxo_inventory
-                     SET status = 'RESERVED',
-                         reserved_by_decision_id = ?1,
-                         updated_at = ?2
-                     WHERE vtxo_id = ?3 AND status = 'AVAILABLE'",
-                    params![decision_id.0, now, vtxo.vtxo_id.0],
-                )
-                .map_err(map_sqlite_err)?;
-            if vtxo_rows != 1 {
-                return Err(VtxorunError::NoSpendableVtxo(required_vtxo_sats));
-            }
-
-            vtxo.status = VtxoStatus::Reserved;
-            vtxo.reserved_by_decision_id = Some(decision_id.clone());
-            vtxo.updated_at = now;
+            tx.execute(
+                "INSERT INTO inflight_operations (
+                    session_id, decision_id, idempotency_key, op_kind, request_hash,
+                    amount_sats, destination, bark_cursor_movement_id, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, 'ARKOOR_SPEND', ?4, ?5, ?6, ?7, ?8, ?8)",
+                params![
+                    sid,
+                    decision_id.0,
+                    idem_key,
+                    req_hash,
+                    req_i64,
+                    dest_str,
+                    cursor_i64,
+                    now,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
 
             tx.commit().map_err(map_sqlite_err)?;
 
-            // Note: we pass the session snapshot with spent_sats = committed_sats (before this
-            // reservation) so PolicySigner validates committed_sats + requested_sats <= cap_sats.
             let mut snapshot = session;
             snapshot.spent_sats = committed_sats;
 
             Ok(ReserveOutcome::Reserved(SpendReservation {
                 session: snapshot,
-                vtxo,
                 decision_id,
             }))
         })
@@ -1076,16 +960,13 @@ impl SessionStore for SqliteStore {
     async fn commit_spend_decision(
         &self,
         session_id: &SessionId,
-        vtxo_id: &VtxoId,
+        decision_id: &DecisionId,
         reserved_sats: u64,
-        spent_txid: &str,
-        change_vtxo: Option<VtxoRecord>,
         decision: PolicyDecision,
         now: i64,
     ) -> Result<(), VtxorunError> {
         let sid = session_id.0.clone();
-        let vid = vtxo_id.0.clone();
-        let txid = spent_txid.to_string();
+        let did = decision_id.0.clone();
 
         self.with_conn(move |conn| {
             let tx = conn
@@ -1111,27 +992,11 @@ impl SessionStore for SqliteStore {
                 ));
             }
 
-            let vtxo_rows = tx
-                .execute(
-                    "UPDATE vtxo_inventory
-                     SET status = 'SPENT_OFFCHAIN',
-                         spent_by_txid = ?1,
-                         updated_at = ?2
-                     WHERE vtxo_id = ?3
-                       AND status = 'RESERVED'
-                       AND reserved_by_decision_id = ?4",
-                    params![txid, now, vid, decision.decision_id.0],
-                )
-                .map_err(map_sqlite_err)?;
-            if vtxo_rows != 1 {
-                return Err(VtxorunError::Storage(
-                    "failed to mark reserved vTXO as SPENT_OFFCHAIN".to_string(),
-                ));
-            }
-
-            if let Some(change) = &change_vtxo {
-                insert_vtxo_tx(&tx, change)?;
-            }
+            tx.execute(
+                "DELETE FROM inflight_operations WHERE session_id = ?1 AND decision_id = ?2",
+                params![sid, did],
+            )
+            .map_err(map_sqlite_err)?;
 
             insert_decision_tx(&tx, &decision)?;
             tx.commit().map_err(map_sqlite_err)?;
@@ -1143,14 +1008,12 @@ impl SessionStore for SqliteStore {
     async fn abort_spend_reservation(
         &self,
         session_id: &SessionId,
-        vtxo_id: &VtxoId,
         decision_id: &DecisionId,
         reserved_sats: u64,
         rejected_decision: Option<PolicyDecision>,
         now: i64,
     ) -> Result<(), VtxorunError> {
         let sid = session_id.0.clone();
-        let vid = vtxo_id.0.clone();
         let did = decision_id.0.clone();
 
         self.with_conn(move |conn| {
@@ -1169,14 +1032,8 @@ impl SessionStore for SqliteStore {
             .map_err(map_sqlite_err)?;
 
             tx.execute(
-                "UPDATE vtxo_inventory
-                 SET status = 'AVAILABLE',
-                     reserved_by_decision_id = NULL,
-                     updated_at = ?1
-                 WHERE vtxo_id = ?2
-                   AND status = 'RESERVED'
-                   AND reserved_by_decision_id = ?3",
-                params![now, vid, did],
+                "DELETE FROM inflight_operations WHERE session_id = ?1 AND decision_id = ?2",
+                params![sid, did],
             )
             .map_err(map_sqlite_err)?;
 
@@ -1190,367 +1047,100 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn begin_recovery_sweep(
+    async fn begin_session_recovery(
         &self,
         session_id: &SessionId,
-        vtxo_id: &VtxoId,
+        decision_id: &DecisionId,
         idempotency_key: &str,
         request_hash: &str,
+        destination: &Destination,
         now: i64,
     ) -> Result<(), VtxorunError> {
         let sid = session_id.0.clone();
-        let vid = vtxo_id.0.clone();
+        let did = decision_id.0.clone();
         let idem_key = idempotency_key.to_string();
         let req_hash = request_hash.to_string();
+        let dest = destination.0.clone();
+
         self.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
 
-            let existing: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT idempotency_key, request_hash
-                     FROM recovery_intents
-                     WHERE vtxo_id = ?1",
-                    params![vid],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(map_sqlite_err)?;
-            if let Some((existing_key, existing_hash)) = existing {
-                if existing_key != idem_key || existing_hash != req_hash {
+            let existing = query_inflight(&tx, &sid)?;
+            if let Some(op) = existing {
+                if op.op_kind != InflightOpKind::SessionRecovery
+                    || op.idempotency_key != idem_key
+                    || op.request_hash != req_hash
+                {
                     return Err(VtxorunError::IdempotencyConflict(idem_key));
                 }
             }
 
-            let rows = tx
-                .execute(
-                    "UPDATE vtxo_inventory
-                     SET status = 'SWEEPING',
-                         updated_at = ?1
-                     WHERE vtxo_id = ?2
-                       AND session_id = ?3
-                       AND status IN ('AVAILABLE', 'RESERVED', 'SWEEPING')",
-                    params![now, vid, sid],
-                )
-                .map_err(map_sqlite_err)?;
-            if rows != 1 {
-                return Err(VtxorunError::InvalidRequest(format!(
-                    "vtxo {vid} cannot transition to SWEEPING"
-                )));
-            }
-            tx.execute(
-                "INSERT INTO recovery_intents (
-                    vtxo_id, session_id, idempotency_key, request_hash, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(vtxo_id) DO UPDATE SET
-                    idempotency_key = excluded.idempotency_key,
-                    request_hash = excluded.request_hash,
-                    updated_at = excluded.updated_at",
-                params![vid, sid, idem_key, req_hash, now],
-            )
-            .map_err(map_sqlite_err)?;
-            tx.commit().map_err(map_sqlite_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn commit_recovery_sweep(
-        &self,
-        session_id: &SessionId,
-        vtxo_id: &VtxoId,
-        sweep_txid: &str,
-        decision: PolicyDecision,
-        now: i64,
-    ) -> Result<(), VtxorunError> {
-        let sid = session_id.0.clone();
-        let vid = vtxo_id.0.clone();
-        let txid = sweep_txid.to_string();
-
-        self.with_conn(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sqlite_err)?;
-
-            tx.execute(
-                "UPDATE vtxo_inventory
-                 SET status = 'SETTLED',
-                     spent_by_txid = ?1,
-                     updated_at = ?2
-                 WHERE vtxo_id = ?3 AND session_id = ?4",
-                params![txid, now, vid, sid],
-            )
-            .map_err(map_sqlite_err)?;
-
-            // If no non-settled vTXOs remain, transition session to CLOSED, else EXPIRED_RECOVERY.
-            let remaining: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM vtxo_inventory
-                     WHERE session_id = ?1 AND status NOT IN ('SETTLED', 'SPENT_OFFCHAIN')",
-                    params![sid],
-                    |row| row.get(0),
-                )
-                .map_err(map_sqlite_err)?;
-
-            let next_status = if remaining == 0 {
-                SessionStatus::Closed.as_str()
-            } else {
-                SessionStatus::ExpiredRecovery.as_str()
-            };
-
-            tx.execute(
-                "UPDATE sessions SET status = ?1, updated_at = ?2 WHERE session_id = ?3",
-                params![next_status, now, sid],
-            )
-            .map_err(map_sqlite_err)?;
-
-            insert_decision_tx(&tx, &decision)?;
-            tx.commit().map_err(map_sqlite_err)?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_session_funding(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Option<SessionFunding>, VtxorunError> {
-        let sid = session_id.0.clone();
-        self.with_conn(move |conn| query_session_funding(conn, &sid))
-            .await
-    }
-
-    async fn insert_session_funding(
-        &self,
-        funding: SessionFunding,
-    ) -> Result<SessionFunding, VtxorunError> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO session_funding (
-                    session_id, address, key_index, user_pubkey, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    funding.session_id.0,
-                    funding.address,
-                    i64::from(funding.key_index),
-                    funding.user_pubkey.to_string(),
-                    funding.created_at,
-                ],
-            )
-            .map_err(map_sqlite_err)?;
-            Ok(funding)
-        })
-        .await
-    }
-
-    async fn get_vtxo_by_outpoint(
-        &self,
-        outpoint: &OutPoint,
-    ) -> Result<Option<VtxoRecord>, VtxorunError> {
-        let outpoint = outpoint.to_string();
-        self.with_conn(move |conn| query_vtxo_by_outpoint(conn, &outpoint))
-            .await
-    }
-
-    async fn bind_pending_funding_vtxos(
-        &self,
-        session_id: &SessionId,
-        expected_user_pubkey: &PublicKey,
-        expected_policy_lock_hex: &str,
-        vtxos: Vec<DiscoveredVtxo>,
-        now: i64,
-    ) -> Result<Session, VtxorunError> {
-        let sid = session_id.0.clone();
-        let expected_pubkey = *expected_user_pubkey;
-        let expected_lock = expected_policy_lock_hex.to_string();
-        self.with_conn(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sqlite_err)?;
-
-            let funding = query_session_funding(&tx, &sid)?.ok_or_else(|| {
-                VtxorunError::InvalidRequest(format!(
-                    "session {sid} has no persisted funding address"
-                ))
-            })?;
-            if funding.user_pubkey != expected_pubkey {
-                return Err(VtxorunError::InvalidRequest(format!(
-                    "funding address pubkey mismatch for session {sid}"
-                )));
-            }
-
             let session = query_session(&tx, &sid)?
                 .ok_or_else(|| VtxorunError::SessionNotFound(sid.clone()))?;
-            if session.status != SessionStatus::PendingFunding {
-                return Err(PolicyError::SessionNotActive(
-                    sid,
-                    session.status.as_str().to_string(),
-                )
-                .into());
-            }
-            let session_lock = session.policy_lock.canonical_lock_hex();
-            if expected_lock != session_lock {
-                return Err(PolicyError::InvalidChangePolicyLock {
-                    expected: session_lock,
-                    actual: expected_lock,
-                }
-                .into());
-            }
-
-            for discovered in vtxos {
-                if discovered.user_pubkey != expected_pubkey {
-                    return Err(VtxorunError::InvalidRequest(format!(
-                        "vtxo {} does not belong to session funding pubkey",
-                        discovered.outpoint
-                    )));
-                }
-                if discovered.policy_lock_hex != session_lock {
-                    return Err(PolicyError::InvalidChangePolicyLock {
-                        expected: session_lock.clone(),
-                        actual: discovered.policy_lock_hex,
-                    }
-                    .into());
-                }
-
-                if let Some(existing) = query_vtxo_by_outpoint(&tx, &discovered.outpoint.to_string())? {
-                    if existing.session_id.0 == sid {
-                        // Same-session outpoints are idempotently skipped regardless of status so
-                        // concurrent syncs do not fail on in-flight RESERVED/SPENT/SWEEPING rows.
-                        continue;
-                    }
-                    if matches!(
-                        existing.status,
-                        VtxoStatus::Reserved
-                            | VtxoStatus::SpentOffchain
-                            | VtxoStatus::Sweeping
-                    ) {
-                        return Err(VtxorunError::InvalidRequest(format!(
-                            "refusing to bind outpoint {} currently in status {} for another session",
-                            discovered.outpoint, existing.status
-                        )));
-                    }
-                    return Err(VtxorunError::InvalidRequest(format!(
-                        "outpoint {} is already bound to session {}",
-                        discovered.outpoint, existing.session_id
-                    )));
-                }
-
-                let record = VtxoRecord {
-                    vtxo_id: VtxoId::new(),
-                    session_id: SessionId(sid.clone()),
-                    outpoint: discovered.outpoint,
-                    amount_sats: discovered.amount_sats,
-                    status: VtxoStatus::Available,
-                    policy_lock_hex: discovered.policy_lock_hex,
-                    anchor_height: discovered.anchor_height,
-                    expiry_height: discovered.expiry_height,
-                    exit_depth: discovered.exit_depth,
-                    reserved_by_decision_id: None,
-                    spent_by_txid: None,
-                    created_at: now,
-                    updated_at: now,
-                };
-                insert_vtxo_tx(&tx, &record)?;
-            }
-
-            let bound_count: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM vtxo_inventory WHERE session_id = ?1",
-                    params![sid],
-                    |row| row.get(0),
-                )
-                .map_err(map_sqlite_err)?;
-            if bound_count > 0 {
+            if matches!(
+                session.status,
+                SessionStatus::PendingFunding | SessionStatus::Active | SessionStatus::Paused
+            ) {
                 tx.execute(
-                    "UPDATE sessions SET status = 'ACTIVE', updated_at = ?1
-                     WHERE session_id = ?2 AND status = 'PENDING_FUNDING'",
+                    "UPDATE sessions SET status = 'EXPIRED_RECOVERY', updated_at = ?1
+                     WHERE session_id = ?2",
                     params![now, sid],
                 )
                 .map_err(map_sqlite_err)?;
             }
-            let updated = query_session(&tx, &sid)?
-                .ok_or_else(|| VtxorunError::SessionNotFound(sid.clone()))?;
-            tx.commit().map_err(map_sqlite_err)?;
-            Ok(updated)
-        })
-        .await
-    }
 
-    async fn record_unassigned_funding(
-        &self,
-        record: UnassignedFunding,
-    ) -> Result<(), VtxorunError> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO unassigned_funding (
-                    outpoint, session_id, address, user_pubkey, amount_sats,
-                    anchor_height, expiry_height, exit_depth, reason, discovered_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    record.outpoint.to_string(),
-                    record.session_id.0,
-                    record.address,
-                    record.user_pubkey.to_string(),
-                    u64_to_i64(record.amount_sats, "amount_sats")?,
-                    i64::from(record.anchor_height),
-                    i64::from(record.expiry_height),
-                    i64::from(record.exit_depth),
-                    record.reason,
-                    record.discovered_at,
-                ],
+            tx.execute(
+                "INSERT INTO inflight_operations (
+                    session_id, decision_id, idempotency_key, op_kind, request_hash,
+                    amount_sats, destination, bark_cursor_movement_id, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, 'SESSION_RECOVERY', ?4, 0, ?5, NULL, ?6, ?6)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    updated_at = excluded.updated_at",
+                params![sid, did, idem_key, req_hash, dest, now],
             )
             .map_err(map_sqlite_err)?;
+
+            tx.commit().map_err(map_sqlite_err)?;
             Ok(())
         })
         .await
     }
 
-    async fn list_unassigned_funding(
+    async fn commit_session_recovery(
         &self,
-        session_id: Option<&SessionId>,
-    ) -> Result<Vec<UnassignedFunding>, VtxorunError> {
-        let sid = session_id.map(|id| id.0.clone());
-        self.with_conn(move |conn| {
-            let mut out = Vec::new();
-            let sql = match sid {
-                Some(_) => {
-                    "SELECT outpoint, session_id, address, user_pubkey, amount_sats,
-                            anchor_height, expiry_height, exit_depth, reason, discovered_at
-                     FROM unassigned_funding WHERE session_id = ?1
-                     ORDER BY discovered_at ASC, outpoint ASC"
-                }
-                None => {
-                    "SELECT outpoint, session_id, address, user_pubkey, amount_sats,
-                            anchor_height, expiry_height, exit_depth, reason, discovered_at
-                     FROM unassigned_funding
-                     ORDER BY discovered_at ASC, outpoint ASC"
-                }
-            };
-            let mut stmt = conn.prepare(sql).map_err(map_sqlite_err)?;
-            let mut rows = match &sid {
-                Some(id) => stmt.query(params![id]).map_err(map_sqlite_err)?,
-                None => stmt.query([]).map_err(map_sqlite_err)?,
-            };
-            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                out.push(row_to_unassigned(row)?);
-            }
-            Ok(out)
-        })
-        .await
-    }
-
-    async fn is_legacy_session(&self, session_id: &SessionId) -> Result<bool, VtxorunError> {
+        session_id: &SessionId,
+        settled: bool,
+        decision: Option<PolicyDecision>,
+        now: i64,
+    ) -> Result<(), VtxorunError> {
         let sid = session_id.0.clone();
         self.with_conn(move |conn| {
-            let exists: i64 = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM legacy_sessions WHERE session_id = ?1)",
-                    params![sid],
-                    |row| row.get(0),
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+
+            if settled {
+                tx.execute(
+                    "UPDATE sessions SET status = 'CLOSED', updated_at = ?1 WHERE session_id = ?2",
+                    params![now, sid],
                 )
                 .map_err(map_sqlite_err)?;
-            Ok(exists != 0)
+
+                tx.execute(
+                    "DELETE FROM inflight_operations WHERE session_id = ?1 AND op_kind = 'SESSION_RECOVERY'",
+                    params![sid],
+                )
+                .map_err(map_sqlite_err)?;
+
+                if let Some(d) = &decision {
+                    insert_decision_tx(&tx, d)?;
+                }
+            }
+
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(())
         })
         .await
     }
@@ -1561,183 +1151,82 @@ mod tests {
     use super::*;
     use secp256k1::{Secp256k1, SecretKey};
 
-    #[tokio::test]
-    async fn migration_0004_keeps_legacy_destination_and_fails_closed_on_invalid_values() {
+    fn sample_session(id: &str) -> Session {
         let secp = Secp256k1::new();
-        let agent_pk = secp256k1::PublicKey::from_secret_key(
-            &secp,
-            &SecretKey::from_slice(&[0x01; 32]).unwrap(),
-        );
-        let policy_pk = secp256k1::PublicKey::from_secret_key(
-            &secp,
-            &SecretKey::from_slice(&[0x02; 32]).unwrap(),
-        );
-        let recovery_pk = secp256k1::PublicKey::from_secret_key(
-            &secp,
-            &SecretKey::from_slice(&[0x03; 32]).unwrap(),
-        );
-        let legacy_address = bitcoin::Address::p2tr(
-            &secp,
-            agent_pk.x_only_public_key().0,
-            None,
-            bitcoin::Network::Bitcoin,
+        let agent_pk =
+            PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[0x01; 32]).unwrap());
+        let policy_pk =
+            PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[0x02; 32]).unwrap());
+        let recovery_pk =
+            PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[0x03; 32]).unwrap());
+        let agent_rec_pk =
+            PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[0x04; 32]).unwrap());
+        let treasury = vtxorun_core::derive_treasury(
+            agent_rec_pk,
+            recovery_pk,
+            144,
+            bitcoin::Network::Signet,
         )
-        .to_string();
-        let agent_pk_hex = agent_pk.to_string();
-        let policy_pk_hex = policy_pk.to_string();
-        let recovery_pk_hex = recovery_pk.to_string();
-        let policy_lock_hex = PolicyLock {
-            agent_pubkey: agent_pk,
-            policy_pubkey: policy_pk,
-            recovery_pubkey: recovery_pk,
-            csv_delay_blocks: 144,
+        .unwrap();
+        Session {
+            session_id: SessionId(id.to_string()),
+            status: SessionStatus::Active,
+            policy_lock: PolicyLock {
+                agent_pubkey: agent_pk,
+                policy_pubkey: policy_pk,
+                recovery_pubkey: recovery_pk,
+                csv_delay_blocks: 144,
+            },
+            agent_recovery_pubkey: agent_rec_pk,
+            server_recovery_pubkey: recovery_pk,
+            recovery_csv_blocks: 144,
+            treasury_address: treasury.treasury_address.clone(),
+            treasury_internal_key_hex: treasury.treasury_internal_key_hex,
+            treasury_destination: Destination(treasury.treasury_address),
+            cap_sats: 10_000,
+            spent_sats: 0,
+            reserved_sats: 0,
+            allowlisted_destinations: vec![Destination("tark1payee".to_string())],
+            expires_at: 2_000,
+            created_at: 1_000,
+            updated_at: 1_000,
         }
-        .canonical_lock_hex();
-        let legacy_address_for_db = legacy_address.clone();
-
-        let store = SqliteStore::in_memory().unwrap();
-        store
-            .with_conn(move |conn| {
-                conn.execute_batch(INIT_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-                conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-                conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-                for (session_id, treasury) in [
-                    ("legacy-valid", legacy_address_for_db),
-                    ("legacy-empty", String::new()),
-                    ("legacy-ark-address", "tark1legacyarkaddress".to_string()),
-                ] {
-                    conn.execute(
-                        "INSERT INTO sessions (
-                            session_id, status, agent_pubkey, policy_pubkey, recovery_pubkey,
-                            treasury_destination, policy_lock_hex, csv_delay_blocks,
-                            cap_sats, spent_sats, reserved_sats, allowlist_json,
-                            expires_at, created_at, updated_at
-                        ) VALUES (?1, 'ACTIVE', ?2, ?3, ?4, ?5, ?6, 144, 50000, 0, 0, '[]', 2000, 1000, 1000)",
-                        params![
-                            session_id,
-                            agent_pk_hex,
-                            policy_pk_hex,
-                            recovery_pk_hex,
-                            treasury,
-                            policy_lock_hex,
-                        ],
-                    )
-                    .map_err(map_sqlite_err)?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        // Upgrade an existing pre-0004 database and ensure rerunning migrations is safe.
-        store.migrate().await.unwrap();
-        store.migrate().await.unwrap();
-
-        let loaded = store
-            .get_session(&SessionId("legacy-valid".to_string()))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(loaded.treasury_destination.0, legacy_address);
-        assert_eq!(loaded.treasury_address, legacy_address);
-        assert_eq!(loaded.treasury_internal_key_hex, "");
-        assert_eq!(loaded.agent_recovery_pubkey, recovery_pk);
-        assert_eq!(loaded.server_recovery_pubkey, recovery_pk);
-        assert_eq!(loaded.recovery_csv_blocks, 144);
-
-        assert!(store
-            .get_session(&SessionId("legacy-empty".to_string()))
-            .await
-            .is_err());
-        assert!(store
-            .get_session(&SessionId("legacy-ark-address".to_string()))
-            .await
-            .is_err());
-
-        let treasury_rows: i64 = store
-            .with_conn(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM session_treasury", [], |row| row.get(0))
-                    .map_err(map_sqlite_err)
-            })
-            .await
-            .unwrap();
-        assert_eq!(treasury_rows, 3);
-
-        let backfilled = store
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT agent_recovery_pubkey, server_recovery_pubkey,
-                            recovery_csv_blocks, treasury_address, treasury_internal_key_hex
-                     FROM session_treasury WHERE session_id = 'legacy-valid'",
-                    [],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, String>(4)?,
-                        ))
-                    },
-                )
-                .map_err(map_sqlite_err)
-            })
-            .await
-            .unwrap();
-        assert_eq!(backfilled.0, recovery_pk.to_string());
-        assert_eq!(backfilled.1, recovery_pk.to_string());
-        assert_eq!(backfilled.2, 144);
-        assert_eq!(backfilled.3, legacy_address);
-        assert_eq!(backfilled.4, "");
     }
 
     #[tokio::test]
-    async fn migration_0005_marks_pre_existing_sessions_legacy_and_remigration_is_idempotent() {
-        let secp = Secp256k1::new();
-        let agent_pk = secp256k1::PublicKey::from_secret_key(
-            &secp,
-            &SecretKey::from_slice(&[0x01; 32]).unwrap(),
-        );
-        let policy_pk = secp256k1::PublicKey::from_secret_key(
-            &secp,
-            &SecretKey::from_slice(&[0x02; 32]).unwrap(),
-        );
-        let recovery_pk = secp256k1::PublicKey::from_secret_key(
-            &secp,
-            &SecretKey::from_slice(&[0x03; 32]).unwrap(),
-        );
-        let treasury_address = bitcoin::Address::p2tr(
-            &secp,
-            agent_pk.x_only_public_key().0,
-            None,
-            bitcoin::Network::Bitcoin,
-        )
-        .to_string();
-        let policy_lock = PolicyLock {
-            agent_pubkey: agent_pk,
-            policy_pubkey: policy_pk,
-            recovery_pubkey: recovery_pk,
-            csv_delay_blocks: 144,
-        };
-        let policy_lock_hex = policy_lock.canonical_lock_hex();
-
+    async fn v2_migration_is_idempotent_and_drops_shadow_tables() {
         let store = SqliteStore::in_memory().unwrap();
-        let treasury_for_db = treasury_address.clone();
-        let agent_hex = agent_pk.to_string();
-        let policy_hex = policy_pk.to_string();
-        let recovery_hex = recovery_pk.to_string();
+        store.migrate().await.unwrap();
+        store.migrate().await.unwrap();
+
+        let (has_wallets, has_inflight, has_vtxo_inv) = store
+            .with_conn(|conn| {
+                Ok((
+                    table_exists(conn, "session_wallets")?,
+                    table_exists(conn, "inflight_operations")?,
+                    table_exists(conn, "vtxo_inventory")?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(has_wallets);
+        assert!(has_inflight);
+        assert!(!has_vtxo_inv);
+    }
+
+    #[tokio::test]
+    async fn v2_migration_refuses_destructive_drop_when_legacy_vtxos_unsettled() {
+        let store = SqliteStore::in_memory().unwrap();
+        let sess = sample_session("legacy-1");
+        let agent_hex = sess.policy_lock.agent_pubkey.to_string();
+        let policy_hex = sess.policy_lock.policy_pubkey.to_string();
+        let recovery_hex = sess.policy_lock.recovery_pubkey.to_string();
+        let lock_hex = sess.policy_lock.canonical_lock_hex();
+        let treasury = sess.treasury_address.clone();
+
         store
             .with_conn(move |conn| {
                 conn.execute_batch(INIT_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-                conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-                conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-                conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
                     .map_err(map_sqlite_err)?;
                 conn.execute(
                     "INSERT INTO sessions (
@@ -1745,15 +1234,16 @@ mod tests {
                         treasury_destination, policy_lock_hex, csv_delay_blocks,
                         cap_sats, spent_sats, reserved_sats, allowlist_json,
                         expires_at, created_at, updated_at
-                    ) VALUES ('legacy-pending', 'PENDING_FUNDING', ?1, ?2, ?3, ?4, ?5,
-                              144, 50000, 0, 0, '[]', 2000, 1000, 1000)",
-                    params![
-                        agent_hex,
-                        policy_hex,
-                        recovery_hex,
-                        treasury_for_db,
-                        policy_lock_hex,
-                    ],
+                    ) VALUES ('legacy-1', 'ACTIVE', ?1, ?2, ?3, ?4, ?5, 144, 10000, 0, 0, '[]', 2000, 1000, 1000)",
+                    params![agent_hex, policy_hex, recovery_hex, treasury, lock_hex],
+                )
+                .map_err(map_sqlite_err)?;
+                conn.execute(
+                    "INSERT INTO vtxo_inventory (
+                        vtxo_id, session_id, outpoint, amount_sats, status, policy_lock_hex,
+                        anchor_height, expiry_height, created_at, updated_at
+                    ) VALUES ('v1', 'legacy-1', '0000000000000000000000000000000000000000000000000000000000000000:0', 5000, 'AVAILABLE', ?1, 100, 200, 1000, 1000)",
+                    params![lock_hex],
                 )
                 .map_err(map_sqlite_err)?;
                 Ok(())
@@ -1761,37 +1251,84 @@ mod tests {
             .await
             .unwrap();
 
-        store.migrate().await.unwrap();
-        let legacy_id = SessionId("legacy-pending".to_string());
-        assert!(store.is_legacy_session(&legacy_id).await.unwrap());
-        assert!(store.get_session_funding(&legacy_id).await.unwrap().is_none());
+        let err = store.migrate().await.unwrap_err();
+        assert!(matches!(err, VtxorunError::Storage(_)));
+        assert!(err.to_string().contains("unsettled vTXO"));
+    }
 
-        // Re-running migrations is idempotent and must not mark newly created sessions legacy.
-        let new_session = Session {
-            session_id: SessionId("new-after-migration".to_string()),
-            status: SessionStatus::PendingFunding,
-            policy_lock,
-            agent_recovery_pubkey: recovery_pk,
-            server_recovery_pubkey: recovery_pk,
-            recovery_csv_blocks: 144,
-            treasury_address: treasury_address.clone(),
-            treasury_internal_key_hex: String::new(),
-            treasury_destination: Destination(treasury_address),
-            cap_sats: 50_000,
-            spent_sats: 0,
-            reserved_sats: 0,
-            allowlisted_destinations: vec![],
-            expires_at: 2_000,
-            created_at: 1_000,
-            updated_at: 1_000,
-        };
-        store.create_session(new_session).await.unwrap();
+    #[tokio::test]
+    async fn reserve_commit_replay_and_inflight_journal_work_atomically() {
+        let store = SqliteStore::in_memory().unwrap();
         store.migrate().await.unwrap();
-        store.migrate().await.unwrap();
-        assert!(store.is_legacy_session(&legacy_id).await.unwrap());
-        assert!(!store
-            .is_legacy_session(&SessionId("new-after-migration".to_string()))
+        let sess = sample_session("s1");
+        store.create_session(sess.clone()).await.unwrap();
+
+        let dest = Destination("tark1payee".to_string());
+        let res = match store
+            .reserve_spend_or_replay(&sess.session_id, "k1", "hash1", &dest, 4_000, Some(7), 1_500)
             .await
-            .unwrap());
+            .unwrap()
+        {
+            ReserveOutcome::Reserved(r) => r,
+            ReserveOutcome::Replayed(_) => panic!("expected fresh reservation"),
+        };
+
+        // Inflight journal row is recorded and blocks concurrent overlapping reservation.
+        let inflight = store
+            .get_inflight_operation(&sess.session_id)
+            .await
+            .unwrap()
+            .expect("inflight row must exist");
+        assert_eq!(inflight.bark_cursor_movement_id, Some(7));
+        assert_eq!(inflight.amount_sats, 4_000);
+        let overlap = store
+            .reserve_spend_or_replay(&sess.session_id, "k2", "hash2", &dest, 1_000, Some(7), 1_500)
+            .await
+            .unwrap_err();
+        assert!(matches!(overlap, VtxorunError::InflightConflict(_)));
+
+        let decision = PolicyDecision {
+            decision_id: res.decision_id.clone(),
+            session_id: sess.session_id.clone(),
+            idempotency_key: "k1".to_string(),
+            action: PolicyAction::ArkoorSpend,
+            outcome: DecisionOutcome::Approved,
+            requested_sats: 4_000,
+            fee_sats: 0,
+            destination: Some(dest.clone()),
+            movement_id: Some("bark:movement:8".to_string()),
+            request_hash: "hash1".to_string(),
+            rejection_reason: None,
+            decision_payload_json: Some("{\"ok\":true}".to_string()),
+            created_at: 1_500,
+        };
+        store
+            .commit_spend_decision(&sess.session_id, &res.decision_id, 4_000, decision, 1_500)
+            .await
+            .unwrap();
+
+        assert!(store
+            .get_inflight_operation(&sess.session_id)
+            .await
+            .unwrap()
+            .is_none());
+        let updated = store.get_session(&sess.session_id).await.unwrap().unwrap();
+        assert_eq!(updated.spent_sats, 4_000);
+        assert_eq!(updated.reserved_sats, 0);
+
+        // Idempotent replay works and conflicting payload fails.
+        match store
+            .reserve_spend_or_replay(&sess.session_id, "k1", "hash1", &dest, 4_000, Some(8), 1_501)
+            .await
+            .unwrap()
+        {
+            ReserveOutcome::Replayed(d) => assert_eq!(d.movement_id.as_deref(), Some("bark:movement:8")),
+            ReserveOutcome::Reserved(_) => panic!("expected replay"),
+        }
+        let conflict = store
+            .reserve_spend_or_replay(&sess.session_id, "k1", "hash-diff", &dest, 4_000, Some(8), 1_501)
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict, VtxorunError::IdempotencyConflict(_)));
     }
 }

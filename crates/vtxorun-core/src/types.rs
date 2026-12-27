@@ -32,7 +32,7 @@ impl fmt::Display for SessionId {
     }
 }
 
-/// Unique identifier for a vTXO record tracked by vtxorun.
+/// Unique identifier for a vTXO (used by round-tree / forfeit policy signing primitives).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VtxoId(pub String);
 
@@ -96,7 +96,7 @@ impl fmt::Display for Destination {
     }
 }
 
-/// Canonical `2-of-2 (Agent_PubKey + Policy_PubKey) + CSV recovery` vTXO locking policy.
+/// Canonical `2-of-2 (Agent_PubKey + Policy_PubKey) + CSV recovery` locking policy commitment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyLock {
     pub agent_pubkey: PublicKey,
@@ -300,7 +300,7 @@ impl<'de> Deserialize<'de> for Session {
             || bitcoin::Address::from_str(&treasury_address).is_err()
         {
             return Err(serde::de::Error::custom(
-                "legacy session requires migration: treasury_destination is not a valid Bitcoin address",
+                "invalid session: treasury_address is not a valid Bitcoin address",
             ));
         }
         Ok(Session {
@@ -351,8 +351,288 @@ impl Session {
     }
 }
 
-/// vTXO inventory lifecycle states:
-/// `AVAILABLE -> RESERVED -> IN_ROUND/SPENT_OFFCHAIN/SWEEPING/RECOVERING -> SETTLED`.
+/// Auto-refresh strategy configured on per-session Bark wallets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoRefreshMode {
+    /// Submit a non-interactive delegated refresh in the must-refresh window (plus scheduled
+    /// offline delegated refresh). Lightweight and recommended default.
+    #[default]
+    Delegated,
+    /// Join rounds interactively and sign refreshes locally (enables Bark daemon per open wallet;
+    /// still retains offline scheduled delegated refresh fallback).
+    SelfSigned,
+    /// Skip early refreshes in the must-refresh window (relies on scheduled delegated refresh
+    /// before expiry).
+    Disabled,
+}
+
+impl AutoRefreshMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Delegated => "delegated",
+            Self::SelfSigned => "self-signed",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl fmt::Display for AutoRefreshMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AutoRefreshMode {
+    type Err = StateTransitionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "delegated" => Ok(Self::Delegated),
+            "self-signed" | "self_signed" => Ok(Self::SelfSigned),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(StateTransitionError::UnknownState(other.to_string())),
+        }
+    }
+}
+
+/// Direct breakdown of a per-session Bark wallet's balance (non-overlapping buckets).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletBalance {
+    pub spendable_sats: u64,
+    pub needs_refresh_sats: u64,
+    pub pending_in_round_sats: u64,
+    pub pending_board_sats: u64,
+    pub pending_arkoor_send_sats: u64,
+    pub pending_offboard_sats: u64,
+    pub pending_exit_sats: u64,
+    pub pending_lightning_sats: u64,
+}
+
+impl WalletBalance {
+    /// All sats currently locked in in-flight operations. Never spendable.
+    pub fn pending_sats(&self) -> u64 {
+        self.pending_in_round_sats
+            .saturating_add(self.pending_board_sats)
+            .saturating_add(self.pending_arkoor_send_sats)
+            .saturating_add(self.pending_offboard_sats)
+            .saturating_add(self.pending_exit_sats)
+            .saturating_add(self.pending_lightning_sats)
+    }
+
+    /// All sats belonging to the session wallet across every bucket.
+    pub fn total_sats(&self) -> u64 {
+        self.spendable_sats
+            .saturating_add(self.needs_refresh_sats)
+            .saturating_add(self.pending_sats())
+    }
+}
+
+/// Pessimistic session balance view combining Bark live wallet state with policy cap bounds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBalance {
+    /// Confirmed, non-expired, unlocked Bark balance spendable right now.
+    pub spendable_sats: u64,
+    /// Sats needing refresh before arkoor spend (still exitable/offboardable).
+    pub needs_refresh_sats: u64,
+    /// Sats held in in-flight boards/rounds/sends/exits/offboards. Never spendable.
+    pub pending_sats: u64,
+    /// Total sats in the session's Bark wallet.
+    pub total_sats: u64,
+    /// Remaining cumulative policy cap (`cap_sats - spent_sats - reserved_sats`).
+    pub remaining_cap_sats: u64,
+    /// Actual sats the agent can spend right now:
+    /// `min(remaining_cap_sats, spendable_sats)` when ACTIVE and unexpired, else `0`.
+    pub effective_spendable_sats: u64,
+    /// Funded wallet balance above `remaining_cap_sats` (unspendable by agent; recoverable to treasury).
+    pub excess_above_cap_sats: u64,
+}
+
+impl SessionBalance {
+    pub fn compute(session: &Session, wallet: WalletBalance, now: i64) -> Self {
+        let pending_sats = wallet.pending_sats();
+        let total_sats = wallet.total_sats();
+        let remaining_cap_sats = session.remaining_cap_sats();
+        let effective_spendable_sats =
+            if session.status == SessionStatus::Active && !session.is_expired_at(now) {
+                remaining_cap_sats.min(wallet.spendable_sats)
+            } else {
+                0
+            };
+        let excess_above_cap_sats = total_sats.saturating_sub(remaining_cap_sats);
+        Self {
+            spendable_sats: wallet.spendable_sats,
+            needs_refresh_sats: wallet.needs_refresh_sats,
+            pending_sats,
+            total_sats,
+            remaining_cap_sats,
+            effective_spendable_sats,
+            excess_above_cap_sats,
+        }
+    }
+}
+
+/// Live read-only vTXO summary projected directly from the session's Bark wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletVtxoSummary {
+    pub outpoint: OutPoint,
+    pub amount_sats: u64,
+    pub state: String,
+    pub expiry_height: u32,
+    pub exit_depth: u16,
+    pub user_pubkey_hex: String,
+    pub needs_refresh: bool,
+}
+
+/// Live read-only pending round summary projected directly from the session's Bark wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRoundSummary {
+    pub round_id: String,
+    pub flow_kind: String,
+    pub scheduled_height: Option<u32>,
+    pub input_outpoints: Vec<OutPoint>,
+    pub movement_id: Option<String>,
+}
+
+/// Persisted pointer binding a session 1:1 to its dedicated Bark wallet & funding address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWalletRecord {
+    pub session_id: SessionId,
+    pub funding_address: String,
+    pub wallet_dir: String,
+    pub seed_derivation_version: u32,
+    pub created_at: i64,
+}
+
+/// Kind of in-flight wallet operation journaled for crash recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum InflightOpKind {
+    ArkoorSpend,
+    SessionRecovery,
+}
+
+impl InflightOpKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ArkoorSpend => "ARKOOR_SPEND",
+            Self::SessionRecovery => "SESSION_RECOVERY",
+        }
+    }
+}
+
+impl FromStr for InflightOpKind {
+    type Err = StateTransitionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ARKOOR_SPEND" => Ok(Self::ArkoorSpend),
+            "SESSION_RECOVERY" => Ok(Self::SessionRecovery),
+            other => Err(StateTransitionError::UnknownState(other.to_string())),
+        }
+    }
+}
+
+/// Crash-recovery journal row persisted before invoking Bark spend/recovery mutations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InflightOperation {
+    pub session_id: SessionId,
+    pub decision_id: DecisionId,
+    pub idempotency_key: String,
+    pub op_kind: InflightOpKind,
+    pub request_hash: String,
+    pub amount_sats: u64,
+    pub destination: Destination,
+    pub bark_cursor_movement_id: Option<u64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Session-level recovery execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RecoveryMode {
+    /// Prefer fast cooperative offboard when ASP is reachable; fall back to unilateral exit.
+    #[default]
+    Auto,
+    /// Cooperative L1 sweep of all spendable/refreshable vTXOs via `Wallet::offboard_all`.
+    CooperativeOffboard,
+    /// Trustless L1 unilateral exit of the entire session wallet via Bark `Exit` manager.
+    UnilateralExit,
+}
+
+impl RecoveryMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::CooperativeOffboard => "COOPERATIVE_OFFBOARD",
+            Self::UnilateralExit => "UNILATERAL_EXIT",
+        }
+    }
+}
+
+impl fmt::Display for RecoveryMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RecoveryMode {
+    type Err = StateTransitionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "" | "AUTO" => Ok(Self::Auto),
+            "COOPERATIVE_OFFBOARD" => Ok(Self::CooperativeOffboard),
+            "UNILATERAL_EXIT" => Ok(Self::UnilateralExit),
+            other => Err(StateTransitionError::UnknownState(other.to_string())),
+        }
+    }
+}
+
+/// Status of a session-level recovery drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RecoveryStatus {
+    #[default]
+    None,
+    Exiting,
+    OffboardPending,
+    Settled,
+}
+
+impl RecoveryStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Exiting => "EXITING",
+            Self::OffboardPending => "OFFBOARD_PENDING",
+            Self::Settled => "SETTLED",
+        }
+    }
+}
+
+impl fmt::Display for RecoveryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RecoveryStatus {
+    type Err = StateTransitionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "NONE" => Ok(Self::None),
+            "EXITING" => Ok(Self::Exiting),
+            "OFFBOARD_PENDING" => Ok(Self::OffboardPending),
+            "SETTLED" => Ok(Self::Settled),
+            other => Err(StateTransitionError::UnknownState(other.to_string())),
+        }
+    }
+}
+
+/// vTXO lifecycle state (retained for PolicySigner round-tree / forfeit verification primitives).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum VtxoStatus {
@@ -375,36 +655,6 @@ impl VtxoStatus {
             Self::Sweeping => "SWEEPING",
             Self::Recovering => "RECOVERING",
             Self::Settled => "SETTLED",
-        }
-    }
-
-    pub fn can_transition_to(&self, next: Self) -> bool {
-        matches!(
-            (self, next),
-            (Self::Available, Self::Reserved)
-                | (Self::Available, Self::Recovering)
-                | (Self::Available, Self::Sweeping)
-                | (Self::Reserved, Self::Available)
-                | (Self::Reserved, Self::InRound)
-                | (Self::Reserved, Self::SpentOffchain)
-                | (Self::Reserved, Self::Sweeping)
-                | (Self::Reserved, Self::Recovering)
-                | (Self::InRound, Self::Settled)
-                | (Self::InRound, Self::Recovering)
-                | (Self::SpentOffchain, Self::Settled)
-                | (Self::Sweeping, Self::Settled)
-                | (Self::Recovering, Self::Settled)
-        )
-    }
-
-    pub fn transition_to(&self, next: Self) -> Result<Self, StateTransitionError> {
-        if self.can_transition_to(next) {
-            Ok(next)
-        } else {
-            Err(StateTransitionError::InvalidVtxoTransition {
-                from: self.as_str().to_string(),
-                to: next.as_str().to_string(),
-            })
         }
     }
 }
@@ -432,7 +682,7 @@ impl FromStr for VtxoStatus {
     }
 }
 
-/// Tracked vTXO inventory entry bound to a session.
+/// vTXO descriptor used by [`crate::PolicySigner::cosign_round_tree`] and `sign_forfeit_tx`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VtxoRecord {
     pub vtxo_id: VtxoId,
@@ -451,54 +701,11 @@ pub struct VtxoRecord {
     pub updated_at: i64,
 }
 
-
-/// Persisted 1:1 binding between a session and its stable Ark funding address.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionFunding {
-    pub session_id: SessionId,
-    pub address: String,
-    pub key_index: u32,
-    pub user_pubkey: PublicKey,
-    pub created_at: i64,
-}
-
-/// Funding vTXO that arrived for an address/session that could not accept it
-/// (for example a top-up to an ACTIVE session or funding arriving after close).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnassignedFunding {
-    pub outpoint: OutPoint,
-    pub session_id: SessionId,
-    pub address: String,
-    pub user_pubkey: PublicKey,
-    pub amount_sats: u64,
-    pub anchor_height: u32,
-    pub expiry_height: u32,
-    #[serde(default)]
-    pub exit_depth: u16,
-    pub reason: String,
-    pub discovered_at: i64,
-}
-
-/// Advisory warning attached to a spend that opted into below-exit-floor change.
+/// Advisory warning attached to a spend that leaves remaining balance below the L1 exit floor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DustChangeWarning {
-    pub change_sats: u64,
+    pub remaining_sats: u64,
     pub exit_floor_sats: u64,
-}
-
-/// A session/funding-adjacent vTXO detected as an input to a pending Bark
-/// refresh/non-interactive round. Exposed for operator visibility; vtxorun never
-/// auto-cancels or progresses the round.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefreshConflict {
-    pub outpoint: OutPoint,
-    pub reason: String,
-    #[serde(default)]
-    pub round_id: Option<String>,
-    #[serde(default)]
-    pub movement_id: Option<String>,
-    #[serde(default)]
-    pub state: Option<String>,
 }
 
 /// Kind of signing or authorization action evaluated by the policy engine.
@@ -576,7 +783,7 @@ pub struct PolicyDecision {
     pub requested_sats: u64,
     pub fee_sats: u64,
     pub destination: Option<Destination>,
-    pub vtxo_id: Option<VtxoId>,
+    pub movement_id: Option<String>,
     pub request_hash: String,
     pub rejection_reason: Option<String>,
     pub decision_payload_json: Option<String>,
@@ -605,7 +812,7 @@ impl Default for ExitFloorPolicy {
 }
 
 impl ExitFloorPolicy {
-    /// Computes the minimum viable vTXO / change output value in satoshis for a given L1 feerate.
+    /// Computes the minimum viable vTXO / output value in satoshis for a given L1 feerate.
     pub fn minimum_exit_floor_sats(&self, l1_fee_rate_sat_vb: u64) -> u64 {
         let exit_cost = self
             .exit_tx_vbytes
