@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use vtxorun_core::{
     ArkgateError, DecisionId, DecisionOutcome, Destination, DiscoveredVtxo, PolicyAction,
-    PolicyDecision, PolicyError, PolicyLock, Session, SessionFunding, SessionId, SessionStatus,
-    UnassignedFunding, VtxoId, VtxoRecord, VtxoStatus,
+    PolicyDecision, PolicyError, PolicyLock, RefreshConflict, Session, SessionFunding, SessionId,
+    SessionStatus, UnassignedFunding, VtxoId, VtxoRecord, VtxoStatus,
 };
 use async_trait::async_trait;
 use bitcoin::OutPoint;
@@ -87,6 +87,7 @@ pub trait SessionStore: Send + Sync {
         requested_sats: u64,
         fee_sats: u64,
         min_expiry_height_exclusive: u32,
+        pending_refresh_conflicts: Vec<RefreshConflict>,
         now: i64,
     ) -> Result<ReserveOutcome, ArkgateError>;
 
@@ -914,6 +915,7 @@ impl SessionStore for SqliteStore {
         requested_sats: u64,
         fee_sats: u64,
         min_expiry_height_exclusive: u32,
+        pending_refresh_conflicts: Vec<RefreshConflict>,
         now: i64,
     ) -> Result<ReserveOutcome, ArkgateError> {
         let sid = session_id.0.clone();
@@ -1001,6 +1003,18 @@ impl SessionStore for SqliteStore {
             };
 
             let mut vtxo = candidate.ok_or(ArkgateError::NoSpendableVtxo(required_vtxo_sats))?;
+            if let Some(conflict) = pending_refresh_conflicts
+                .iter()
+                .find(|conflict| conflict.outpoint == vtxo.outpoint)
+            {
+                return Err(ArkgateError::PendingRefreshConflict {
+                    outpoint: conflict.outpoint.to_string(),
+                    round_id: conflict.round_id.clone(),
+                    movement_id: conflict.movement_id.clone(),
+                    state: conflict.state.clone(),
+                    reason: conflict.reason.clone(),
+                });
+            }
             let decision_id = DecisionId::new();
 
             // 4. Atomically reserve budget on `sessions` and lock vTXO in `vtxo_inventory`.

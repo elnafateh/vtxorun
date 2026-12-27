@@ -151,6 +151,7 @@ impl IntoResponse for ApiError {
             ArkgateError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             ArkgateError::IdempotencyConflict(_) => StatusCode::CONFLICT,
             ArkgateError::NoSpendableVtxo(_) => StatusCode::CONFLICT,
+            ArkgateError::PendingRefreshConflict { .. } => StatusCode::CONFLICT,
             ArkgateError::Policy(PolicyError::SigningFailed(_)) => StatusCode::INTERNAL_SERVER_ERROR,
             ArkgateError::Policy(_) => StatusCode::FORBIDDEN,
             ArkgateError::State(_) => StatusCode::CONFLICT,

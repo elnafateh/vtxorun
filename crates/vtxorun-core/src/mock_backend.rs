@@ -12,7 +12,7 @@ use crate::backend::{
     RecoverySweepReceipt, RecoverySweepSubmission,
 };
 use crate::error::BackendError;
-use crate::types::{bytes_to_hex, SessionId};
+use crate::types::{bytes_to_hex, RefreshConflict, SessionId};
 
 #[derive(Debug, Clone)]
 struct MockVtxoEntry {
@@ -31,6 +31,7 @@ struct MockState {
     swept_txids: Vec<String>,
     funding_addresses: HashMap<SessionId, FundingAddress>,
     next_key_index: u32,
+    pending_refresh_inputs: HashMap<OutPoint, RefreshConflict>,
 }
 
 /// Deterministic regtest/in-memory [`ArkBackend`] for offline testing in Milestone 1.
@@ -52,6 +53,7 @@ impl MockArkBackend {
                 swept_txids: Vec::new(),
                 funding_addresses: HashMap::new(),
                 next_key_index: 0,
+                pending_refresh_inputs: HashMap::new(),
             }),
         }
     }
@@ -204,6 +206,40 @@ impl MockArkBackend {
         let guard = self.state.read().expect("mock backend lock poisoned");
         guard.next_key_index
     }
+
+    /// Simulates a Bark pending refresh/non-interactive round holding an input outpoint.
+    pub fn mark_pending_refresh_input(
+        &self,
+        outpoint: OutPoint,
+        round_id: Option<String>,
+        movement_id: Option<String>,
+        state: Option<String>,
+    ) -> RefreshConflict {
+        let conflict = RefreshConflict {
+            outpoint,
+            reason: "PENDING_REFRESH_ROUND".to_string(),
+            round_id,
+            movement_id,
+            state,
+        };
+        let mut guard = self.state.write().expect("mock backend lock poisoned");
+        guard
+            .pending_refresh_inputs
+            .insert(outpoint, conflict.clone());
+        conflict
+    }
+
+    pub fn clear_pending_refresh_input(&self, outpoint: OutPoint) {
+        let mut guard = self.state.write().expect("mock backend lock poisoned");
+        guard.pending_refresh_inputs.remove(&outpoint);
+    }
+
+    pub fn pending_refresh_conflicts(&self) -> Vec<RefreshConflict> {
+        let guard = self.state.read().expect("mock backend lock poisoned");
+        let mut out: Vec<_> = guard.pending_refresh_inputs.values().cloned().collect();
+        out.sort_by_key(|c| c.outpoint.to_string());
+        out
+    }
 }
 
 fn mock_pubkey_for_index(index: u32) -> PublicKey {
@@ -319,6 +355,10 @@ impl ArkBackend for MockArkBackend {
                 .map(|entry| entry.vtxo.outpoint)
                 .collect(),
         ))
+    }
+
+    async fn list_pending_refresh_inputs(&self) -> Result<Vec<RefreshConflict>, BackendError> {
+        Ok(self.pending_refresh_conflicts())
     }
 
     async fn list_session_vtxos(

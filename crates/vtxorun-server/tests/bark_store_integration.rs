@@ -313,6 +313,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
             4_000,
             0,
             tip.height,
+            Vec::new(),
             tip.unix_time,
         )
         .await
@@ -358,6 +359,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
             4_000,
             0,
             tip.height,
+            Vec::new(),
             tip.unix_time + 1,
         )
         .await
@@ -377,6 +379,7 @@ async fn bark_backend_and_default_driver_keep_store_state_consistent_offline() {
             4_000,
             0,
             tip.height,
+            Vec::new(),
             tip.unix_time + 1,
         )
         .await

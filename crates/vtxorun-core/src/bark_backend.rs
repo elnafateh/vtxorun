@@ -23,7 +23,7 @@ use crate::backend::{
 };
 use crate::error::BackendError;
 use crate::signer::compute_recovery_sweep_digest;
-use crate::types::{bytes_to_hex, SessionId};
+use crate::types::{bytes_to_hex, RefreshConflict, SessionId};
 
 /// Hook for driving a Bark unilateral exit and final sweep to the session treasury.
 ///
@@ -780,14 +780,17 @@ impl BarkBackend {
             })
     }
 
-    /// Syncs the Bark wallet so new incoming vTXOs become discoverable.
+    /// Syncs the Bark wallet so new incoming vTXOs become discoverable without flushing or
+    /// progressing refresh schedules/rounds.
     ///
     /// Serialized with arkoor spend guard locks so a sync cannot promote a new
     /// spendable vTXO between the guard snapshot and `send_arkoor_payment`.
     pub async fn sync_wallet(&self) -> Result<(), BackendError> {
         let _guard = self.spend_guard.lock().await;
-        self.wallet.sync().await;
-        Ok(())
+        let ops = WalletSyncOps {
+            wallet: self.wallet.as_ref(),
+        };
+        sync_wallet_without_refresh(&ops).await
     }
 
     async fn chain_height(&self, operation: &str) -> Result<u32, BackendError> {
@@ -948,6 +951,92 @@ fn discovered_from_wallet_vtxo(
         exit_depth: vtxo.exit_depth,
         user_pubkey,
     })
+}
+
+#[async_trait]
+trait BarkSyncOps: Send + Sync {
+    async fn has_pending_rounds(&self) -> Result<bool, BackendError>;
+    async fn invalidate_caches(&self);
+    async fn sync_mailbox(&self) -> Result<(), BackendError>;
+    async fn sync_pending_arkoor_receives(&self) -> Result<(), BackendError>;
+    async fn sync_pending_arkoor_sends(&self) -> Result<(), BackendError>;
+    async fn sync_pending_boards(&self) -> Result<(), BackendError>;
+    async fn sync_pending_offboards(&self) -> Result<(), BackendError>;
+}
+
+struct WalletSyncOps<'a> {
+    wallet: &'a Wallet,
+}
+
+#[async_trait]
+impl<'a> BarkSyncOps for WalletSyncOps<'a> {
+    async fn has_pending_rounds(&self) -> Result<bool, BackendError> {
+        let states = self.wallet.pending_round_states().await.map_err(|e| {
+            BackendError::Internal(format!("bark pending round lookup failed: {e:#}"))
+        })?;
+        Ok(!states.is_empty())
+    }
+
+    async fn invalidate_caches(&self) {
+        self.wallet.chain().invalidate_caches().await;
+    }
+
+    async fn sync_mailbox(&self) -> Result<(), BackendError> {
+        self.wallet
+            .sync_mailbox()
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("bark mailbox sync failed: {e:#}")))
+    }
+
+    async fn sync_pending_arkoor_receives(&self) -> Result<(), BackendError> {
+        self.wallet
+            .sync_pending_arkoor_receives()
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!("bark arkoor receive sync failed: {e:#}"))
+            })
+    }
+
+    async fn sync_pending_arkoor_sends(&self) -> Result<(), BackendError> {
+        self.wallet
+            .sync_pending_arkoor_sends()
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!("bark arkoor send sync failed: {e:#}"))
+            })
+    }
+
+    async fn sync_pending_boards(&self) -> Result<(), BackendError> {
+        self.wallet
+            .sync_pending_boards()
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("bark board sync failed: {e:#}")))
+    }
+
+    async fn sync_pending_offboards(&self) -> Result<(), BackendError> {
+        self.wallet
+            .sync_pending_offboards()
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("bark offboard sync failed: {e:#}")))
+    }
+}
+
+/// Narrow wallet sync used by the server: never calls `Wallet::sync()` (which flushes the
+/// refresh schedule), `sync_pending_rounds()`/`progress_pending_rounds()` (which can progress
+/// delegated refresh rounds), or any refresh request API. If any round is already pending, it
+/// skips mailbox/round work entirely so a pending refresh round is neither resumed nor mutated.
+async fn sync_wallet_without_refresh<O: BarkSyncOps>(ops: &O) -> Result<(), BackendError> {
+    if ops.has_pending_rounds().await? {
+        return Ok(());
+    }
+    ops.invalidate_caches().await;
+    // Best-effort receive/discovery paths that do not flush or progress refresh rounds.
+    let _ = ops.sync_mailbox().await;
+    let _ = ops.sync_pending_arkoor_receives().await;
+    let _ = ops.sync_pending_arkoor_sends().await;
+    let _ = ops.sync_pending_boards().await;
+    let _ = ops.sync_pending_offboards().await;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1221,6 +1310,34 @@ impl ArkBackend for BarkBackend {
             .await
             .map_err(|e| BackendError::Internal(format!("bark vtxo listing failed: {e:#}")))?;
         Ok(Some(vtxos.into_iter().map(|vtxo| vtxo.point()).collect()))
+    }
+
+    async fn list_pending_refresh_inputs(&self) -> Result<Vec<RefreshConflict>, BackendError> {
+        let states = self.wallet.pending_round_states().await.map_err(|e| {
+            BackendError::Internal(format!("bark pending round lookup failed: {e:#}"))
+        })?;
+        let mut conflicts = Vec::new();
+        for stored in states {
+            let state = stored.state();
+            let flow = state.flow_kind().to_string();
+            #[allow(deprecated)]
+            let movement_id = match state.lock_holder() {
+                Some(VtxoLockHolder::Movement { id }) => Some(id.0.to_string()),
+                Some(VtxoLockHolder::Action { id }) => Some(id),
+                None => None,
+            };
+            let round_id = Some(stored.id().to_string());
+            for input in state.participation().inputs.iter() {
+                conflicts.push(RefreshConflict {
+                    outpoint: input.point(),
+                    reason: "PENDING_REFRESH_ROUND".to_string(),
+                    round_id: round_id.clone(),
+                    movement_id: movement_id.clone(),
+                    state: Some(flow.clone()),
+                });
+            }
+        }
+        Ok(conflicts)
     }
 
     /// Lists spendable Bark vTXOs under the wallet's configured policy lock.
@@ -2315,5 +2432,100 @@ mod guard_tests {
         assert_eq!(state.send_calls, 2);
         assert_eq!(state.max_active_sends, 1, "spends interleaved outside mutex");
         assert!(state.locked.is_empty(), "locks leaked: {:?}", state.locked);
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    struct MockSyncOps {
+        pending: bool,
+        calls: StdMutex<Vec<&'static str>>,
+    }
+
+    impl MockSyncOps {
+        fn new(pending: bool) -> Self {
+            Self {
+                pending,
+                calls: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, call: &'static str) {
+            self.calls.lock().unwrap().push(call);
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl BarkSyncOps for MockSyncOps {
+        async fn has_pending_rounds(&self) -> Result<bool, BackendError> {
+            self.record("has_pending_rounds");
+            Ok(self.pending)
+        }
+
+        async fn invalidate_caches(&self) {
+            self.record("invalidate_caches");
+        }
+
+        async fn sync_mailbox(&self) -> Result<(), BackendError> {
+            self.record("sync_mailbox");
+            Ok(())
+        }
+
+        async fn sync_pending_arkoor_receives(&self) -> Result<(), BackendError> {
+            self.record("sync_pending_arkoor_receives");
+            Ok(())
+        }
+
+        async fn sync_pending_arkoor_sends(&self) -> Result<(), BackendError> {
+            self.record("sync_pending_arkoor_sends");
+            Ok(())
+        }
+
+        async fn sync_pending_boards(&self) -> Result<(), BackendError> {
+            self.record("sync_pending_boards");
+            Ok(())
+        }
+
+        async fn sync_pending_offboards(&self) -> Result<(), BackendError> {
+            self.record("sync_pending_offboards");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn server_sync_skips_all_round_and_refresh_work_when_refresh_round_pending() {
+        let ops = MockSyncOps::new(true);
+        sync_wallet_without_refresh(&ops).await.unwrap();
+        assert_eq!(ops.calls(), vec!["has_pending_rounds"]);
+    }
+
+    #[tokio::test]
+    async fn server_sync_uses_narrow_path_without_flush_or_progress() {
+        let ops = MockSyncOps::new(false);
+        sync_wallet_without_refresh(&ops).await.unwrap();
+        let calls = ops.calls();
+        assert_eq!(
+            calls,
+            vec![
+                "has_pending_rounds",
+                "invalidate_caches",
+                "sync_mailbox",
+                "sync_pending_arkoor_receives",
+                "sync_pending_arkoor_sends",
+                "sync_pending_boards",
+                "sync_pending_offboards",
+            ]
+        );
+        assert!(calls.iter().all(|call| *call != "sync_pending_rounds"
+            && *call != "progress_pending_rounds"
+            && !call.contains("flush")
+            && !call.contains("refresh")));
     }
 }

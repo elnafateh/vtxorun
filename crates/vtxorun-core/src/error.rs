@@ -109,6 +109,15 @@ pub enum ArkgateError {
     #[error("no available vTXO can cover {0} sats")]
     NoSpendableVtxo(u64),
 
+    #[error("vtxo {outpoint} is locked in a pending refresh round (round={round_id:?}, movement={movement_id:?}, state={state:?}, reason={reason})")]
+    PendingRefreshConflict {
+        outpoint: String,
+        round_id: Option<String>,
+        movement_id: Option<String>,
+        state: Option<String>,
+        reason: String,
+    },
+
     #[error("idempotency key '{0}' already used with a different request payload")]
     IdempotencyConflict(String),
 

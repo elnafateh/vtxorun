@@ -486,6 +486,21 @@ pub struct DustChangeWarning {
     pub exit_floor_sats: u64,
 }
 
+/// A session/funding-adjacent vTXO detected as an input to a pending Bark
+/// refresh/non-interactive round. Exposed for operator visibility; vtxorun never
+/// auto-cancels or progresses the round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshConflict {
+    pub outpoint: OutPoint,
+    pub reason: String,
+    #[serde(default)]
+    pub round_id: Option<String>,
+    #[serde(default)]
+    pub movement_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
 /// Kind of signing or authorization action evaluated by the policy engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

@@ -6,7 +6,7 @@ use vtxorun_core::{
     compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, derive_treasury,
     ArkBackend, ArkOutputLock, ArkOutputSpec, ArkoorSubmission, ArkgateError, BackendError,
     DecisionId, DecisionOutcome, Destination, DiscoveredVtxo, DustChangeWarning, ExitFloorPolicy,
-    PolicyAction, PolicyDecision, PolicyError, PolicyLock, PolicySigner,
+    PolicyAction, PolicyDecision, PolicyError, PolicyLock, PolicySigner, RefreshConflict,
     RecoverySweepSubmission, Session, SessionFunding, SessionId, SessionStatus,
     SignArkoorSpendRequest, SignRecoverySweepRequest, UnassignedFunding, VtxoId, VtxoRecord,
     VtxoStatus,
@@ -19,7 +19,8 @@ use sha2::{Digest, Sha256};
 
 /// Expiry headroom required for a funding vTXO to be bound or spent.
 /// A vTXO is eligible only when `expiry_height > chain_tip + margin`.
-pub const DEFAULT_VTXO_EXPIRY_SAFETY_MARGIN_BLOCKS: u32 = 1;
+/// Defaults to Bark's typical refresh expiry threshold (28 blocks) plus a 4-block buffer.
+pub const DEFAULT_VTXO_EXPIRY_SAFETY_MARGIN_BLOCKS: u32 = 32;
 
 /// Source of the current unix timestamp used for expiry checks and sweep state changes.
 pub trait Clock: Send + Sync {
@@ -140,6 +141,10 @@ pub struct SessionDetails {
     pub funding_user_pubkey_hex: Option<String>,
     #[serde(default)]
     pub late_vtxos: Vec<UnassignedFunding>,
+    #[serde(default)]
+    pub pending_refresh_vtxos: Vec<OutPoint>,
+    #[serde(default)]
+    pub refresh_conflicts: Vec<RefreshConflict>,
 }
 
 fn build_session_details(
@@ -147,6 +152,7 @@ fn build_session_details(
     vtxos: Vec<VtxoRecord>,
     funding: Option<SessionFunding>,
     late_vtxos: Vec<UnassignedFunding>,
+    refresh_conflicts: Vec<RefreshConflict>,
 ) -> SessionDetails {
     let sweep_txid = vtxos
         .iter()
@@ -186,6 +192,10 @@ fn build_session_details(
         ),
         None => (None, None, None),
     };
+    let pending_refresh_vtxos = refresh_conflicts
+        .iter()
+        .map(|conflict| conflict.outpoint)
+        .collect();
     SessionDetails {
         session,
         vtxos,
@@ -196,6 +206,8 @@ fn build_session_details(
         funding_address_key_index,
         funding_user_pubkey_hex,
         late_vtxos,
+        pending_refresh_vtxos,
+        refresh_conflicts,
     }
 }
 
@@ -584,7 +596,20 @@ impl SessionManager {
             .store
             .list_unassigned_funding(Some(session_id))
             .await?;
-        Ok(build_session_details(session, vtxos, funding, late_vtxos))
+        let relevant: HashSet<OutPoint> = vtxos
+            .iter()
+            .map(|vtxo| vtxo.outpoint)
+            .chain(late_vtxos.iter().map(|late| late.outpoint))
+            .collect();
+        let mut refresh_conflicts = self.backend.list_pending_refresh_inputs().await?;
+        refresh_conflicts.retain(|conflict| relevant.contains(&conflict.outpoint));
+        Ok(build_session_details(
+            session,
+            vtxos,
+            funding,
+            late_vtxos,
+            refresh_conflicts,
+        ))
     }
 
     async fn record_late_funding(
@@ -659,13 +684,31 @@ impl SessionManager {
         let min_expiry = tip
             .height
             .saturating_add(self.expiry_safety_margin_blocks);
-        if session.status == SessionStatus::PendingFunding {
+        let pending_refresh_outpoints: HashSet<OutPoint> = self
+            .backend
+            .list_pending_refresh_inputs()
+            .await?
+            .into_iter()
+            .map(|conflict| conflict.outpoint)
+            .collect();
+        if session.status == SessionStatus::PendingFunding
+            && pending_refresh_outpoints.contains(&discovered.outpoint)
+        {
+            self.record_late_funding(
+                session_id,
+                &funding,
+                &discovered,
+                "PENDING_REFRESH_ROUND",
+                now,
+            )
+            .await?;
+        } else if session.status == SessionStatus::PendingFunding {
             if discovered.expiry_height <= min_expiry {
                 self.record_late_funding(
                     session_id,
                     &funding,
                     &discovered,
-                    "EXPIRY_TOO_CLOSE_AT_SYNC",
+                    "EXPIRY_WITHIN_REFRESH_THRESHOLD",
                     now,
                 )
                 .await?;
@@ -705,6 +748,34 @@ impl SessionManager {
         self.signer.recovery_pubkey().map(|pk| pk.to_string())
     }
 
+    async fn detect_bound_pending_refresh_conflicts(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<RefreshConflict>, ArkgateError> {
+        let existing = self.store.list_session_vtxos(session_id, None).await?;
+        let bound_available: Vec<OutPoint> = existing
+            .iter()
+            .filter(|vtxo| vtxo.status == VtxoStatus::Available)
+            .map(|vtxo| vtxo.outpoint)
+            .collect();
+        let conflicts = self.backend.list_pending_refresh_inputs().await?;
+        for bound in &bound_available {
+            if let Some(conflict) = conflicts
+                .iter()
+                .find(|conflict| conflict.outpoint == *bound)
+            {
+                return Err(ArkgateError::PendingRefreshConflict {
+                    outpoint: conflict.outpoint.to_string(),
+                    round_id: conflict.round_id.clone(),
+                    movement_id: conflict.movement_id.clone(),
+                    state: conflict.state.clone(),
+                    reason: conflict.reason.clone(),
+                });
+            }
+        }
+        Ok(conflicts)
+    }
+
     async fn sync_wallet_and_record_late_funding(
         &self,
         session_id: &SessionId,
@@ -723,15 +794,27 @@ impl SessionManager {
                 &funding.user_pubkey,
             )
             .await?;
+        let pending_refresh: HashSet<OutPoint> = self
+            .backend
+            .list_pending_refresh_inputs()
+            .await?
+            .into_iter()
+            .map(|conflict| conflict.outpoint)
+            .collect();
         for discovered_vtxo in discovered {
             if discovered_vtxo.user_pubkey != funding.user_pubkey {
                 continue;
             }
+            let effective_reason = if pending_refresh.contains(&discovered_vtxo.outpoint) {
+                "PENDING_REFRESH_ROUND"
+            } else {
+                reason
+            };
             self.record_late_funding(
                 session_id,
                 funding,
                 &discovered_vtxo,
-                reason,
+                effective_reason,
                 now,
             )
             .await?;
@@ -788,6 +871,9 @@ impl SessionManager {
                     now,
                 )
                 .await?;
+                let _ = self
+                    .detect_bound_pending_refresh_conflicts(session_id)
+                    .await?;
             }
             if terminal {
                 return Err(ArkgateError::InvalidRequest(format!(
@@ -832,6 +918,9 @@ impl SessionManager {
             .collect();
 
         self.backend.sync_wallet().await?;
+        let pending_refresh_conflicts = self
+            .detect_bound_pending_refresh_conflicts(session_id)
+            .await?;
 
         // Detect refresh/outpoint replacement for already-bound vTXOs. Bark's AutoRefreshStrategy
         // is pinned to Disabled, but scheduled delegated refreshes may still exist on older data.
@@ -877,6 +966,14 @@ impl SessionManager {
                 )));
             }
 
+            if pending_refresh_conflicts
+                .iter()
+                .any(|conflict| conflict.outpoint == discovered_vtxo.outpoint)
+            {
+                late_candidates.push((discovered_vtxo, "PENDING_REFRESH_ROUND"));
+                continue;
+            }
+
             if session.status == SessionStatus::PendingFunding {
                 if discovered_vtxo.policy_lock_hex != expected_lock {
                     return Err(PolicyError::InvalidChangePolicyLock {
@@ -886,7 +983,7 @@ impl SessionManager {
                     .into());
                 }
                 if discovered_vtxo.expiry_height <= min_expiry {
-                    late_candidates.push((discovered_vtxo, "EXPIRY_TOO_CLOSE_AT_SYNC"));
+                    late_candidates.push((discovered_vtxo, "EXPIRY_WITHIN_REFRESH_THRESHOLD"));
                     continue;
                 }
                 bind_candidates.push(discovered_vtxo);
@@ -985,6 +1082,7 @@ impl SessionManager {
         let min_expiry = tip
             .height
             .saturating_add(self.expiry_safety_margin_blocks);
+        let pending_refresh_conflicts = self.backend.list_pending_refresh_inputs().await?;
 
         let reservation = match self
             .store
@@ -995,6 +1093,7 @@ impl SessionManager {
                 cmd.amount_sats,
                 cmd.fee_sats,
                 min_expiry,
+                pending_refresh_conflicts,
                 now,
             )
             .await?

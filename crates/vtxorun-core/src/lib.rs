@@ -35,6 +35,6 @@ pub use treasury::{
 };
 pub use types::{
     DecisionId, DecisionOutcome, Destination, DustChangeWarning, ExitFloorPolicy, PolicyAction,
-    PolicyDecision, PolicyLock, RoundId, Session, SessionFunding, SessionId, SessionStatus,
-    UnassignedFunding, VtxoId, VtxoRecord, VtxoStatus,
+    PolicyDecision, PolicyLock, RefreshConflict, RoundId, Session, SessionFunding, SessionId,
+    SessionStatus, UnassignedFunding, VtxoId, VtxoRecord, VtxoStatus,
 };

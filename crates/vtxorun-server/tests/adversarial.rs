@@ -3410,25 +3410,29 @@ async fn funding_address_policy_pubkey_matching_ignores_unrelated_wallet_vtxos()
 #[tokio::test]
 async fn expiry_safety_margin_boundary_enforced_at_sync_and_spend_time() {
     let h = setup_harness().await;
-    // tip = 850_000, default margin = 1 => require expiry_height > 850_001.
-    let s1 = h
-        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
-        .await
-        .unwrap();
-    let lock1 = s1.policy_lock.canonical_lock_hex();
-    let rejected = h.backend.fund_session_vtxo_with_options(
-        s1.session_id.clone(),
-        10_000,
-        lock1,
-        850_001,
-        0,
-    );
-    let synced = h.manager.sync_session(&s1.session_id).await.unwrap();
-    assert_eq!(synced.session.status, SessionStatus::PendingFunding);
-    assert!(synced.vtxos.is_empty());
-    assert_eq!(synced.late_vtxos.len(), 1);
-    assert_eq!(synced.late_vtxos[0].outpoint, rejected.outpoint);
-    assert!(synced.late_vtxos[0].reason.contains("EXPIRY"));
+    // tip = 850_000, default margin = 32 => require expiry_height > 850_032.
+    for (index, expiry) in [850_028u32, 850_032u32].into_iter().enumerate() {
+        let session = h
+            .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
+            .await
+            .unwrap();
+        let rejected = h.backend.fund_session_vtxo_with_options(
+            session.session_id.clone(),
+            10_000,
+            session.policy_lock.canonical_lock_hex(),
+            expiry,
+            0,
+        );
+        let synced = h.manager.sync_session(&session.session_id).await.unwrap();
+        assert_eq!(synced.session.status, SessionStatus::PendingFunding);
+        assert!(synced.vtxos.is_empty(), "case {index} expiry {expiry} must not bind");
+        assert_eq!(synced.late_vtxos.len(), 1);
+        assert_eq!(synced.late_vtxos[0].outpoint, rejected.outpoint);
+        assert_eq!(
+            synced.late_vtxos[0].reason,
+            "EXPIRY_WITHIN_REFRESH_THRESHOLD"
+        );
+    }
 
     let s2 = h
         .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
@@ -3443,7 +3447,7 @@ async fn expiry_safety_margin_boundary_enforced_at_sync_and_spend_time() {
             session.session_id.clone(),
             10_000,
             session.policy_lock.canonical_lock_hex(),
-            850_002,
+            850_033,
             0,
         );
         let synced = h.manager.sync_session(&session.session_id).await.unwrap();
@@ -3451,7 +3455,7 @@ async fn expiry_safety_margin_boundary_enforced_at_sync_and_spend_time() {
         assert_eq!(synced.vtxos.len(), 1);
     }
 
-    // At tip 850_000, expiry 850_002 is above 850_001 and spendable.
+    // At tip 850_000, expiry 850_033 is above 850_032 and spendable.
     let ok = h
         .manager
         .authorize_spend(AuthorizeSpendCommand {
@@ -3467,7 +3471,7 @@ async fn expiry_safety_margin_boundary_enforced_at_sync_and_spend_time() {
         .unwrap();
     assert_eq!(ok.requested_sats, 5_000);
 
-    // Advance to tip 850_001: min exclusive = 850_002, so expiry 850_002 is now rejected.
+    // Advance to tip 850_001: min exclusive = 850_033, so expiry 850_033 is now rejected.
     h.advance(1, 600);
     let err = h
         .manager
@@ -4340,4 +4344,134 @@ async fn legacy_pending_session_is_rejected_without_allocation_or_binding_funds(
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(format!("{db_str}-wal"));
     let _ = std::fs::remove_file(format!("{db_str}-shm"));
+}
+
+#[tokio::test]
+async fn pending_refresh_candidate_is_late_unassigned_not_bound() {
+    let h = setup_harness().await;
+    let session = h
+        .create_session_with_treasury(pending_session_command(&h, 10_000, 1_700_010_000))
+        .await
+        .unwrap();
+    let lock_hex = session.policy_lock.canonical_lock_hex();
+    let candidate = h
+        .backend
+        .fund_session_vtxo(session.session_id.clone(), 10_000, lock_hex, 900_000);
+    let conflict = h.backend.mark_pending_refresh_input(
+        candidate.outpoint,
+        Some("15".to_string()),
+        Some("15".to_string()),
+        Some("delegated-pending".to_string()),
+    );
+
+    let synced = h.manager.sync_session(&session.session_id).await.unwrap();
+    assert_eq!(synced.session.status, SessionStatus::PendingFunding);
+    assert!(synced.vtxos.is_empty());
+    assert_eq!(synced.late_vtxos.len(), 1);
+    assert_eq!(synced.late_vtxos[0].outpoint, candidate.outpoint);
+    assert_eq!(synced.late_vtxos[0].reason, "PENDING_REFRESH_ROUND");
+    assert_eq!(synced.pending_refresh_vtxos, vec![candidate.outpoint]);
+    assert_eq!(synced.refresh_conflicts, vec![conflict.clone()]);
+    // Observation only: the pending round is still present and untouched.
+    assert_eq!(h.backend.pending_refresh_conflicts(), vec![conflict]);
+}
+
+#[tokio::test]
+async fn bound_vtxo_pending_refresh_conflict_returns_409_and_preserves_state() {
+    let h = setup_harness().await;
+    let session = create_funded_session(&h, 20_000, &[10_000], 144, 1_700_010_000).await;
+    let app = router(h.manager.clone());
+    let before = h.manager.get_session(&session.session_id).await.unwrap();
+    let bound = before.vtxos[0].clone();
+    let conflict = h.backend.mark_pending_refresh_input(
+        bound.outpoint,
+        Some("15".to_string()),
+        Some("15".to_string()),
+        Some("delegated-pending".to_string()),
+    );
+
+    let sync_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/sync", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::CONFLICT);
+    let sync_bytes = axum::body::to_bytes(sync_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let sync_text = String::from_utf8_lossy(&sync_bytes);
+    assert!(sync_text.contains("pending refresh round"), "{sync_text}");
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/sessions/{}", session.session_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_bytes = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let details: SessionDetails = serde_json::from_slice(&get_bytes).unwrap();
+    assert_eq!(details.session.status, SessionStatus::Active);
+    assert_eq!(details.vtxos.len(), 1);
+    assert_eq!(details.vtxos[0].outpoint, bound.outpoint);
+    assert_eq!(details.vtxos[0].status, VtxoStatus::Available);
+    assert_eq!(details.pending_refresh_vtxos, vec![bound.outpoint]);
+    assert_eq!(details.refresh_conflicts, vec![conflict.clone()]);
+
+    let signature = h.sign_spend(
+        &session.session_id,
+        &h.payee_ok,
+        4_000,
+        0,
+        "pending-refresh-spend",
+        None,
+    );
+    let spend_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sessions/{}/spend", session.session_id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "idempotency_key": "pending-refresh-spend",
+                        "destination": h.payee_ok.0,
+                        "amount_sats": 4_000,
+                        "fee_sats": 0,
+                        "agent_signature_hex": signature
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spend_resp.status(), StatusCode::CONFLICT);
+    let spend_bytes = axum::body::to_bytes(spend_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let spend_text = String::from_utf8_lossy(&spend_bytes);
+    assert!(spend_text.contains("pending refresh round"), "{spend_text}");
+
+    let after = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after.session.spent_sats, 0);
+    assert_eq!(after.session.reserved_sats, 0);
+    assert_eq!(after.vtxos, before.vtxos);
+    assert_eq!(after.refresh_conflicts, vec![conflict.clone()]);
+    assert_eq!(h.backend.pending_refresh_conflicts(), vec![conflict]);
+    assert!(h.backend.spent_outpoints().is_empty());
 }

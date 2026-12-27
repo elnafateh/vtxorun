@@ -4,7 +4,7 @@ use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::error::BackendError;
-use crate::types::{Destination, SessionId};
+use crate::types::{Destination, RefreshConflict, SessionId};
 
 /// Current L1 chain tip observed by the Ark backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +132,15 @@ pub trait ArkBackend: Send + Sync {
     /// skip refresh/outpoint-replacement detection in that case.
     async fn list_wallet_outpoints(&self) -> Result<Option<Vec<OutPoint>>, BackendError> {
         Ok(None)
+    }
+
+    /// Enumerates inputs of pending refresh/non-interactive rounds observed by the backend.
+    ///
+    /// These outpoints must never be bound as spendable funding, and spending them must fail
+    /// closed with a pending-refresh conflict. vtxorun exposes them but never cancels or
+    /// progresses the round itself.
+    async fn list_pending_refresh_inputs(&self) -> Result<Vec<RefreshConflict>, BackendError> {
+        Ok(Vec::new())
     }
 
     async fn list_session_vtxos(

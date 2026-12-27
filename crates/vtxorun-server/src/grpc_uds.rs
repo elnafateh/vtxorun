@@ -134,6 +134,9 @@ fn arkgate_status(err: ArkgateError) -> Status {
         ArkgateError::NoSpendableVtxo(amount) => {
             Status::aborted(format!("no available vTXO can cover {amount} sats"))
         }
+        ArkgateError::PendingRefreshConflict { .. } => {
+            Status::aborted(err.to_string())
+        }
         ArkgateError::Policy(PolicyError::SigningFailed(message)) => Status::internal(message),
         ArkgateError::Policy(err) => Status::permission_denied(err.to_string()),
         ArkgateError::State(err) => Status::aborted(err.to_string()),
