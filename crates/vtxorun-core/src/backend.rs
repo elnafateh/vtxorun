@@ -78,6 +78,8 @@ pub struct WalletMovementSummary {
     pub destination: Option<String>,
     pub sent_sats: u64,
     pub txid: Option<String>,
+    #[serde(default)]
+    pub payment_hash_hex: Option<String>,
 }
 
 /// Dedicated per-session Ark wallet abstraction (backed 1:1 by a `bark::Wallet` in production
@@ -128,6 +130,25 @@ pub trait SessionWallet: Send + Sync {
         &self,
         bolt11: &str,
         user_amount_sats: Option<u64>,
+        wait: bool,
+        retry_for_secs: Option<u64>,
+    ) -> Result<LightningPayReceipt, BackendError>;
+
+    /// Pays a verified BOLT12 Offer (`lno1...`) via the ASP's onion invoice-request flow.
+    async fn pay_lightning_offer(
+        &self,
+        offer: &str,
+        user_amount_sats: Option<u64>,
+        wait: bool,
+        retry_for_secs: Option<u64>,
+    ) -> Result<LightningPayReceipt, BackendError>;
+
+    /// Resolves and pays a validated public Lightning Address (`user@domain`).
+    async fn pay_lightning_address(
+        &self,
+        address: &str,
+        amount_sats: u64,
+        comment: Option<&str>,
         wait: bool,
         retry_for_secs: Option<u64>,
     ) -> Result<LightningPayReceipt, BackendError>;

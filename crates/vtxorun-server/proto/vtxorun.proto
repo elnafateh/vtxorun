@@ -159,6 +159,9 @@ message PayLightningRequest {
   optional bool wait = 8;
   optional uint64 retry_for_secs = 9;
   string agent_signature_hex = 10;
+  optional string offer = 11;
+  optional string lightning_address = 12;
+  optional string comment = 13;
 }
 
 message PayLightningResponse {
@@ -179,6 +182,8 @@ message PayLightningResponse {
   bool replayed = 15;
   string payment_intent_digest_hex = 16;
   PolicyCoSignArtifactMessage policy_cosign = 17;
+  optional string offer_id_hex = 18;
+  optional string lightning_address = 19;
 }
 
 message RecoverRequest {

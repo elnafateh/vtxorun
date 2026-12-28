@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::error::PolicyError;
 use crate::signer::{
     compute_session_recovery_sweep_digest, ArkoorSpendSignature, CosignRoundTreeRequest,
-    ForfeitSignature, LightningPaymentSignature, PolicySigner, RoundTreeCosignature,
-    SessionRecoverySignature, SignArkoorSpendRequest, SignForfeitTxRequest,
+    ForfeitSignature, LightningPayTarget, LightningPaymentSignature, PolicySigner,
+    RoundTreeCosignature, SessionRecoverySignature, SignArkoorSpendRequest, SignForfeitTxRequest,
     SignLightningPaymentRequest, SignSessionRecoveryRequest,
 };
 use crate::types::{bytes_to_hex, SessionStatus};
@@ -93,8 +93,46 @@ fn compute_lightning_pay_policy_digest(req: &SignLightningPaymentRequest) -> [u8
     hasher.update(b"vtxorun:lightning_pay:v1:");
     hash_bytes(&mut hasher, req.session.session_id.0.as_bytes());
     hash_bytes(&mut hasher, req.idempotency_key.as_bytes());
-    hash_bytes(&mut hasher, req.payment_hash_hex.to_ascii_lowercase().as_bytes());
-    hash_bytes(&mut hasher, req.payee_pubkey_hex.to_ascii_lowercase().as_bytes());
+    match &req.target {
+        LightningPayTarget::Bolt11 {
+            payment_hash_hex,
+            payee_pubkey_hex,
+        } => {
+            hasher.update([0u8]);
+            hash_bytes(&mut hasher, payment_hash_hex.to_ascii_lowercase().as_bytes());
+            hash_bytes(&mut hasher, payee_pubkey_hex.to_ascii_lowercase().as_bytes());
+        }
+        LightningPayTarget::Bolt12Offer {
+            offer_id_hex,
+            issuer_pubkey_hex,
+        } => {
+            hasher.update([1u8]);
+            hash_bytes(&mut hasher, offer_id_hex.to_ascii_lowercase().as_bytes());
+            match issuer_pubkey_hex {
+                Some(pk) => {
+                    hasher.update([1u8]);
+                    hash_bytes(&mut hasher, pk.to_ascii_lowercase().as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+        }
+        LightningPayTarget::LightningAddress {
+            address,
+            domain,
+            comment,
+        } => {
+            hasher.update([2u8]);
+            hash_bytes(&mut hasher, address.to_ascii_lowercase().as_bytes());
+            hash_bytes(&mut hasher, domain.to_ascii_lowercase().as_bytes());
+            match comment {
+                Some(c) => {
+                    hasher.update([1u8]);
+                    hash_bytes(&mut hasher, c.as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+        }
+    }
     hasher.update(req.invoice_amount_sats.to_be_bytes());
     hasher.update(req.max_fee_sats.to_be_bytes());
     match &req.macaroon {
@@ -248,10 +286,41 @@ impl PolicySigner for InProcessPolicySigner {
             ));
         }
 
-        if !req.session.is_lightning_payee_allowlisted(&req.payee_pubkey_hex) {
-            return Err(PolicyError::LightningPayeeNotAllowlisted(
-                req.payee_pubkey_hex.clone(),
-            ));
+        match &req.target {
+            LightningPayTarget::Bolt11 {
+                payee_pubkey_hex, ..
+            } => {
+                if !req.session.is_lightning_payee_allowlisted(payee_pubkey_hex) {
+                    return Err(PolicyError::LightningPayeeNotAllowlisted(
+                        payee_pubkey_hex.clone(),
+                    ));
+                }
+            }
+            LightningPayTarget::Bolt12Offer {
+                offer_id_hex,
+                issuer_pubkey_hex,
+            } => {
+                if !req
+                    .session
+                    .is_bolt12_offer_allowlisted(offer_id_hex, issuer_pubkey_hex.as_deref())
+                {
+                    return Err(PolicyError::LightningPayeeNotAllowlisted(format!(
+                        "offer:{offer_id_hex}"
+                    )));
+                }
+            }
+            LightningPayTarget::LightningAddress {
+                address, domain, ..
+            } => {
+                if !req
+                    .session
+                    .is_lightning_address_allowlisted(address, domain)
+                {
+                    return Err(PolicyError::LightningPayeeNotAllowlisted(format!(
+                        "addr:{address}"
+                    )));
+                }
+            }
         }
 
         if req.session.policy_lock.policy_pubkey != self.policy_pubkey {

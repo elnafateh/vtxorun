@@ -7,9 +7,9 @@ use std::sync::Arc;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use vtxorun_core::{
-    compute_lightning_pay_intent_digest, compute_recovery_intent_digest,
-    compute_spend_intent_digest, Destination, PendingRoundSummary, PolicyError, PolicyLock,
-    RecoveryMode, Session, SessionBalance, SessionId, VtxorunError, WalletVtxoSummary,
+    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, PendingRoundSummary,
+    PolicyError, PolicyLock, RecoveryMode, Session, SessionBalance, SessionId, VtxorunError,
+    WalletVtxoSummary,
 };
 
 use crate::manager::{
@@ -286,6 +286,8 @@ fn pay_lightning_response(auth: LightningPaymentAuthorization) -> proto::PayLigh
         replayed: auth.replayed,
         payment_intent_digest_hex: auth.payment_intent_digest_hex,
         policy_cosign: Some(co_sign_message(auth.policy_cosign)),
+        offer_id_hex: auth.offer_id_hex,
+        lightning_address: auth.lightning_address,
     }
 }
 
@@ -485,23 +487,19 @@ impl ControlPlane for ControlPlaneService {
             .await
             .map_err(vtxorun_status)?
             .session;
-        let resolved = self
+        let target = self
             .manager
-            .resolve_lightning_input(
+            .resolve_lightning_target(
                 req.www_authenticate.as_deref(),
                 req.invoice.as_deref(),
                 req.macaroon.as_deref(),
+                req.offer.as_deref(),
+                req.lightning_address.as_deref(),
+                req.comment.as_deref(),
                 req.amount_sats,
             )
             .map_err(vtxorun_status)?;
-        let digest = compute_lightning_pay_intent_digest(
-            &session_id,
-            &resolved.parsed.payment_hash_hex,
-            resolved.parsed.amount_sats,
-            max_fee_sats,
-            resolved.l402_macaroon.as_deref(),
-            &req.idempotency_key,
-        );
+        let digest = target.intent_digest(&session_id, max_fee_sats, &req.idempotency_key);
         if let Err(err) = verify_agent_spend_signature(
             &session.policy_lock.agent_pubkey,
             digest,
@@ -531,6 +529,9 @@ impl ControlPlane for ControlPlaneService {
                 www_authenticate: req.www_authenticate,
                 invoice: req.invoice,
                 macaroon: req.macaroon,
+                offer: req.offer,
+                lightning_address: req.lightning_address,
+                comment: req.comment,
                 amount_sats: req.amount_sats,
                 max_fee_sats,
                 wait: req.wait.unwrap_or(true),

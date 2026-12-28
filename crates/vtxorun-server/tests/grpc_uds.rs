@@ -6,15 +6,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::hashes::{sha256, Hash};
+use lightning::offers::offer::OfferBuilder;
 use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
 use secp256k1::{Keypair, Message, PublicKey, Secp256k1, SecretKey};
 use tokio::sync::oneshot;
 use tonic::transport::Endpoint;
 use tonic::Code;
 use vtxorun_core::{
+    compute_bolt12_offer_pay_intent_digest, compute_lightning_address_pay_intent_digest,
     compute_lightning_pay_intent_digest, compute_recovery_intent_digest,
-    compute_spend_intent_digest, Destination, InProcessPolicySigner, MockWalletProvider,
-    RecoveryMode, SessionId, SessionWalletProvider,
+    compute_spend_intent_digest, parse_and_verify_bolt12_offer, Destination, InProcessPolicySigner,
+    MockWalletProvider, RecoveryMode, SessionId, SessionWalletProvider,
 };
 use vtxorun_server::grpc_uds::{proto, ControlPlaneClient, UdsServer};
 use vtxorun_server::{Clock, SessionManager};
@@ -558,6 +560,9 @@ async fn grpc_pay_lightning_l402_validation_replay_and_fee_cap() {
             wait: Some(true),
             retry_for_secs: None,
             agent_signature_hex: agent_sig.clone(),
+            offer: None,
+            lightning_address: None,
+            comment: None,
         })
         .await
         .unwrap_err();
@@ -577,6 +582,9 @@ async fn grpc_pay_lightning_l402_validation_replay_and_fee_cap() {
             wait: Some(true),
             retry_for_secs: None,
             agent_signature_hex: bad_role_sig,
+            offer: None,
+            lightning_address: None,
+            comment: None,
         })
         .await
         .unwrap_err();
@@ -594,6 +602,9 @@ async fn grpc_pay_lightning_l402_validation_replay_and_fee_cap() {
         wait: Some(true),
         retry_for_secs: None,
         agent_signature_hex: agent_sig,
+        offer: None,
+        lightning_address: None,
+        comment: None,
     };
     let paid = client
         .pay_lightning(pay_req.clone())
@@ -627,6 +638,102 @@ async fn grpc_pay_lightning_l402_validation_replay_and_fee_cap() {
         .into_inner();
     assert_eq!(details.session.as_ref().unwrap().spent_sats, 123);
     assert_eq!(details.session.as_ref().unwrap().reserved_sats, 0);
+
+    // 5. gRPC PayLightning with BOLT12 Offer and Lightning Address on an `ln:any` session.
+    let mut req2 = create_request(&h, 1_700_010_000, "grpc-ln-any");
+    req2.allowlisted_destinations = vec!["ln:any".to_string()];
+    let s2 = client.create_session(req2).await.unwrap().into_inner();
+    let sid2 = SessionId(s2.session_id.clone());
+    h.provider.fund_spendable(&sid2, 10_000, 900_000);
+    h.provider.set_lightning_fee_sats(&sid2, 4);
+    client
+        .sync_session(proto::SyncSessionRequest {
+            session_id: s2.session_id.clone(),
+        })
+        .await
+        .unwrap();
+
+    let offer_raw = OfferBuilder::new(payee_pk)
+        .chain(bitcoin::Network::Signet)
+        .amount_msats(250_000)
+        .build()
+        .unwrap()
+        .to_string();
+    let parsed_offer =
+        parse_and_verify_bolt12_offer(&offer_raw, bitcoin::Network::Signet, None, 1_700_000_000)
+            .unwrap();
+    let offer_sig = h.sign_digest(
+        &h.agent_sk,
+        compute_bolt12_offer_pay_intent_digest(
+            &sid2,
+            &parsed_offer.offer_id_hex,
+            250,
+            30,
+            "grpc-offer-1",
+        ),
+    );
+    let offer_resp = client
+        .pay_lightning(proto::PayLightningRequest {
+            session_id: s2.session_id.clone(),
+            idempotency_key: "grpc-offer-1".to_string(),
+            www_authenticate: None,
+            invoice: None,
+            macaroon: None,
+            offer: Some(offer_raw),
+            lightning_address: None,
+            comment: None,
+            amount_sats: None,
+            max_fee_sats: Some(30),
+            wait: Some(true),
+            retry_for_secs: None,
+            agent_signature_hex: offer_sig,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(offer_resp.status, "PAID");
+    assert_eq!(
+        offer_resp.offer_id_hex.as_deref(),
+        Some(parsed_offer.offer_id_hex.as_str())
+    );
+    assert_eq!(offer_resp.total_spent_sats, 254);
+
+    let addr_sig = h.sign_digest(
+        &h.agent_sk,
+        compute_lightning_address_pay_intent_digest(
+            &sid2,
+            "bob@example.org",
+            150,
+            20,
+            Some("grpc"),
+            "grpc-addr-1",
+        ),
+    );
+    let addr_resp = client
+        .pay_lightning(proto::PayLightningRequest {
+            session_id: s2.session_id.clone(),
+            idempotency_key: "grpc-addr-1".to_string(),
+            www_authenticate: None,
+            invoice: None,
+            macaroon: None,
+            offer: None,
+            lightning_address: Some("bob@example.org".to_string()),
+            comment: Some("grpc".to_string()),
+            amount_sats: Some(150),
+            max_fee_sats: Some(20),
+            wait: Some(true),
+            retry_for_secs: None,
+            agent_signature_hex: addr_sig,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(addr_resp.status, "PAID");
+    assert_eq!(
+        addr_resp.lightning_address.as_deref(),
+        Some("bob@example.org")
+    );
+    assert_eq!(addr_resp.total_spent_sats, 154);
 
     shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();

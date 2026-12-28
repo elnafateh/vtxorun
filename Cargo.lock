@@ -3838,6 +3838,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vtxorun-client"
+version = "0.1.0"
+dependencies = [
+ "axum 0.7.9",
+ "bitcoin",
+ "lightning",
+ "lightning-invoice",
+ "reqwest",
+ "secp256k1 0.29.100",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "vtxorun-core",
+ "vtxorun-server",
+ "vtxorun-store",
+]
+
+[[package]]
 name = "vtxorun-core"
 version = "0.1.0"
 dependencies = [
@@ -3845,7 +3866,9 @@ dependencies = [
  "async-trait",
  "bark-wallet",
  "bitcoin",
+ "lightning",
  "lightning-invoice",
+ "lnurl-rs",
  "secp256k1 0.29.100",
  "serde",
  "sha2",
@@ -3863,6 +3886,7 @@ dependencies = [
  "axum 0.7.9",
  "bip39",
  "bitcoin",
+ "lightning",
  "lightning-invoice",
  "prost",
  "rusqlite",

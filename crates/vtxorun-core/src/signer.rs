@@ -34,13 +34,30 @@ pub struct ArkoorSpendSignature {
     pub exit_floor_sats: u64,
 }
 
-/// Request payload sent across the signing boundary for a Lightning / L402 payment.
+/// Target identity for a policy-signed Lightning payment (BOLT11, BOLT12 Offer, or Lightning Address).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LightningPayTarget {
+    Bolt11 {
+        payment_hash_hex: String,
+        payee_pubkey_hex: String,
+    },
+    Bolt12Offer {
+        offer_id_hex: String,
+        issuer_pubkey_hex: Option<String>,
+    },
+    LightningAddress {
+        address: String,
+        domain: String,
+        comment: Option<String>,
+    },
+}
+
+/// Request payload sent across the signing boundary for a Lightning / L402 / BOLT12 / LN-Address payment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignLightningPaymentRequest {
     pub session: Session,
     pub idempotency_key: String,
-    pub payment_hash_hex: String,
-    pub payee_pubkey_hex: String,
+    pub target: LightningPayTarget,
     pub invoice_amount_sats: u64,
     pub estimated_fee_sats: u64,
     pub max_fee_sats: u64,
@@ -240,6 +257,99 @@ pub fn compute_lightning_pay_intent_digest_hex(
         invoice_amount_sats,
         max_fee_sats,
         macaroon,
+        idempotency_key,
+    ))
+}
+
+/// Canonical, domain-separated digest of a BOLT12 Offer payment intent signed by the agent key.
+pub fn compute_bolt12_offer_pay_intent_digest(
+    session_id: &SessionId,
+    offer_id_hex: &str,
+    amount_sats: u64,
+    max_fee_sats: u64,
+    idempotency_key: &str,
+) -> [u8; 32] {
+    fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"vtxorun:bolt12_offer_pay_intent:v1:");
+    hash_bytes(&mut hasher, session_id.0.as_bytes());
+    hash_bytes(&mut hasher, offer_id_hex.to_ascii_lowercase().as_bytes());
+    hasher.update(amount_sats.to_be_bytes());
+    hasher.update(max_fee_sats.to_be_bytes());
+    hash_bytes(&mut hasher, idempotency_key.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Hex-encoded canonical BOLT12 Offer payment intent digest.
+pub fn compute_bolt12_offer_pay_intent_digest_hex(
+    session_id: &SessionId,
+    offer_id_hex: &str,
+    amount_sats: u64,
+    max_fee_sats: u64,
+    idempotency_key: &str,
+) -> String {
+    bytes_to_hex(&compute_bolt12_offer_pay_intent_digest(
+        session_id,
+        offer_id_hex,
+        amount_sats,
+        max_fee_sats,
+        idempotency_key,
+    ))
+}
+
+/// Canonical, domain-separated digest of a Lightning Address payment intent signed by the agent key.
+pub fn compute_lightning_address_pay_intent_digest(
+    session_id: &SessionId,
+    normalized_address: &str,
+    amount_sats: u64,
+    max_fee_sats: u64,
+    comment: Option<&str>,
+    idempotency_key: &str,
+) -> [u8; 32] {
+    fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"vtxorun:lightning_address_pay_intent:v1:");
+    hash_bytes(&mut hasher, session_id.0.as_bytes());
+    hash_bytes(
+        &mut hasher,
+        normalized_address.trim().to_ascii_lowercase().as_bytes(),
+    );
+    hasher.update(amount_sats.to_be_bytes());
+    hasher.update(max_fee_sats.to_be_bytes());
+    match comment {
+        Some(c) if !c.is_empty() => {
+            hasher.update([1u8]);
+            hash_bytes(&mut hasher, c.as_bytes());
+        }
+        _ => hasher.update([0u8]),
+    }
+    hash_bytes(&mut hasher, idempotency_key.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Hex-encoded canonical Lightning Address payment intent digest.
+pub fn compute_lightning_address_pay_intent_digest_hex(
+    session_id: &SessionId,
+    normalized_address: &str,
+    amount_sats: u64,
+    max_fee_sats: u64,
+    comment: Option<&str>,
+    idempotency_key: &str,
+) -> String {
+    bytes_to_hex(&compute_lightning_address_pay_intent_digest(
+        session_id,
+        normalized_address,
+        amount_sats,
+        max_fee_sats,
+        comment,
         idempotency_key,
     ))
 }

@@ -4,7 +4,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ark::lightning::{Bolt11Invoice, PaymentHash};
+use ark::lightning::{Bolt11Invoice, Offer, PaymentHash};
 use ark::Address as ArkAddress;
 use async_trait::async_trait;
 use bark::actions::lightning::pay::LightningSendState;
@@ -17,6 +17,7 @@ use bark::{
     AutoRefreshStrategy, Config, LightningSendOptions, OpenWalletArgs, Wallet, WalletSeed,
 };
 use bitcoin::{Address as BitcoinAddress, Amount, FeeRate, Network};
+use lnurl::lightning_address::LightningAddress;
 use secp256k1::schnorr::Signature as SchnorrSignature;
 use secp256k1::{Message, Secp256k1};
 use tokio::sync::{Mutex, OnceCell, RwLock};
@@ -29,6 +30,7 @@ use crate::error::BackendError;
 use crate::kdf::{
     derive_onchain_cpfp_seed, derive_session_bark_seed, validate_session_id_for_path,
 };
+use crate::l402::{is_public_ip, parse_and_verify_lightning_address};
 use crate::signer::compute_session_recovery_sweep_digest;
 use crate::types::{
     bytes_to_hex, AutoRefreshMode, Destination, LightningPaymentStatus, OnchainCpfpInfo,
@@ -678,6 +680,166 @@ impl SessionWallet for BarkSessionWallet {
         }
     }
 
+    async fn pay_lightning_offer(
+        &self,
+        offer_raw: &str,
+        user_amount_sats: Option<u64>,
+        wait: bool,
+        retry_for_secs: Option<u64>,
+    ) -> Result<LightningPayReceipt, BackendError> {
+        let offer = Offer::from_str(offer_raw.trim()).map_err(|e| {
+            BackendError::TxRejected(format!("invalid BOLT12 offer for bark payment: {e:?}"))
+        })?;
+        let pre_cursor = self.last_movement_id().await.ok().flatten();
+        let opts = LightningSendOptions::default()
+            .wait(wait)
+            .retry_for(retry_for_secs.map(Duration::from_secs));
+
+        match self
+            .wallet
+            .pay_lightning_offer_with(offer, user_amount_sats.map(Amount::from_sat), opts)
+            .await
+        {
+            Ok(invoice) => {
+                let payment_hash = invoice.payment_hash();
+                let state = self
+                    .wallet
+                    .lightning_send_state(payment_hash)
+                    .await
+                    .map_err(|e| {
+                        BackendError::Internal(format!(
+                            "bark lightning_send_state lookup failed: {e:#}"
+                        ))
+                    })?;
+                if let Some(receipt) = self
+                    .build_lightning_receipt(payment_hash, state, user_amount_sats)
+                    .await?
+                {
+                    return Ok(receipt);
+                }
+                Err(BackendError::TxRejected(
+                    "bark BOLT12 offer payment did not settle and HTLCs were revoked".to_string(),
+                ))
+            }
+            Err(err) => {
+                // Safety check: if Bark already locked an HTLC or settled before returning Err,
+                // surface the live receipt so we never prematurely release budget reservations.
+                if let Ok(new_mvs) = self.history_since(pre_cursor).await {
+                    if let Some(hash_hex) = new_mvs
+                        .into_iter()
+                        .rev()
+                        .find_map(|mv| mv.payment_hash_hex)
+                    {
+                        if let Ok(hash) = PaymentHash::from_str(&hash_hex) {
+                            if let Ok(state) = self.wallet.lightning_send_state(hash).await {
+                                if let Some(receipt) = self
+                                    .build_lightning_receipt(hash, state, user_amount_sats)
+                                    .await?
+                                {
+                                    return Ok(receipt);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(BackendError::TxRejected(format!(
+                    "bark BOLT12 offer payment failed: {err:#}"
+                )))
+            }
+        }
+    }
+
+    async fn pay_lightning_address(
+        &self,
+        address: &str,
+        amount_sats: u64,
+        comment: Option<&str>,
+        wait: bool,
+        retry_for_secs: Option<u64>,
+    ) -> Result<LightningPayReceipt, BackendError> {
+        let parsed = parse_and_verify_lightning_address(address, Some(amount_sats), comment)
+            .map_err(|e| BackendError::TxRejected(e.to_string()))?;
+
+        // Anti-SSRF DNS guard: resolve host before contacting the LNURL-pay endpoint and reject
+        // any private, loopback, link-local (169.254.0.0/16), or non-routable address.
+        let addrs: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((parsed.domain.as_str(), 443))
+                .await
+                .map_err(|e| {
+                    BackendError::Unavailable(format!(
+                        "failed to resolve lightning_address domain '{}': {e}",
+                        parsed.domain
+                    ))
+                })?
+                .collect();
+        if addrs.is_empty() || addrs.iter().any(|sa| !is_public_ip(sa.ip())) {
+            return Err(BackendError::TxRejected(format!(
+                "lightning_address domain '{}' resolved to a non-public IP address",
+                parsed.domain
+            )));
+        }
+
+        let lnaddr = LightningAddress::from_str(&parsed.normalized).map_err(|e| {
+            BackendError::TxRejected(format!("invalid lightning address '{}': {e}", parsed.normalized))
+        })?;
+        let pre_cursor = self.last_movement_id().await.ok().flatten();
+        let opts = LightningSendOptions::default()
+            .wait(wait)
+            .retry_for(retry_for_secs.map(Duration::from_secs));
+
+        match self
+            .wallet
+            .pay_lightning_address_with(&lnaddr, Amount::from_sat(amount_sats), comment, opts)
+            .await
+        {
+            Ok(invoice) => {
+                let payment_hash = invoice.payment_hash();
+                let state = self
+                    .wallet
+                    .lightning_send_state(payment_hash)
+                    .await
+                    .map_err(|e| {
+                        BackendError::Internal(format!(
+                            "bark lightning_send_state lookup failed: {e:#}"
+                        ))
+                    })?;
+                if let Some(receipt) = self
+                    .build_lightning_receipt(payment_hash, state, Some(amount_sats))
+                    .await?
+                {
+                    return Ok(receipt);
+                }
+                Err(BackendError::TxRejected(
+                    "bark lightning address payment did not settle and HTLCs were revoked"
+                        .to_string(),
+                ))
+            }
+            Err(err) => {
+                if let Ok(new_mvs) = self.history_since(pre_cursor).await {
+                    if let Some(hash_hex) = new_mvs
+                        .into_iter()
+                        .rev()
+                        .find_map(|mv| mv.payment_hash_hex)
+                    {
+                        if let Ok(hash) = PaymentHash::from_str(&hash_hex) {
+                            if let Ok(state) = self.wallet.lightning_send_state(hash).await {
+                                if let Some(receipt) = self
+                                    .build_lightning_receipt(hash, state, Some(amount_sats))
+                                    .await?
+                                {
+                                    return Ok(receipt);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(BackendError::TxRejected(format!(
+                    "bark lightning address payment failed: {err:#}"
+                )))
+            }
+        }
+    }
+
     async fn check_lightning_payment(
         &self,
         payment_hash_hex: &str,
@@ -1003,6 +1165,9 @@ impl SessionWallet for BarkSessionWallet {
                 .iter()
                 .map(|d| d.amount.to_sat())
                 .sum::<u64>();
+            let payment_hash_hex = mv
+                .lightning_payment_hash()
+                .map(|h| bytes_to_hex(h.as_ref()));
             out.push(WalletMovementSummary {
                 movement_id: mid,
                 kind: format!("{}:{}", mv.subsystem.name, mv.subsystem.kind),
@@ -1010,6 +1175,7 @@ impl SessionWallet for BarkSessionWallet {
                 destination,
                 sent_sats,
                 txid: Some(format!("bark:movement:{}", mv.id.0)),
+                payment_hash_hex,
             });
         }
         out.sort_by_key(|m| m.movement_id);

@@ -694,6 +694,7 @@ impl MockWalletProvider {
             destination: Some(destination.0.clone()),
             sent_sats: amount_sats,
             txid: Some(txid),
+            payment_hash_hex: None,
         };
         guard.movements.push(summary.clone());
         summary
@@ -703,6 +704,158 @@ impl MockWalletProvider {
 struct MockSessionWallet {
     global: Arc<RwLock<MockGlobalState>>,
     wallet: Arc<RwLock<MockSessionWalletState>>,
+}
+
+fn execute_mock_lightning_send(
+    guard: &mut MockSessionWalletState,
+    payment_hash_hex: String,
+    invoice_amount_sats: u64,
+    dest_label: &str,
+) -> Result<LightningPayReceipt, BackendError> {
+    if let Some(existing) = guard.lightning_payments.get(&payment_hash_hex) {
+        return Ok(LightningPayReceipt {
+            status: existing.status,
+            payment_hash_hex: existing.payment_hash_hex.clone(),
+            preimage_hex: existing.preimage_hex.clone(),
+            invoice_amount_sats: existing.invoice_amount_sats,
+            fee_sats: existing.fee_sats,
+            movement_id: Some(existing.movement_id.clone()),
+        });
+    }
+
+    let fee_sats = guard.lightning_fee_sats;
+    let total_needed = invoice_amount_sats.saturating_add(fee_sats);
+    let outcome = guard.next_lightning_outcome;
+    if outcome == MockLightningOutcome::FailRevoked {
+        guard.next_lightning_outcome = MockLightningOutcome::Paid;
+        return Err(BackendError::TxRejected(
+            "simulated Lightning route failed and HTLCs revoked".to_string(),
+        ));
+    }
+
+    let mut candidate_indices: Vec<usize> = guard
+        .vtxos
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.bucket == MockVtxoBucket::Spendable)
+        .map(|(idx, _)| idx)
+        .collect();
+    candidate_indices
+        .sort_by_key(|&idx| (guard.vtxos[idx].expiry_height, guard.vtxos[idx].amount_sats));
+
+    let mut selected = Vec::new();
+    let mut total_in = 0u64;
+    for idx in candidate_indices {
+        selected.push(idx);
+        total_in = total_in.saturating_add(guard.vtxos[idx].amount_sats);
+        if total_in >= total_needed {
+            break;
+        }
+    }
+    if total_in < total_needed {
+        return Err(BackendError::TxRejected(format!(
+            "insufficient spendable balance for lightning: have {total_in}, need {total_needed}"
+        )));
+    }
+
+    guard.movement_counter += 1;
+    let mid = guard.movement_counter;
+    let movement_id = format!("mock:movement:{mid}");
+
+    match outcome {
+        MockLightningOutcome::Pending => {
+            guard.next_lightning_outcome = MockLightningOutcome::Paid;
+            let mut locked_outpoints = Vec::new();
+            for &idx in &selected {
+                guard.vtxos[idx].bucket = MockVtxoBucket::PendingLightning;
+                locked_outpoints.push(guard.vtxos[idx].outpoint);
+            }
+            let entry = MockLightningEntry {
+                payment_hash_hex: payment_hash_hex.clone(),
+                preimage_hex: None,
+                invoice_amount_sats,
+                fee_sats,
+                status: LightningPaymentStatus::Pending,
+                movement_id: movement_id.clone(),
+                locked_outpoints,
+            };
+            guard
+                .lightning_payments
+                .insert(payment_hash_hex.clone(), entry);
+            guard.movements.push(WalletMovementSummary {
+                movement_id: mid,
+                kind: "lightning-send".to_string(),
+                status: "pending".to_string(),
+                destination: Some(dest_label.to_string()),
+                sent_sats: invoice_amount_sats,
+                txid: Some(movement_id.clone()),
+                payment_hash_hex: Some(payment_hash_hex.clone()),
+            });
+            Ok(LightningPayReceipt {
+                status: LightningPaymentStatus::Pending,
+                payment_hash_hex,
+                preimage_hex: None,
+                invoice_amount_sats,
+                fee_sats,
+                movement_id: Some(movement_id),
+            })
+        }
+        MockLightningOutcome::Paid => {
+            let mut max_expiry = 0u32;
+            let mut max_depth = 0u16;
+            for &idx in &selected {
+                guard.vtxos[idx].bucket = MockVtxoBucket::Spent;
+                max_expiry = max_expiry.max(guard.vtxos[idx].expiry_height);
+                max_depth = max_depth.max(guard.vtxos[idx].exit_depth);
+            }
+            let change_sats = total_in - total_needed;
+            if change_sats > 0 {
+                let change_outpoint = guard.next_outpoint("ln_change");
+                let change_pubkey = guard.next_pubkey();
+                guard.vtxos.push(MockVtxo {
+                    outpoint: change_outpoint,
+                    amount_sats: change_sats,
+                    expiry_height: max_expiry,
+                    exit_depth: max_depth.saturating_add(1),
+                    user_pubkey: change_pubkey,
+                    bucket: MockVtxoBucket::Spendable,
+                });
+            }
+            let preimage_bytes: [u8; 32] =
+                Sha256::digest(format!("mock-preimage:{payment_hash_hex}").as_bytes()).into();
+            let preimage_hex = bytes_to_hex(&preimage_bytes);
+            let entry = MockLightningEntry {
+                payment_hash_hex: payment_hash_hex.clone(),
+                preimage_hex: Some(preimage_hex.clone()),
+                invoice_amount_sats,
+                fee_sats,
+                status: LightningPaymentStatus::Paid,
+                movement_id: movement_id.clone(),
+                locked_outpoints: Vec::new(),
+            };
+            guard
+                .lightning_payments
+                .insert(payment_hash_hex.clone(), entry);
+            guard.movements.push(WalletMovementSummary {
+                movement_id: mid,
+                kind: "lightning-send".to_string(),
+                status: "successful".to_string(),
+                destination: Some(dest_label.to_string()),
+                sent_sats: invoice_amount_sats,
+                txid: Some(movement_id.clone()),
+                payment_hash_hex: Some(payment_hash_hex.clone()),
+            });
+            Ok(LightningPayReceipt {
+                status: LightningPaymentStatus::Paid,
+                payment_hash_hex,
+                preimage_hex: Some(preimage_hex),
+                invoice_amount_sats,
+                fee_sats,
+                movement_id: Some(movement_id),
+            })
+        }
+        MockLightningOutcome::FailRevoked => unreachable!("handled above"),
+    }
 }
 
 #[async_trait]
@@ -897,6 +1050,7 @@ impl SessionWallet for MockSessionWallet {
             destination: Some(destination.0.clone()),
             sent_sats: amount_sats,
             txid: Some(arkoor_txid.clone()),
+            payment_hash_hex: None,
         });
 
         Ok(ArkoorSendReceipt {
@@ -938,133 +1092,85 @@ impl SessionWallet for MockSessionWallet {
             .wallet
             .write()
             .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        execute_mock_lightning_send(
+            &mut guard,
+            payment_hash_hex,
+            invoice_amount_sats,
+            "lightning:bolt11",
+        )
+    }
 
-        if let Some(existing) = guard.lightning_payments.get(&payment_hash_hex) {
-            return Ok(LightningPayReceipt {
-                status: existing.status,
-                payment_hash_hex: existing.payment_hash_hex.clone(),
-                preimage_hex: existing.preimage_hex.clone(),
-                invoice_amount_sats: existing.invoice_amount_sats,
-                fee_sats: existing.fee_sats,
-                movement_id: Some(existing.movement_id.clone()),
-            });
-        }
+    async fn pay_lightning_offer(
+        &self,
+        offer_raw: &str,
+        user_amount_sats: Option<u64>,
+        _wait: bool,
+        _retry_for_secs: Option<u64>,
+    ) -> Result<LightningPayReceipt, BackendError> {
+        let network = self
+            .global
+            .read()
+            .map_err(|_| BackendError::Internal("global lock poisoned".into()))?
+            .network;
+        let parsed = crate::l402::parse_and_verify_bolt12_offer_ignoring_expiry(
+            offer_raw,
+            network,
+            user_amount_sats,
+        )
+        .map_err(|e| BackendError::TxRejected(e.to_string()))?;
 
-        let fee_sats = guard.lightning_fee_sats;
-        let total_needed = invoice_amount_sats.saturating_add(fee_sats);
-        let outcome = guard.next_lightning_outcome;
-        // Reset non-default one-shot outcomes back to Paid for subsequent calls unless explicitly kept.
-        if outcome == MockLightningOutcome::FailRevoked {
-            guard.next_lightning_outcome = MockLightningOutcome::Paid;
-            return Err(BackendError::TxRejected(
-                "simulated Lightning route failed and HTLCs revoked".to_string(),
-            ));
-        }
+        let mut guard = self
+            .wallet
+            .write()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        let nonce = guard.movement_counter + 1;
+        let payment_hash_bytes: [u8; 32] = Sha256::digest(
+            format!(
+                "mock-bolt12-invoice:{}:{}:{}",
+                parsed.offer_id_hex, parsed.amount_sats, nonce
+            )
+            .as_bytes(),
+        )
+        .into();
+        let payment_hash_hex = bytes_to_hex(&payment_hash_bytes);
+        let dest_label = format!("ln:offer:{}", parsed.offer_id_hex);
+        execute_mock_lightning_send(&mut guard, payment_hash_hex, parsed.amount_sats, &dest_label)
+    }
 
-        let mut candidate_indices: Vec<usize> = guard
-            .vtxos
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.bucket == MockVtxoBucket::Spendable)
-            .map(|(idx, _)| idx)
-            .collect();
-        candidate_indices
-            .sort_by_key(|&idx| (guard.vtxos[idx].expiry_height, guard.vtxos[idx].amount_sats));
+    async fn pay_lightning_address(
+        &self,
+        address: &str,
+        amount_sats: u64,
+        comment: Option<&str>,
+        _wait: bool,
+        _retry_for_secs: Option<u64>,
+    ) -> Result<LightningPayReceipt, BackendError> {
+        let parsed = crate::l402::parse_and_verify_lightning_address(
+            address,
+            Some(amount_sats),
+            comment,
+        )
+        .map_err(|e| BackendError::TxRejected(e.to_string()))?;
 
-        let mut selected = Vec::new();
-        let mut total_in = 0u64;
-        for idx in candidate_indices {
-            selected.push(idx);
-            total_in = total_in.saturating_add(guard.vtxos[idx].amount_sats);
-            if total_in >= total_needed {
-                break;
-            }
-        }
-        if total_in < total_needed {
-            return Err(BackendError::TxRejected(format!(
-                "insufficient spendable balance for lightning: have {total_in}, need {total_needed}"
-            )));
-        }
-
-        guard.movement_counter += 1;
-        let movement_id = format!("mock:movement:{}", guard.movement_counter);
-
-        match outcome {
-            MockLightningOutcome::Pending => {
-                guard.next_lightning_outcome = MockLightningOutcome::Paid;
-                let mut locked_outpoints = Vec::new();
-                for &idx in &selected {
-                    guard.vtxos[idx].bucket = MockVtxoBucket::PendingLightning;
-                    locked_outpoints.push(guard.vtxos[idx].outpoint);
-                }
-                let entry = MockLightningEntry {
-                    payment_hash_hex: payment_hash_hex.clone(),
-                    preimage_hex: None,
-                    invoice_amount_sats,
-                    fee_sats,
-                    status: LightningPaymentStatus::Pending,
-                    movement_id: movement_id.clone(),
-                    locked_outpoints,
-                };
-                guard
-                    .lightning_payments
-                    .insert(payment_hash_hex.clone(), entry);
-                Ok(LightningPayReceipt {
-                    status: LightningPaymentStatus::Pending,
-                    payment_hash_hex,
-                    preimage_hex: None,
-                    invoice_amount_sats,
-                    fee_sats,
-                    movement_id: Some(movement_id),
-                })
-            }
-            MockLightningOutcome::Paid => {
-                let mut max_expiry = 0u32;
-                let mut max_depth = 0u16;
-                for &idx in &selected {
-                    guard.vtxos[idx].bucket = MockVtxoBucket::Spent;
-                    max_expiry = max_expiry.max(guard.vtxos[idx].expiry_height);
-                    max_depth = max_depth.max(guard.vtxos[idx].exit_depth);
-                }
-                let change_sats = total_in - total_needed;
-                if change_sats > 0 {
-                    let change_outpoint = guard.next_outpoint("ln_change");
-                    let change_pubkey = guard.next_pubkey();
-                    guard.vtxos.push(MockVtxo {
-                        outpoint: change_outpoint,
-                        amount_sats: change_sats,
-                        expiry_height: max_expiry,
-                        exit_depth: max_depth.saturating_add(1),
-                        user_pubkey: change_pubkey,
-                        bucket: MockVtxoBucket::Spendable,
-                    });
-                }
-                let preimage_bytes: [u8; 32] =
-                    Sha256::digest(format!("mock-preimage:{payment_hash_hex}").as_bytes()).into();
-                let preimage_hex = bytes_to_hex(&preimage_bytes);
-                let entry = MockLightningEntry {
-                    payment_hash_hex: payment_hash_hex.clone(),
-                    preimage_hex: Some(preimage_hex.clone()),
-                    invoice_amount_sats,
-                    fee_sats,
-                    status: LightningPaymentStatus::Paid,
-                    movement_id: movement_id.clone(),
-                    locked_outpoints: Vec::new(),
-                };
-                guard
-                    .lightning_payments
-                    .insert(payment_hash_hex.clone(), entry);
-                Ok(LightningPayReceipt {
-                    status: LightningPaymentStatus::Paid,
-                    payment_hash_hex,
-                    preimage_hex: Some(preimage_hex),
-                    invoice_amount_sats,
-                    fee_sats,
-                    movement_id: Some(movement_id),
-                })
-            }
-            MockLightningOutcome::FailRevoked => unreachable!("handled above"),
-        }
+        let mut guard = self
+            .wallet
+            .write()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        let nonce = guard.movement_counter + 1;
+        let payment_hash_bytes: [u8; 32] = Sha256::digest(
+            format!(
+                "mock-lnaddr-invoice:{}:{}:{}:{}",
+                parsed.normalized,
+                parsed.amount_sats,
+                parsed.comment.as_deref().unwrap_or(""),
+                nonce
+            )
+            .as_bytes(),
+        )
+        .into();
+        let payment_hash_hex = bytes_to_hex(&payment_hash_bytes);
+        let dest_label = format!("ln:addr:{}", parsed.normalized);
+        execute_mock_lightning_send(&mut guard, payment_hash_hex, parsed.amount_sats, &dest_label)
     }
 
     async fn check_lightning_payment(
@@ -1181,6 +1287,7 @@ impl SessionWallet for MockSessionWallet {
             destination: Some(treasury_address.to_string()),
             sent_sats: swept,
             txid: Some(txid.clone()),
+            payment_hash_hex: None,
         });
 
         let status = if remaining == 0 {
@@ -1275,6 +1382,7 @@ impl SessionWallet for MockSessionWallet {
                 destination: Some(treasury_address.to_string()),
                 sent_sats: claimed_sats,
                 txid: Some(txid.clone()),
+                payment_hash_hex: None,
             });
             sweep_txids.push(txid);
             movement_id_str = Some(format!("mock:movement:{movement_id}"));

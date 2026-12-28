@@ -7,16 +7,19 @@ use secp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vtxorun_core::{
-    build_l402_authorization_header, compute_lightning_pay_intent_digest_hex,
+    build_l402_authorization_header, bytes_to_hex, compute_bolt12_offer_pay_intent_digest,
+    compute_lightning_address_pay_intent_digest, compute_lightning_pay_intent_digest,
     compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, derive_treasury,
-    parse_and_verify_bolt11_ignoring_expiry, parse_www_authenticate, validate_macaroon,
+    parse_and_verify_bolt11_ignoring_expiry, parse_and_verify_bolt12_offer_ignoring_expiry,
+    parse_and_verify_lightning_address, parse_www_authenticate, validate_macaroon,
     validate_session_id_for_path, BackendError, DecisionId, DecisionOutcome, Destination,
-    DustChangeWarning, ExitFloorPolicy, InflightOpKind, L402Scheme, LightningPaymentStatus,
-    OnchainCpfpInfo, ParsedBolt11Invoice, PendingRoundSummary, PolicyAction, PolicyDecision,
-    PolicyError, PolicyLock, PolicySigner, RecoveryMode, RecoveryStatus, Session, SessionBalance,
-    SessionId, SessionRecoveryAuth, SessionStatus, SessionWallet, SessionWalletProvider,
-    SessionWalletRecord, SignArkoorSpendRequest, SignLightningPaymentRequest,
-    SignSessionRecoveryRequest, VtxorunError, WalletBalance, WalletExitSummary, WalletVtxoSummary,
+    DustChangeWarning, ExitFloorPolicy, InflightOpKind, L402Scheme, LightningPayTarget,
+    LightningPaymentStatus, OnchainCpfpInfo, ParsedBolt11Invoice, ParsedBolt12Offer,
+    ParsedLightningAddress, PendingRoundSummary, PolicyAction, PolicyDecision, PolicyError,
+    PolicyLock, PolicySigner, RecoveryMode, RecoveryStatus, Session, SessionBalance, SessionId,
+    SessionRecoveryAuth, SessionStatus, SessionWallet, SessionWalletProvider, SessionWalletRecord,
+    SignArkoorSpendRequest, SignLightningPaymentRequest, SignSessionRecoveryRequest, VtxorunError,
+    WalletBalance, WalletExitSummary, WalletVtxoSummary,
 };
 use vtxorun_store::{ReserveOutcome, SessionStore};
 
@@ -71,6 +74,9 @@ pub struct PayLightningCommand {
     pub www_authenticate: Option<String>,
     pub invoice: Option<String>,
     pub macaroon: Option<String>,
+    pub offer: Option<String>,
+    pub lightning_address: Option<String>,
+    pub comment: Option<String>,
     pub amount_sats: Option<u64>,
     /// Explicit required maximum Lightning routing + ASP fee budget in satoshis.
     pub max_fee_sats: u64,
@@ -78,12 +84,136 @@ pub struct PayLightningCommand {
     pub retry_for_secs: Option<u64>,
 }
 
-/// Parsed and cross-checked L402/LSAT challenge + BOLT11 invoice input.
+/// Parsed and validated Lightning payment target (BOLT11/L402, BOLT12 Offer, or Lightning Address).
 #[derive(Debug, Clone)]
-pub struct ResolvedLightningInput {
-    pub parsed: ParsedBolt11Invoice,
-    pub l402_scheme: Option<L402Scheme>,
-    pub l402_macaroon: Option<String>,
+pub enum ResolvedLightningTarget {
+    Bolt11 {
+        parsed: ParsedBolt11Invoice,
+        l402_scheme: Option<L402Scheme>,
+        l402_macaroon: Option<String>,
+    },
+    Bolt12Offer {
+        parsed: ParsedBolt12Offer,
+    },
+    LightningAddress {
+        parsed: ParsedLightningAddress,
+    },
+}
+
+impl ResolvedLightningTarget {
+    pub fn amount_sats(&self) -> u64 {
+        match self {
+            Self::Bolt11 { parsed, .. } => parsed.amount_sats,
+            Self::Bolt12Offer { parsed } => parsed.amount_sats,
+            Self::LightningAddress { parsed } => parsed.amount_sats,
+        }
+    }
+
+    pub fn canonical_destination(&self) -> Destination {
+        match self {
+            Self::Bolt11 { parsed, .. } => Destination(format!("ln:node:{}", parsed.payee_pubkey_hex)),
+            Self::Bolt12Offer { parsed } => Destination(format!("ln:offer:{}", parsed.offer_id_hex)),
+            Self::LightningAddress { parsed } => Destination(format!("ln:addr:{}", parsed.normalized)),
+        }
+    }
+
+    pub fn known_payment_hash_hex(&self) -> Option<&str> {
+        match self {
+            Self::Bolt11 { parsed, .. } => Some(&parsed.payment_hash_hex),
+            Self::Bolt12Offer { .. } | Self::LightningAddress { .. } => None,
+        }
+    }
+
+    pub fn l402_scheme(&self) -> Option<L402Scheme> {
+        match self {
+            Self::Bolt11 { l402_scheme, .. } => *l402_scheme,
+            Self::Bolt12Offer { .. } | Self::LightningAddress { .. } => None,
+        }
+    }
+
+    pub fn l402_macaroon(&self) -> Option<&str> {
+        match self {
+            Self::Bolt11 { l402_macaroon, .. } => l402_macaroon.as_deref(),
+            Self::Bolt12Offer { .. } | Self::LightningAddress { .. } => None,
+        }
+    }
+
+    pub fn offer_id_hex(&self) -> Option<String> {
+        match self {
+            Self::Bolt12Offer { parsed } => Some(parsed.offer_id_hex.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn lightning_address(&self) -> Option<String> {
+        match self {
+            Self::LightningAddress { parsed } => Some(parsed.normalized.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn payee_pubkey_hex(&self) -> String {
+        match self {
+            Self::Bolt11 { parsed, .. } => parsed.payee_pubkey_hex.clone(),
+            Self::Bolt12Offer { parsed } => parsed.issuer_pubkey_hex.clone().unwrap_or_default(),
+            Self::LightningAddress { .. } => String::new(),
+        }
+    }
+
+    pub fn intent_digest(
+        &self,
+        session_id: &SessionId,
+        max_fee_sats: u64,
+        idempotency_key: &str,
+    ) -> [u8; 32] {
+        match self {
+            Self::Bolt11 {
+                parsed,
+                l402_macaroon,
+                ..
+            } => compute_lightning_pay_intent_digest(
+                session_id,
+                &parsed.payment_hash_hex,
+                parsed.amount_sats,
+                max_fee_sats,
+                l402_macaroon.as_deref(),
+                idempotency_key,
+            ),
+            Self::Bolt12Offer { parsed } => compute_bolt12_offer_pay_intent_digest(
+                session_id,
+                &parsed.offer_id_hex,
+                parsed.amount_sats,
+                max_fee_sats,
+                idempotency_key,
+            ),
+            Self::LightningAddress { parsed } => compute_lightning_address_pay_intent_digest(
+                session_id,
+                &parsed.normalized,
+                parsed.amount_sats,
+                max_fee_sats,
+                parsed.comment.as_deref(),
+                idempotency_key,
+            ),
+        }
+    }
+
+    pub fn to_signer_target(&self) -> LightningPayTarget {
+        match self {
+            Self::Bolt11 { parsed, .. } => LightningPayTarget::Bolt11 {
+                payment_hash_hex: parsed.payment_hash_hex.clone(),
+                payee_pubkey_hex: parsed.payee_pubkey_hex.clone(),
+            },
+            Self::Bolt12Offer { parsed } => LightningPayTarget::Bolt12Offer {
+                offer_id_hex: parsed.offer_id_hex.clone(),
+                issuer_pubkey_hex: parsed.issuer_pubkey_hex.clone(),
+            },
+            Self::LightningAddress { parsed } => LightningPayTarget::LightningAddress {
+                address: parsed.normalized.clone(),
+                domain: parsed.domain.clone(),
+                comment: parsed.comment.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +237,10 @@ pub struct LightningPaymentAuthorization {
     pub macaroon: Option<String>,
     #[serde(default)]
     pub authorization_header: Option<String>,
+    #[serde(default)]
+    pub offer_id_hex: Option<String>,
+    #[serde(default)]
+    pub lightning_address: Option<String>,
     pub replayed: bool,
     #[serde(default)]
     pub payment_intent_digest_hex: String,
@@ -258,19 +392,79 @@ impl SessionManager {
         self.clock.now_unix_secs()
     }
 
-    /// Resolves and cryptographically verifies L402/LSAT + BOLT11 input against the active
-    /// wallet provider network (without enforcing invoice expiry yet so idempotent replays
-    /// of already-paid invoices continue to return their cached preimage after expiry).
-    pub fn resolve_lightning_input(
+    /// Resolves and cryptographically verifies a Lightning payment target — BOLT11/L402/LSAT,
+    /// BOLT12 Offer (`lno1...`), or public Lightning Address (`user@domain`) — against the active
+    /// wallet provider network (without enforcing expiry yet so idempotent replays of already-paid
+    /// invoices/offers continue to return their cached preimage after expiry).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_lightning_target(
         &self,
         www_authenticate: Option<&str>,
         invoice: Option<&str>,
         macaroon: Option<&str>,
+        offer: Option<&str>,
+        lightning_address: Option<&str>,
+        comment: Option<&str>,
         amount_sats: Option<u64>,
-    ) -> Result<ResolvedLightningInput, VtxorunError> {
+    ) -> Result<ResolvedLightningTarget, VtxorunError> {
         let www_auth = www_authenticate.map(str::trim).filter(|s| !s.is_empty());
         let raw_inv_param = invoice.map(str::trim).filter(|s| !s.is_empty());
         let mac_param = macaroon.map(str::trim).filter(|s| !s.is_empty());
+        let offer_param = offer.map(str::trim).filter(|s| !s.is_empty());
+        let lnaddr_param = lightning_address.map(str::trim).filter(|s| !s.is_empty());
+        let comment_param = comment.filter(|s| !s.is_empty());
+
+        let has_bolt11 = www_auth.is_some() || raw_inv_param.is_some();
+        let has_offer = offer_param.is_some();
+        let has_lnaddr = lnaddr_param.is_some();
+        let target_count = u8::from(has_bolt11) + u8::from(has_offer) + u8::from(has_lnaddr);
+        if target_count == 0 {
+            return Err(VtxorunError::InvalidRequest(
+                "one of www_authenticate, invoice, offer, or lightning_address must be provided"
+                    .to_string(),
+            ));
+        }
+        if target_count > 1 {
+            return Err(VtxorunError::InvalidRequest(
+                "specify exactly one Lightning target: (www_authenticate/invoice), offer, or lightning_address"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(raw_offer) = offer_param {
+            if mac_param.is_some() {
+                return Err(VtxorunError::InvalidRequest(
+                    "macaroon is only supported with BOLT11/L402 invoices".to_string(),
+                ));
+            }
+            if comment_param.is_some() {
+                return Err(VtxorunError::InvalidRequest(
+                    "comment is only supported with lightning_address payments".to_string(),
+                ));
+            }
+            let parsed = parse_and_verify_bolt12_offer_ignoring_expiry(
+                raw_offer,
+                self.wallet_provider.network(),
+                amount_sats,
+            )?;
+            return Ok(ResolvedLightningTarget::Bolt12Offer { parsed });
+        }
+
+        if let Some(raw_addr) = lnaddr_param {
+            if mac_param.is_some() {
+                return Err(VtxorunError::InvalidRequest(
+                    "macaroon is only supported with BOLT11/L402 invoices".to_string(),
+                ));
+            }
+            let parsed = parse_and_verify_lightning_address(raw_addr, amount_sats, comment_param)?;
+            return Ok(ResolvedLightningTarget::LightningAddress { parsed });
+        }
+
+        if comment_param.is_some() {
+            return Err(VtxorunError::InvalidRequest(
+                "comment is only supported with lightning_address payments".to_string(),
+            ));
+        }
 
         let (raw_invoice, l402_scheme, l402_macaroon) = match www_auth {
             Some(header) => {
@@ -319,7 +513,7 @@ impl SessionManager {
             self.wallet_provider.network(),
             amount_sats,
         )?;
-        Ok(ResolvedLightningInput {
+        Ok(ResolvedLightningTarget::Bolt11 {
             parsed,
             l402_scheme,
             l402_macaroon,
@@ -355,8 +549,31 @@ impl SessionManager {
             return Ok(());
         };
         if inflight.op_kind == InflightOpKind::LightningPay {
-            let Some(payment_hash_hex) = inflight.payment_hash_hex.clone() else {
-                // Malformed/incomplete lightning inflight row: release safely.
+            // For BOLT11 payments, payment_hash_hex is known upfront. For BOLT12 Offers and
+            // Lightning Addresses, if a crash happened before payment_hash_hex was saved back,
+            // discover it from wallet movements created after bark_cursor_movement_id.
+            let payment_hash_hex = match inflight.payment_hash_hex.clone() {
+                Some(h) => Some(h),
+                None => {
+                    let _ = wallet.sync().await;
+                    let expected_amt = inflight.invoice_amount_sats.unwrap_or(0);
+                    wallet
+                        .history_since(inflight.bark_cursor_movement_id)
+                        .await
+                        .ok()
+                        .and_then(|mvs| {
+                            mvs.into_iter().rev().find_map(|m| {
+                                if expected_amt == 0 || m.sent_sats == expected_amt {
+                                    m.payment_hash_hex
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                }
+            };
+            let Some(payment_hash_hex) = payment_hash_hex else {
+                // No HTLC or payment movement ever started in Bark: safely release reservation.
                 self.store
                     .abort_spend_reservation(
                         session_id,
@@ -398,8 +615,18 @@ impl SessionManager {
                         .destination
                         .0
                         .strip_prefix("ln:node:")
-                        .unwrap_or(&inflight.destination.0)
+                        .unwrap_or("")
                         .to_string();
+                    let offer_id_hex = inflight
+                        .destination
+                        .0
+                        .strip_prefix("ln:offer:")
+                        .map(ToString::to_string);
+                    let lightning_address = inflight
+                        .destination
+                        .0
+                        .strip_prefix("ln:addr:")
+                        .map(ToString::to_string);
                     let auth = LightningPaymentAuthorization {
                         decision_id: inflight.decision_id.clone(),
                         session_id: session_id.clone(),
@@ -415,6 +642,8 @@ impl SessionManager {
                         l402_scheme,
                         macaroon: inflight.l402_macaroon.clone(),
                         authorization_header,
+                        offer_id_hex,
+                        lightning_address,
                         replayed: false,
                         payment_intent_digest_hex: inflight.request_hash.clone(),
                         policy_cosign: PolicyCoSignArtifact {
@@ -1343,17 +1572,8 @@ impl SessionManager {
         Ok(auth)
     }
 
-    /// Authorizes and executes a policy-enforced BOLT11 / L402 / LSAT Lightning payment from
-    /// the session's dedicated Bark wallet.
-    ///
-    /// Enforces:
-    /// - Strict `ln:node:<pubkey>` or `ln:any` allowlist isolation (no cross-protocol leakage).
-    /// - Explicit required `max_fee_sats` cap checked against Bark's live fee estimate.
-    /// - Worst-case budget reservation (`invoice_amount_sats + max_fee_sats`) against `cap_sats`,
-    ///   with exact `invoice_amount_sats + actual_fee_sats` committed and unused fee headroom
-    ///   refunded on settlement.
-    /// - Zero L1 `ExitFloorPolicy` dust restriction so tiny L402 micropayments succeed.
-    /// - Crash-safe pending HTLC tracking and idempotent preimage / L402 token replay.
+    /// Authorizes and executes a policy-enforced BOLT11 / L402 / LSAT / BOLT12 Offer /
+    /// Lightning Address payment from the session's dedicated Bark wallet.
     pub async fn pay_lightning(
         &self,
         cmd: PayLightningCommand,
@@ -1364,22 +1584,22 @@ impl SessionManager {
             ));
         }
 
-        let resolved = self.resolve_lightning_input(
+        let target = self.resolve_lightning_target(
             cmd.www_authenticate.as_deref(),
             cmd.invoice.as_deref(),
             cmd.macaroon.as_deref(),
+            cmd.offer.as_deref(),
+            cmd.lightning_address.as_deref(),
+            cmd.comment.as_deref(),
             cmd.amount_sats,
         )?;
-        let parsed = resolved.parsed;
-        let ln_destination = Destination(format!("ln:node:{}", parsed.payee_pubkey_hex));
-        let request_hash = compute_lightning_pay_intent_digest_hex(
+        let amount_sats = target.amount_sats();
+        let ln_destination = target.canonical_destination();
+        let request_hash = bytes_to_hex(&target.intent_digest(
             &cmd.session_id,
-            &parsed.payment_hash_hex,
-            parsed.amount_sats,
             cmd.max_fee_sats,
-            resolved.l402_macaroon.as_deref(),
             &cmd.idempotency_key,
-        );
+        ));
 
         let lock = self.session_lock(&cmd.session_id);
         let _guard = lock.lock().await;
@@ -1396,7 +1616,7 @@ impl SessionManager {
             .await?;
 
         // 1. Check for idempotent replay of an already-finalized decision (works even after
-        //    the original BOLT11 invoice expires so agents can always recover their preimage).
+        //    the original BOLT11/BOLT12 expires so agents can always recover their preimage).
         if let Some(decision) = self
             .store
             .get_decision_by_idempotency_key(&cmd.session_id, &cmd.idempotency_key)
@@ -1456,24 +1676,60 @@ impl SessionManager {
         }
 
         // 3. Fresh Lightning payment policy checks before reserving budget.
-        if parsed.expires_at_unix <= now {
-            return Err(PolicyError::InvoiceExpired {
-                payment_hash: parsed.payment_hash_hex,
-                expires_at: parsed.expires_at_unix,
-                current_time: now,
+        match &target {
+            ResolvedLightningTarget::Bolt11 { parsed, .. } => {
+                if parsed.expires_at_unix <= now {
+                    return Err(PolicyError::InvoiceExpired {
+                        payment_hash: parsed.payment_hash_hex.clone(),
+                        expires_at: parsed.expires_at_unix,
+                        current_time: now,
+                    }
+                    .into());
+                }
+                if !existing_session.is_lightning_payee_allowlisted(&parsed.payee_pubkey_hex) {
+                    return Err(PolicyError::LightningPayeeNotAllowlisted(
+                        parsed.payee_pubkey_hex.clone(),
+                    )
+                    .into());
+                }
             }
-            .into());
-        }
-        if !existing_session.is_lightning_payee_allowlisted(&parsed.payee_pubkey_hex) {
-            return Err(
-                PolicyError::LightningPayeeNotAllowlisted(parsed.payee_pubkey_hex).into(),
-            );
+            ResolvedLightningTarget::Bolt12Offer { parsed } => {
+                if let Some(exp) = parsed.expires_at_unix {
+                    if exp <= now {
+                        return Err(PolicyError::InvoiceExpired {
+                            payment_hash: parsed.offer_id_hex.clone(),
+                            expires_at: exp,
+                            current_time: now,
+                        }
+                        .into());
+                    }
+                }
+                if !existing_session.is_bolt12_offer_allowlisted(
+                    &parsed.offer_id_hex,
+                    parsed.issuer_pubkey_hex.as_deref(),
+                ) {
+                    return Err(PolicyError::LightningPayeeNotAllowlisted(format!(
+                        "offer:{}",
+                        parsed.offer_id_hex
+                    ))
+                    .into());
+                }
+            }
+            ResolvedLightningTarget::LightningAddress { parsed } => {
+                if !existing_session
+                    .is_lightning_address_allowlisted(&parsed.normalized, &parsed.domain)
+                {
+                    return Err(PolicyError::LightningPayeeNotAllowlisted(format!(
+                        "addr:{}",
+                        parsed.normalized
+                    ))
+                    .into());
+                }
+            }
         }
 
         // Estimate Lightning send fee via Bark before reserving worst-case budget.
-        let estimated_fee_sats = wallet
-            .estimate_lightning_send_fee(parsed.amount_sats)
-            .await?;
+        let estimated_fee_sats = wallet.estimate_lightning_send_fee(amount_sats).await?;
         if estimated_fee_sats > cmd.max_fee_sats {
             return Err(PolicyError::FeeExceedsLimit {
                 fee_sats: estimated_fee_sats,
@@ -1482,12 +1738,12 @@ impl SessionManager {
             .into());
         }
 
-        let reserved_budget_sats = parsed.amount_sats.checked_add(cmd.max_fee_sats).ok_or(
+        let reserved_budget_sats = amount_sats.checked_add(cmd.max_fee_sats).ok_or(
             PolicyError::CapExceeded {
                 spent_sats: existing_session
                     .spent_sats
                     .saturating_add(existing_session.reserved_sats),
-                requested_sats: parsed.amount_sats,
+                requested_sats: amount_sats,
                 cap_sats: existing_session.cap_sats,
             },
         )?;
@@ -1501,10 +1757,10 @@ impl SessionManager {
                 &request_hash,
                 &ln_destination,
                 reserved_budget_sats,
-                parsed.amount_sats,
-                &parsed.payment_hash_hex,
-                resolved.l402_scheme,
-                resolved.l402_macaroon.as_deref(),
+                amount_sats,
+                target.known_payment_hash_hex(),
+                target.l402_scheme(),
+                target.l402_macaroon(),
                 cursor_movement_id,
                 now,
             )
@@ -1536,7 +1792,7 @@ impl SessionManager {
         };
 
         // 4. Pessimistic spendable balance check directly against the session's live Bark wallet.
-        let required_wallet_sats = parsed.amount_sats.saturating_add(estimated_fee_sats);
+        let required_wallet_sats = amount_sats.saturating_add(estimated_fee_sats);
         let wallet_balance = match wallet.balance().await {
             Ok(bal) => bal,
             Err(backend_err) => {
@@ -1572,12 +1828,11 @@ impl SessionManager {
         let sign_req = SignLightningPaymentRequest {
             session: reservation.session.clone(),
             idempotency_key: cmd.idempotency_key.clone(),
-            payment_hash_hex: parsed.payment_hash_hex.clone(),
-            payee_pubkey_hex: parsed.payee_pubkey_hex.clone(),
-            invoice_amount_sats: parsed.amount_sats,
+            target: target.to_signer_target(),
+            invoice_amount_sats: amount_sats,
             estimated_fee_sats,
             max_fee_sats: cmd.max_fee_sats,
-            macaroon: resolved.l402_macaroon.clone(),
+            macaroon: target.l402_macaroon().map(ToString::to_string),
             available_spendable_sats: wallet_balance.spendable_sats,
             current_time: now,
         };
@@ -1590,7 +1845,7 @@ impl SessionManager {
                     idempotency_key: cmd.idempotency_key,
                     action: PolicyAction::LightningPay,
                     outcome: DecisionOutcome::Rejected,
-                    requested_sats: parsed.amount_sats,
+                    requested_sats: amount_sats,
                     fee_sats: estimated_fee_sats,
                     destination: Some(ln_destination),
                     movement_id: None,
@@ -1613,14 +1868,37 @@ impl SessionManager {
         };
 
         // 6. Execute payment through the session's Bark wallet.
-        let receipt = match wallet
-            .pay_lightning_invoice(&parsed.raw, cmd.amount_sats, cmd.wait, cmd.retry_for_secs)
-            .await
-        {
+        let pay_res = match &target {
+            ResolvedLightningTarget::Bolt11 { parsed, .. } => {
+                wallet
+                    .pay_lightning_invoice(
+                        &parsed.raw,
+                        cmd.amount_sats,
+                        cmd.wait,
+                        cmd.retry_for_secs,
+                    )
+                    .await
+            }
+            ResolvedLightningTarget::Bolt12Offer { parsed } => {
+                wallet
+                    .pay_lightning_offer(&parsed.raw, cmd.amount_sats, cmd.wait, cmd.retry_for_secs)
+                    .await
+            }
+            ResolvedLightningTarget::LightningAddress { parsed } => {
+                wallet
+                    .pay_lightning_address(
+                        &parsed.normalized,
+                        parsed.amount_sats,
+                        parsed.comment.as_deref(),
+                        cmd.wait,
+                        cmd.retry_for_secs,
+                    )
+                    .await
+            }
+        };
+        let receipt = match pay_res {
             Ok(r) => r,
             Err(backend_err) => {
-                // Payment failed cleanly (no active HTLCs in Bark): release reservation without
-                // poisoning the idempotency key.
                 self.store
                     .abort_spend_reservation(
                         &cmd.session_id,
@@ -1643,25 +1921,39 @@ impl SessionManager {
             policy_signature_hex: signature.policy_signature_hex,
         };
 
-        let actual_total_sats = parsed.amount_sats.saturating_add(receipt.fee_sats);
+        let actual_total_sats = amount_sats.saturating_add(receipt.fee_sats);
 
         if receipt.status == LightningPaymentStatus::Pending {
-            // Keep inflight row & reserved_sats intact; agent retries with same idempotency_key.
+            // Persist the resolved payment_hash_hex for Offer/LightningAddress pending HTLCs
+            // so subsequent same-key retries poll check_lightning_payment directly.
+            if target.known_payment_hash_hex().is_none() && !receipt.payment_hash_hex.is_empty() {
+                let _ = self
+                    .store
+                    .update_inflight_payment_hash(
+                        &cmd.session_id,
+                        &reservation.decision_id,
+                        &receipt.payment_hash_hex,
+                        now,
+                    )
+                    .await;
+            }
             return Ok(LightningPaymentAuthorization {
                 decision_id: reservation.decision_id,
                 session_id: cmd.session_id,
                 idempotency_key: cmd.idempotency_key,
                 status: LightningPaymentStatus::Pending,
-                payment_hash_hex: parsed.payment_hash_hex,
-                payee_pubkey_hex: parsed.payee_pubkey_hex,
+                payment_hash_hex: receipt.payment_hash_hex,
+                payee_pubkey_hex: target.payee_pubkey_hex(),
                 preimage_hex: None,
-                invoice_amount_sats: parsed.amount_sats,
+                invoice_amount_sats: amount_sats,
                 fee_sats: receipt.fee_sats,
                 total_spent_sats: actual_total_sats,
                 movement_id: receipt.movement_id,
-                l402_scheme: resolved.l402_scheme,
-                macaroon: resolved.l402_macaroon,
+                l402_scheme: target.l402_scheme(),
+                macaroon: target.l402_macaroon().map(ToString::to_string),
                 authorization_header: None,
+                offer_id_hex: target.offer_id_hex(),
+                lightning_address: target.lightning_address(),
                 replayed: false,
                 payment_intent_digest_hex: request_hash,
                 policy_cosign,
@@ -1669,8 +1961,8 @@ impl SessionManager {
         }
 
         let authorization_header = match (
-            resolved.l402_scheme,
-            resolved.l402_macaroon.as_deref(),
+            target.l402_scheme(),
+            target.l402_macaroon(),
             receipt.preimage_hex.as_deref(),
         ) {
             (Some(scheme), Some(mac), Some(preimage)) => {
@@ -1684,16 +1976,18 @@ impl SessionManager {
             session_id: cmd.session_id.clone(),
             idempotency_key: cmd.idempotency_key.clone(),
             status: LightningPaymentStatus::Paid,
-            payment_hash_hex: parsed.payment_hash_hex,
-            payee_pubkey_hex: parsed.payee_pubkey_hex,
+            payment_hash_hex: receipt.payment_hash_hex,
+            payee_pubkey_hex: target.payee_pubkey_hex(),
             preimage_hex: receipt.preimage_hex,
-            invoice_amount_sats: parsed.amount_sats,
+            invoice_amount_sats: amount_sats,
             fee_sats: receipt.fee_sats,
             total_spent_sats: actual_total_sats,
             movement_id: receipt.movement_id.clone(),
-            l402_scheme: resolved.l402_scheme,
-            macaroon: resolved.l402_macaroon,
+            l402_scheme: target.l402_scheme(),
+            macaroon: target.l402_macaroon().map(ToString::to_string),
             authorization_header,
+            offer_id_hex: target.offer_id_hex(),
+            lightning_address: target.lightning_address(),
             replayed: false,
             payment_intent_digest_hex: request_hash.clone(),
             policy_cosign,
@@ -1707,7 +2001,7 @@ impl SessionManager {
             idempotency_key: cmd.idempotency_key,
             action: PolicyAction::LightningPay,
             outcome: DecisionOutcome::Approved,
-            requested_sats: parsed.amount_sats,
+            requested_sats: amount_sats,
             fee_sats: receipt.fee_sats,
             destination: Some(ln_destination),
             movement_id: receipt.movement_id,
@@ -1717,7 +2011,7 @@ impl SessionManager {
             created_at: now,
         };
 
-        // Commit exact (invoice + actual_fee) against spent_sats and refund unused fee reserve!
+        // Commit exact (amount + actual_fee) against spent_sats and refund unused fee reserve!
         self.store
             .commit_spend_decision_with_actual(
                 &cmd.session_id,
@@ -1747,8 +2041,18 @@ impl SessionManager {
             .destination
             .0
             .strip_prefix("ln:node:")
-            .unwrap_or(&inflight.destination.0)
+            .unwrap_or("")
             .to_string();
+        let offer_id_hex = inflight
+            .destination
+            .0
+            .strip_prefix("ln:offer:")
+            .map(ToString::to_string);
+        let lightning_address = inflight
+            .destination
+            .0
+            .strip_prefix("ln:addr:")
+            .map(ToString::to_string);
         let l402_scheme = inflight
             .l402_scheme
             .as_deref()
@@ -1794,6 +2098,8 @@ impl SessionManager {
                 l402_scheme,
                 macaroon: inflight.l402_macaroon.clone(),
                 authorization_header: None,
+                offer_id_hex,
+                lightning_address,
                 replayed: false,
                 payment_intent_digest_hex: inflight.request_hash.clone(),
                 policy_cosign: PolicyCoSignArtifact {
@@ -1832,6 +2138,8 @@ impl SessionManager {
             l402_scheme,
             macaroon: inflight.l402_macaroon.clone(),
             authorization_header,
+            offer_id_hex,
+            lightning_address,
             replayed: false,
             payment_intent_digest_hex: inflight.request_hash.clone(),
             policy_cosign: PolicyCoSignArtifact {

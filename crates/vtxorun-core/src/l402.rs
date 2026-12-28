@@ -1,7 +1,10 @@
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 
+use bitcoin::constants::ChainHash;
 use bitcoin::Network;
+use lightning::offers::offer::{Amount as OfferAmount, Offer};
 use lightning_invoice::{Bolt11Invoice, Currency};
 use serde::{Deserialize, Serialize};
 
@@ -358,6 +361,269 @@ pub fn parse_and_verify_bolt11(
     Ok(parsed)
 }
 
+/// Cryptographically verified BOLT12 offer fields extracted offline before contacting the ASP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedBolt12Offer {
+    pub raw: String,
+    pub offer_id_hex: String,
+    pub issuer_pubkey_hex: Option<String>,
+    pub amount_sats: u64,
+    pub network: Network,
+    pub expires_at_unix: Option<i64>,
+}
+
+/// Validated and normalized Lightning Address (`user@domain`) with anti-SSRF host checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedLightningAddress {
+    pub raw: String,
+    pub normalized: String,
+    pub user: String,
+    pub domain: String,
+    pub amount_sats: u64,
+    pub comment: Option<String>,
+}
+
+fn network_chain_hash(network: Network) -> ChainHash {
+    ChainHash::using_genesis_block(network)
+}
+
+/// Parses and validates a BOLT12 Offer (`lno1...`) against the expected Bitcoin network and
+/// optional user amount override without enforcing offer expiry (used for signature verification
+/// and idempotent replay of already-settled offers).
+pub fn parse_and_verify_bolt12_offer_ignoring_expiry(
+    raw_offer: &str,
+    expected_network: Network,
+    user_amount_sats: Option<u64>,
+) -> Result<ParsedBolt12Offer, VtxorunError> {
+    let trimmed = raw_offer.trim();
+    let offer = Offer::from_str(trimmed)
+        .map_err(|e| VtxorunError::InvalidRequest(format!("invalid BOLT12 offer: {e:?}")))?;
+
+    let expected_chain = network_chain_hash(expected_network);
+    if !offer.supports_chain(expected_chain) {
+        let actual = offer
+            .chains()
+            .first()
+            .map(|c| format!("{c}"))
+            .unwrap_or_else(|| "bitcoin".to_string());
+        return Err(PolicyError::InvoiceNetworkMismatch {
+            expected: expected_network.to_string(),
+            actual,
+        }
+        .into());
+    }
+
+    let amount_sats = match (offer.amount(), user_amount_sats) {
+        (Some(OfferAmount::Bitcoin { amount_msats }), Some(user_sats)) => {
+            let min_sats = amount_msats.div_ceil(1_000);
+            if user_sats < min_sats {
+                return Err(VtxorunError::InvalidRequest(format!(
+                    "requested amount_sats ({user_sats}) is below BOLT12 offer minimum ({min_sats} sats)"
+                )));
+            }
+            user_sats
+        }
+        (Some(OfferAmount::Bitcoin { amount_msats }), None) => amount_msats.div_ceil(1_000),
+        (Some(OfferAmount::Currency { .. }), _) => {
+            return Err(VtxorunError::InvalidRequest(
+                "non-BTC fiat-denominated BOLT12 offers are not supported".to_string(),
+            ));
+        }
+        (None, Some(user_sats)) => user_sats,
+        (None, None) => {
+            return Err(VtxorunError::InvalidRequest(
+                "amountless BOLT12 offer requires explicit amount_sats".to_string(),
+            ));
+        }
+    };
+    if amount_sats == 0 {
+        return Err(VtxorunError::InvalidRequest(
+            "BOLT12 offer amount must be greater than zero".to_string(),
+        ));
+    }
+
+    let offer_id_hex = bytes_to_hex(&offer.id().0);
+    let issuer_pubkey_hex = offer.issuer_signing_pubkey().map(|pk| pk.to_string());
+    let expires_at_unix = offer
+        .absolute_expiry()
+        .and_then(|dur| i64::try_from(dur.as_secs()).ok());
+
+    Ok(ParsedBolt12Offer {
+        raw: trimmed.to_string(),
+        offer_id_hex,
+        issuer_pubkey_hex,
+        amount_sats,
+        network: expected_network,
+        expires_at_unix,
+    })
+}
+
+/// Parses and validates a BOLT12 Offer (`lno1...`) including expiry enforcement.
+pub fn parse_and_verify_bolt12_offer(
+    raw_offer: &str,
+    expected_network: Network,
+    user_amount_sats: Option<u64>,
+    now_unix_secs: i64,
+) -> Result<ParsedBolt12Offer, VtxorunError> {
+    let parsed = parse_and_verify_bolt12_offer_ignoring_expiry(
+        raw_offer,
+        expected_network,
+        user_amount_sats,
+    )?;
+    if let Some(exp) = parsed.expires_at_unix {
+        if exp <= now_unix_secs {
+            return Err(PolicyError::InvoiceExpired {
+                payment_hash: parsed.offer_id_hex,
+                expires_at: exp,
+                current_time: now_unix_secs,
+            }
+            .into());
+        }
+    }
+    Ok(parsed)
+}
+
+/// Validates and normalizes a Lightning Address (`user@domain`) with strict anti-SSRF host rules.
+pub fn parse_and_verify_lightning_address(
+    raw_address: &str,
+    amount_sats: Option<u64>,
+    comment: Option<&str>,
+) -> Result<ParsedLightningAddress, VtxorunError> {
+    let trimmed = raw_address.trim();
+    let mut parts = trimmed.split('@');
+    let user_raw = parts.next().unwrap_or("");
+    let domain_raw = parts.next().unwrap_or("");
+    if parts.next().is_some() || user_raw.is_empty() || domain_raw.is_empty() {
+        return Err(VtxorunError::InvalidRequest(format!(
+            "invalid lightning_address '{trimmed}': expected user@domain"
+        )));
+    }
+
+    let user = user_raw.to_ascii_lowercase();
+    let domain = domain_raw.trim_end_matches('.').to_ascii_lowercase();
+
+    if user.len() > 64
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return Err(VtxorunError::InvalidRequest(format!(
+            "invalid lightning_address username '{user_raw}'"
+        )));
+    }
+
+    validate_public_lnaddr_domain(&domain)?;
+
+    let amount_sats = amount_sats.ok_or_else(|| {
+        VtxorunError::InvalidRequest(
+            "lightning_address payment requires explicit amount_sats".into(),
+        )
+    })?;
+    if amount_sats == 0 {
+        return Err(VtxorunError::InvalidRequest(
+            "lightning_address amount_sats must be greater than zero".to_string(),
+        ));
+    }
+
+    let clean_comment = match comment {
+        Some(c) if !c.is_empty() => {
+            if c.len() > 512 || c.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(VtxorunError::InvalidRequest(
+                    "lightning_address comment must be <= 512 bytes with no control characters"
+                        .to_string(),
+                ));
+            }
+            Some(c.to_string())
+        }
+        _ => None,
+    };
+
+    Ok(ParsedLightningAddress {
+        raw: trimmed.to_string(),
+        normalized: format!("{user}@{domain}"),
+        user,
+        domain,
+        amount_sats,
+        comment: clean_comment,
+    })
+}
+
+/// Anti-SSRF domain validation: rejects IP literals, single-label hosts, localhost, and private
+/// mDNS/internal suffixes before any outbound LNURL-pay resolution is attempted.
+pub fn validate_public_lnaddr_domain(domain: &str) -> Result<(), VtxorunError> {
+    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
+        return Err(VtxorunError::InvalidRequest(format!(
+            "invalid lightning_address domain '{domain}': must be a public FQDN"
+        )));
+    }
+    let unbracketed = domain.trim_start_matches('[').trim_end_matches(']');
+    if IpAddr::from_str(unbracketed).is_ok() {
+        return Err(VtxorunError::InvalidRequest(format!(
+            "lightning_address domain '{domain}' must not be an IP address"
+        )));
+    }
+    if domain == "localhost"
+        || domain.ends_with(".localhost")
+        || domain.ends_with(".local")
+        || domain.ends_with(".internal")
+        || domain.ends_with(".home.arpa")
+        || domain.ends_with(".lan")
+        || domain.ends_with(".localdomain")
+    {
+        return Err(VtxorunError::InvalidRequest(format!(
+            "lightning_address domain '{domain}' is not a public host"
+        )));
+    }
+    for label in domain.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(VtxorunError::InvalidRequest(format!(
+                "invalid DNS label '{label}' in lightning_address domain '{domain}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks whether an IP address is strictly publicly routable (rejecting loopback, RFC1918
+/// private, link-local / cloud metadata 169.254.0.0/16, CGNAT, multicast, unspecified, etc.).
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !is_cgnat
+                && a != 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_ula
+                && !is_link_local
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -469,5 +735,107 @@ mod tests {
         let ok =
             parse_and_verify_bolt11(&amtless, Network::Signet, Some(42), 1_700_000_100).unwrap();
         assert_eq!(ok.amount_sats, 42);
+    }
+
+    #[test]
+    fn verifies_bolt12_offer_network_amount_expiry_and_issuer() {
+        use lightning::offers::offer::OfferBuilder;
+
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk);
+
+        let offer = OfferBuilder::new(pk)
+            .chain(Network::Signet)
+            .amount_msats(250_000)
+            .absolute_expiry(Duration::from_secs(1_700_001_000))
+            .build()
+            .unwrap();
+        let raw = offer.to_string();
+
+        let parsed =
+            parse_and_verify_bolt12_offer(&raw, Network::Signet, None, 1_700_000_100).unwrap();
+        assert_eq!(parsed.amount_sats, 250);
+        assert_eq!(
+            parsed.issuer_pubkey_hex.as_deref(),
+            Some(pk.to_string().as_str())
+        );
+        assert_eq!(parsed.offer_id_hex.len(), 64);
+
+        let over =
+            parse_and_verify_bolt12_offer(&raw, Network::Signet, Some(300), 1_700_000_100).unwrap();
+        assert_eq!(over.amount_sats, 300);
+        assert!(matches!(
+            parse_and_verify_bolt12_offer(&raw, Network::Signet, Some(100), 1_700_000_100)
+                .unwrap_err(),
+            VtxorunError::InvalidRequest(_)
+        ));
+
+        assert!(matches!(
+            parse_and_verify_bolt12_offer(&raw, Network::Bitcoin, None, 1_700_000_100).unwrap_err(),
+            VtxorunError::Policy(PolicyError::InvoiceNetworkMismatch { .. })
+        ));
+
+        assert!(matches!(
+            parse_and_verify_bolt12_offer(&raw, Network::Signet, None, 1_700_002_000).unwrap_err(),
+            VtxorunError::Policy(PolicyError::InvoiceExpired { .. })
+        ));
+
+        let amountless = OfferBuilder::new(pk)
+            .chain(Network::Signet)
+            .build()
+            .unwrap()
+            .to_string();
+        assert!(
+            parse_and_verify_bolt12_offer(&amountless, Network::Signet, None, 1_700_000_100)
+                .is_err()
+        );
+        let ok_amt =
+            parse_and_verify_bolt12_offer(&amountless, Network::Signet, Some(42), 1_700_000_100)
+                .unwrap();
+        assert_eq!(ok_amt.amount_sats, 42);
+    }
+
+    #[test]
+    fn validates_lightning_address_and_blocks_ssrf_hosts() {
+        let ok = parse_and_verify_lightning_address(
+            "Alice.Pay+1@Example.COM",
+            Some(500),
+            Some("thanks"),
+        )
+        .unwrap();
+        assert_eq!(ok.normalized, "alice.pay+1@example.com");
+        assert_eq!(ok.domain, "example.com");
+        assert_eq!(ok.amount_sats, 500);
+        assert_eq!(ok.comment.as_deref(), Some("thanks"));
+
+        for bad in [
+            "user@127.0.0.1",
+            "user@169.254.169.254",
+            "user@[::1]",
+            "user@localhost",
+            "user@api.localhost",
+            "user@printer.local",
+            "user@metadata.google.internal",
+            "user@intranet",
+            "bad@domain@extra.com",
+            "no-at-sign.com",
+        ] {
+            assert!(
+                parse_and_verify_lightning_address(bad, Some(100), None).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        assert!(parse_and_verify_lightning_address("a@b.com", Some(100), Some("hi\r\n")).is_err());
+        assert!(parse_and_verify_lightning_address("a@b.com", None, None).is_err());
+
+        assert!(is_public_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("169.254.169.254".parse().unwrap()));
+        assert!(!is_public_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::1".parse().unwrap()));
+        assert!(!is_public_ip("fe80::1".parse().unwrap()));
     }
 }

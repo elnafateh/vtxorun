@@ -3,6 +3,7 @@ members = [
     "crates/vtxorun-core",
     "crates/vtxorun-store",
     "crates/vtxorun-server",
+    "crates/vtxorun-client",
 ]
 resolver = "2"
 
@@ -15,7 +16,9 @@ license = "MIT OR Apache-2.0"
 async-trait = "0.1"
 axum = "0.7"
 bitcoin = { version = "0.32", features = ["serde"] }
+lightning = { version = "0.2.0", default-features = false, features = ["std"] }
 lightning-invoice = "0.34"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 secp256k1 = { version = "0.29", features = ["rand-std", "serde"] }
 serde = { version = "1.0", features = ["derive"] }

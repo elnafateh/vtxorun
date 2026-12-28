@@ -119,12 +119,20 @@ pub trait SessionStore: Send + Sync {
         destination: &Destination,
         reserved_budget_sats: u64,
         invoice_amount_sats: u64,
-        payment_hash_hex: &str,
+        payment_hash_hex: Option<&str>,
         l402_scheme: Option<L402Scheme>,
         l402_macaroon: Option<&str>,
         bark_cursor_movement_id: Option<u64>,
         now: i64,
     ) -> Result<ReserveOutcome, VtxorunError>;
+
+    async fn update_inflight_payment_hash(
+        &self,
+        session_id: &SessionId,
+        decision_id: &DecisionId,
+        payment_hash_hex: &str,
+        now: i64,
+    ) -> Result<(), VtxorunError>;
 
     async fn commit_spend_decision(
         &self,
@@ -1035,7 +1043,7 @@ impl SessionStore for SqliteStore {
         destination: &Destination,
         reserved_budget_sats: u64,
         invoice_amount_sats: u64,
-        payment_hash_hex: &str,
+        payment_hash_hex: Option<&str>,
         l402_scheme: Option<L402Scheme>,
         l402_macaroon: Option<&str>,
         bark_cursor_movement_id: Option<u64>,
@@ -1045,7 +1053,7 @@ impl SessionStore for SqliteStore {
         let idem_key = idempotency_key.to_string();
         let req_hash = request_hash.to_string();
         let dest_str = destination.0.clone();
-        let pay_hash = payment_hash_hex.to_string();
+        let pay_hash = payment_hash_hex.map(|s| s.to_string());
         let scheme_str = l402_scheme.map(|s| s.as_str().to_string());
         let macaroon_str = l402_macaroon.map(|s| s.to_string());
 
@@ -1177,6 +1185,29 @@ impl SessionStore for SqliteStore {
                 session: snapshot,
                 decision_id,
             }))
+        })
+        .await
+    }
+
+    async fn update_inflight_payment_hash(
+        &self,
+        session_id: &SessionId,
+        decision_id: &DecisionId,
+        payment_hash_hex: &str,
+        now: i64,
+    ) -> Result<(), VtxorunError> {
+        let sid = session_id.0.clone();
+        let did = decision_id.0.clone();
+        let hash = payment_hash_hex.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE inflight_operations
+                 SET payment_hash_hex = ?1, updated_at = ?2
+                 WHERE session_id = ?3 AND decision_id = ?4 AND op_kind = 'LIGHTNING_PAY'",
+                params![hash, now, sid, did],
+            )
+            .map_err(map_sqlite_err)?;
+            Ok(())
         })
         .await
     }
@@ -1619,7 +1650,7 @@ mod tests {
                 &dest,
                 150,
                 100,
-                "11".repeat(32).as_str(),
+                Some("11".repeat(32).as_str()),
                 Some(L402Scheme::L402),
                 Some("AgELbWFj"),
                 Some(3),
@@ -1641,7 +1672,7 @@ mod tests {
                 &dest,
                 150,
                 100,
-                "11".repeat(32).as_str(),
+                Some("11".repeat(32).as_str()),
                 Some(L402Scheme::L402),
                 Some("AgELbWFj"),
                 Some(3),
@@ -1669,7 +1700,7 @@ mod tests {
                 &dest,
                 150,
                 100,
-                "11".repeat(32).as_str(),
+                Some("11".repeat(32).as_str()),
                 Some(L402Scheme::L402),
                 Some("AgELbWFj"),
                 Some(3),

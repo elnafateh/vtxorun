@@ -5,18 +5,20 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use bitcoin::hashes::{sha256, Hash};
+use lightning::offers::offer::OfferBuilder;
 use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
 use secp256k1::{Keypair, Message, PublicKey, Secp256k1, SecretKey};
 use serde_json::json;
 use tower::ServiceExt;
 use vtxorun_core::{
+    compute_bolt12_offer_pay_intent_digest, compute_lightning_address_pay_intent_digest,
     compute_lightning_pay_intent_digest, compute_lightning_pay_intent_digest_hex,
     compute_recovery_intent_digest, compute_spend_intent_digest, derive_treasury,
-    CosignRoundTreeRequest, Destination, ExitFloorPolicy, ForfeitTxSpec, InProcessPolicySigner,
-    L402Scheme, LightningPaymentStatus, MockLightningOutcome, MockWalletProvider, PolicyError,
-    PolicyLock, PolicySigner, RecoveryMode, RecoveryStatus, ReplacementRoundProof, RoundId,
-    RoundTreeLeaf, Session, SessionId, SessionStatus, SessionWalletProvider, SignForfeitTxRequest,
-    VtxoId, VtxoRecord, VtxoStatus, VtxorunError,
+    parse_and_verify_bolt12_offer, CosignRoundTreeRequest, Destination, ExitFloorPolicy,
+    ForfeitTxSpec, InProcessPolicySigner, L402Scheme, LightningPaymentStatus, MockLightningOutcome,
+    MockWalletProvider, PolicyError, PolicyLock, PolicySigner, RecoveryMode, RecoveryStatus,
+    ReplacementRoundProof, RoundId, RoundTreeLeaf, Session, SessionId, SessionStatus,
+    SessionWalletProvider, SignForfeitTxRequest, VtxoId, VtxoRecord, VtxoStatus, VtxorunError,
 };
 use vtxorun_server::{
     router, AuthorizeSpendCommand, Clock, CreateSessionCommand, LightningPaymentAuthorization,
@@ -1630,6 +1632,9 @@ async fn adversarial_16_lightning_allowlist_protocol_isolation_micropayment_and_
             www_authenticate: None,
             invoice: Some(inv_other_node.clone()),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 10,
             wait: true,
@@ -1651,6 +1656,9 @@ async fn adversarial_16_lightning_allowlist_protocol_isolation_micropayment_and_
             www_authenticate: None,
             invoice: Some(inv_mainnet),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 10,
             wait: true,
@@ -1672,6 +1680,9 @@ async fn adversarial_16_lightning_allowlist_protocol_isolation_micropayment_and_
             www_authenticate: None,
             invoice: Some(inv_expired),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 10,
             wait: true,
@@ -1693,6 +1704,9 @@ async fn adversarial_16_lightning_allowlist_protocol_isolation_micropayment_and_
             www_authenticate: None,
             invoice: Some(inv_allowed.clone()),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 2,
             wait: true,
@@ -1720,6 +1734,9 @@ async fn adversarial_16_lightning_allowlist_protocol_isolation_micropayment_and_
             www_authenticate: None,
             invoice: Some(inv_allowed),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 10,
             wait: true,
@@ -1742,6 +1759,9 @@ async fn adversarial_16_lightning_allowlist_protocol_isolation_micropayment_and_
             www_authenticate: None,
             invoice: Some(inv_other_node.clone()),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 10,
             wait: true,
@@ -1801,6 +1821,9 @@ async fn adversarial_16_lightning_allowlist_protocol_isolation_micropayment_and_
             www_authenticate: None,
             invoice: Some(inv_other_node),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 10,
             wait: true,
@@ -1853,6 +1876,9 @@ async fn adversarial_17_lightning_pending_htlc_retry_revocation_and_crash_reconc
             www_authenticate: Some(format!(r#"L402 macaroon="{mac1}", invoice="{inv1}""#)),
             invoice: None,
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 40,
             wait: false,
@@ -1879,6 +1905,9 @@ async fn adversarial_17_lightning_pending_htlc_retry_revocation_and_crash_reconc
             www_authenticate: None,
             invoice: Some(inv_other),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 10,
             wait: true,
@@ -1900,6 +1929,9 @@ async fn adversarial_17_lightning_pending_htlc_retry_revocation_and_crash_reconc
             www_authenticate: Some(format!(r#"L402 macaroon="{mac1}", invoice="{inv1}""#)),
             invoice: None,
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 40,
             wait: true,
@@ -1930,6 +1962,9 @@ async fn adversarial_17_lightning_pending_htlc_retry_revocation_and_crash_reconc
             www_authenticate: None,
             invoice: Some(inv2.clone()),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 30,
             wait: false,
@@ -1955,6 +1990,9 @@ async fn adversarial_17_lightning_pending_htlc_retry_revocation_and_crash_reconc
             www_authenticate: None,
             invoice: Some(inv2),
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 30,
             wait: true,
@@ -1985,7 +2023,7 @@ async fn adversarial_17_lightning_pending_htlc_retry_revocation_and_crash_reconc
             &Destination(format!("ln:node:{pk3}")),
             175,
             150,
-            &hash3,
+            Some(&hash3),
             Some(L402Scheme::L402),
             Some(mac3),
             None,
@@ -2017,6 +2055,9 @@ async fn adversarial_17_lightning_pending_htlc_retry_revocation_and_crash_reconc
             www_authenticate: Some(format!(r#"L402 macaroon="{mac3}", invoice="{inv3}""#)),
             invoice: None,
             macaroon: None,
+            offer: None,
+            lightning_address: None,
+            comment: None,
             amount_sats: None,
             max_fee_sats: 25,
             wait: true,
@@ -2034,4 +2075,201 @@ async fn adversarial_17_lightning_pending_htlc_retry_revocation_and_crash_reconc
         recovered.authorization_header.as_deref(),
         Some(format!("L402 {mac3}:{crash_preimage}").as_str())
     );
+}
+
+#[tokio::test]
+async fn adversarial_18_bolt12_offer_and_lightning_address_allowlists_ssrf_and_http_e2e() {
+    let h = TestHarness::new().await;
+    let app = router(h.manager.clone());
+
+    let issuer_sk = SecretKey::from_slice(&[0x71; 32]).unwrap();
+    let issuer_pk = PublicKey::from_secret_key(&h.secp, &issuer_sk);
+    let offer_fixed = OfferBuilder::new(issuer_pk)
+        .chain(bitcoin::Network::Signet)
+        .amount_msats(300_000)
+        .absolute_expiry(Duration::from_secs(1_700_050_000))
+        .build()
+        .unwrap()
+        .to_string();
+    let parsed_offer = parse_and_verify_bolt12_offer(
+        &offer_fixed,
+        bitcoin::Network::Signet,
+        None,
+        1_700_000_000,
+    )
+    .unwrap();
+
+    // Session allowlists ONLY ln:offer:<id> and ln:domain:example.com.
+    let session = h
+        .manager
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock: h.policy_lock(144),
+                treasury_destination: Destination(String::new()),
+                cap_sats: 10_000,
+                allowlisted_destinations: vec![
+                    Destination(format!("ln:offer:{}", parsed_offer.offer_id_hex)),
+                    Destination("ln:domain:example.com".to_string()),
+                ],
+                expires_at: 1_700_100_000,
+            },
+            None,
+            None,
+            Some(h.agent_recovery_pk),
+            Some(h.recovery_pk),
+            Some(144),
+        )
+        .await
+        .unwrap();
+    h.provider
+        .fund_spendable(&session.session_id, 10_000, 900_000);
+    h.provider.set_lightning_fee_sats(&session.session_id, 5);
+    h.manager.sync_session(&session.session_id).await.unwrap();
+
+    // 1. BOLT12 Offer payment over HTTP succeeds, refunds unused fee headroom, and replays cleanly.
+    let offer_digest = compute_bolt12_offer_pay_intent_digest(
+        &session.session_id,
+        &parsed_offer.offer_id_hex,
+        300,
+        50,
+        "offer-http-1",
+    );
+    let offer_sig = h.sign_digest(&h.agent_sk, offer_digest);
+    let (offer_status, offer_val) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "offer-http-1",
+            "offer": offer_fixed,
+            "max_fee_sats": 50,
+            "agent_signature_hex": offer_sig
+        })),
+    )
+    .await;
+    assert_eq!(offer_status, StatusCode::OK, "unexpected: {offer_val}");
+    let offer_auth: LightningPaymentAuthorization = serde_json::from_value(offer_val).unwrap();
+    assert_eq!(offer_auth.status, LightningPaymentStatus::Paid);
+    assert_eq!(
+        offer_auth.offer_id_hex.as_deref(),
+        Some(parsed_offer.offer_id_hex.as_str())
+    );
+    assert_eq!(offer_auth.invoice_amount_sats, 300);
+    assert_eq!(offer_auth.fee_sats, 5);
+    assert_eq!(offer_auth.total_spent_sats, 305);
+    assert!(offer_auth.preimage_hex.is_some());
+
+    // Replay returns cached preimage without double-paying.
+    let (rep_status, rep_val) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "offer-http-1",
+            "offer": offer_fixed,
+            "max_fee_sats": 50,
+            "agent_signature_hex": offer_sig
+        })),
+    )
+    .await;
+    assert_eq!(rep_status, StatusCode::OK);
+    let rep: LightningPaymentAuthorization = serde_json::from_value(rep_val).unwrap();
+    assert!(rep.replayed);
+    assert_eq!(rep.preimage_hex, offer_auth.preimage_hex);
+
+    // 2. Lightning Address matching `ln:domain:example.com` succeeds over HTTP.
+    let lnaddr_digest = compute_lightning_address_pay_intent_digest(
+        &session.session_id,
+        "alice@example.com",
+        200,
+        40,
+        Some("for api"),
+        "lnaddr-http-1",
+    );
+    let lnaddr_sig = h.sign_digest(&h.agent_sk, lnaddr_digest);
+    let (addr_status, addr_val) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "lnaddr-http-1",
+            "lightning_address": "Alice@EXAMPLE.COM",
+            "amount_sats": 200,
+            "comment": "for api",
+            "max_fee_sats": 40,
+            "agent_signature_hex": lnaddr_sig
+        })),
+    )
+    .await;
+    assert_eq!(addr_status, StatusCode::OK, "unexpected: {addr_val}");
+    let addr_auth: LightningPaymentAuthorization = serde_json::from_value(addr_val).unwrap();
+    assert_eq!(addr_auth.status, LightningPaymentStatus::Paid);
+    assert_eq!(
+        addr_auth.lightning_address.as_deref(),
+        Some("alice@example.com")
+    );
+    assert_eq!(addr_auth.total_spent_sats, 205);
+
+    // 3. Domain isolation: `alice@evilexample.com` is rejected (403).
+    let bad_dom_digest = compute_lightning_address_pay_intent_digest(
+        &session.session_id,
+        "alice@evilexample.com",
+        100,
+        20,
+        None,
+        "lnaddr-bad-dom",
+    );
+    let bad_dom_sig = h.sign_digest(&h.agent_sk, bad_dom_digest);
+    let (bad_dom_status, _) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "lnaddr-bad-dom",
+            "lightning_address": "alice@evilexample.com",
+            "amount_sats": 100,
+            "max_fee_sats": 20,
+            "agent_signature_hex": bad_dom_sig
+        })),
+    )
+    .await;
+    assert_eq!(bad_dom_status, StatusCode::FORBIDDEN);
+
+    // 4. Anti-SSRF host rejection (400 Bad Request even before signature/allowlist).
+    let (ssrf_status, _) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "ssrf-1",
+            "lightning_address": "admin@169.254.169.254",
+            "amount_sats": 100,
+            "max_fee_sats": 20,
+            "agent_signature_hex": "00"
+        })),
+    )
+    .await;
+    assert_eq!(ssrf_status, StatusCode::BAD_REQUEST);
+
+    // 5. Mutual exclusivity: providing both offer and lightning_address returns 400.
+    let (mut_status, _) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "mut-1",
+            "offer": offer_fixed,
+            "lightning_address": "alice@example.com",
+            "amount_sats": 300,
+            "max_fee_sats": 20,
+            "agent_signature_hex": "00"
+        })),
+    )
+    .await;
+    assert_eq!(mut_status, StatusCode::BAD_REQUEST);
+
+    // Verify exact cumulative accounting (305 + 205 = 510 sats spent, 0 reserved).
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.session.spent_sats, 510);
+    assert_eq!(details.session.reserved_sats, 0);
 }

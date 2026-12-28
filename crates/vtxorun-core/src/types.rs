@@ -375,6 +375,63 @@ impl Session {
             false
         })
     }
+
+    /// Checks whether a BOLT12 Offer is permitted by the session's allowlist:
+    /// `ln:offer:<64-char-offer-id-hex>`, `ln:node:<issuer-pubkey-hex>`, or `ln:any`.
+    pub fn is_bolt12_offer_allowlisted(
+        &self,
+        offer_id_hex: &str,
+        issuer_pubkey_hex: Option<&str>,
+    ) -> bool {
+        let target_id = offer_id_hex.trim().to_ascii_lowercase();
+        let target_node = issuer_pubkey_hex.map(|s| s.trim().to_ascii_lowercase());
+        self.allowlisted_destinations.iter().any(|d| {
+            let entry = d.0.trim().to_ascii_lowercase();
+            if entry == "ln:any" {
+                return true;
+            }
+            if let Some(offer_id) = entry.strip_prefix("ln:offer:") {
+                if offer_id.trim() == target_id && target_id.len() == 64 {
+                    return true;
+                }
+            }
+            if let (Some(node), Some(ref expected)) = (entry.strip_prefix("ln:node:"), &target_node)
+            {
+                if node.trim() == expected.as_str() && expected.len() == 66 {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    /// Checks whether a validated Lightning Address (`user@domain`) is permitted by the
+    /// session's allowlist: `ln:addr:<user@domain>`, `ln:domain:<domain>`, or `ln:any`.
+    pub fn is_lightning_address_allowlisted(
+        &self,
+        normalized_address: &str,
+        domain: &str,
+    ) -> bool {
+        let target_addr = normalized_address.trim().to_ascii_lowercase();
+        let target_domain = domain.trim().to_ascii_lowercase();
+        self.allowlisted_destinations.iter().any(|d| {
+            let entry = d.0.trim().to_ascii_lowercase();
+            if entry == "ln:any" {
+                return true;
+            }
+            if let Some(addr) = entry.strip_prefix("ln:addr:") {
+                if addr.trim() == target_addr {
+                    return true;
+                }
+            }
+            if let Some(dom) = entry.strip_prefix("ln:domain:") {
+                if dom.trim().trim_end_matches('.') == target_domain {
+                    return true;
+                }
+            }
+            false
+        })
+    }
 }
 
 /// Auto-refresh strategy configured on per-session Bark wallets.
@@ -931,7 +988,7 @@ impl ExitFloorPolicy {
     }
 }
 
-pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {

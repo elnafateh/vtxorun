@@ -18,9 +18,8 @@ use secp256k1::schnorr::Signature as SchnorrSignature;
 use secp256k1::{Message, PublicKey, Secp256k1};
 use serde::{Deserialize, Serialize};
 use vtxorun_core::{
-    compute_lightning_pay_intent_digest, compute_recovery_intent_digest,
-    compute_spend_intent_digest, Destination, PolicyError, PolicyLock, RecoveryMode, SessionId,
-    VtxorunError,
+    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, PolicyError,
+    PolicyLock, RecoveryMode, SessionId, VtxorunError,
 };
 
 #[cfg(feature = "bark")]
@@ -31,7 +30,7 @@ pub use grpc_uds::{proto as grpc_proto, ControlPlaneClient, ControlPlaneServer, 
 pub use manager::{
     AuthorizeSpendCommand, Clock, CreateSessionCommand, LightningPaymentAuthorization,
     PayLightningCommand, PolicyCoSignArtifact, RecoverSessionCommand, RecoverySweepAuthorization,
-    ResolvedLightningInput, SessionDetails, SessionManager, SpendAuthorization, SystemClock,
+    ResolvedLightningTarget, SessionDetails, SessionManager, SpendAuthorization, SystemClock,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +93,12 @@ pub struct PayLightningRequest {
     pub invoice: Option<String>,
     #[serde(default)]
     pub macaroon: Option<String>,
+    #[serde(default)]
+    pub offer: Option<String>,
+    #[serde(default)]
+    pub lightning_address: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
     #[serde(default)]
     pub amount_sats: Option<u64>,
     /// Explicit required maximum routing + ASP fee budget in satoshis.
@@ -388,20 +393,16 @@ async fn pay_lightning(
 ) -> Result<Json<LightningPaymentAuthorization>, ApiError> {
     let session_id = SessionId(session_id);
     let session = mgr.get_session(&session_id).await?.session;
-    let resolved = mgr.resolve_lightning_input(
+    let target = mgr.resolve_lightning_target(
         req.www_authenticate.as_deref(),
         req.invoice.as_deref(),
         req.macaroon.as_deref(),
+        req.offer.as_deref(),
+        req.lightning_address.as_deref(),
+        req.comment.as_deref(),
         req.amount_sats,
     )?;
-    let digest = compute_lightning_pay_intent_digest(
-        &session_id,
-        &resolved.parsed.payment_hash_hex,
-        resolved.parsed.amount_sats,
-        req.max_fee_sats,
-        resolved.l402_macaroon.as_deref(),
-        &req.idempotency_key,
-    );
+    let digest = target.intent_digest(&session_id, req.max_fee_sats, &req.idempotency_key);
     if let Err(err) = verify_agent_spend_signature(
         &session.policy_lock.agent_pubkey,
         digest,
@@ -432,6 +433,9 @@ async fn pay_lightning(
             www_authenticate: req.www_authenticate,
             invoice: req.invoice,
             macaroon: req.macaroon,
+            offer: req.offer,
+            lightning_address: req.lightning_address,
+            comment: req.comment,
             amount_sats: req.amount_sats,
             max_fee_sats: req.max_fee_sats,
             wait: req.wait,

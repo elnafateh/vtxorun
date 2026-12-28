@@ -1,0 +1,28 @@
+[package]
+name = "vtxorun-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vtxorun-agent"
+path = "src/bin/vtxorun-agent.rs"
+
+[dependencies]
+vtxorun-core = { path = "../vtxorun-core" }
+bitcoin.workspace = true
+lightning.workspace = true
+lightning-invoice.workspace = true
+reqwest.workspace = true
+secp256k1.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+vtxorun-server = { path = "../vtxorun-server" }
+vtxorun-store = { path = "../vtxorun-store" }
+axum.workspace = true
