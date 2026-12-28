@@ -749,6 +749,25 @@ impl SessionWallet for BarkSessionWallet {
         }
     }
 
+    async fn validate_lightning_address_host(&self, domain: &str) -> Result<(), BackendError> {
+        // Anti-SSRF DNS guard: resolve host before contacting the LNURL-pay endpoint and reject
+        // any private, loopback, link-local (169.254.0.0/16), or non-routable address.
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((domain, 443))
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "failed to resolve lightning_address domain '{domain}': {e}"
+                ))
+            })?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|sa| !is_public_ip(sa.ip())) {
+            return Err(BackendError::UnsafeDestination(format!(
+                "lightning_address domain '{domain}' resolved to a non-public IP address"
+            )));
+        }
+        Ok(())
+    }
+
     async fn pay_lightning_address(
         &self,
         address: &str,
@@ -758,26 +777,9 @@ impl SessionWallet for BarkSessionWallet {
         retry_for_secs: Option<u64>,
     ) -> Result<LightningPayReceipt, BackendError> {
         let parsed = parse_and_verify_lightning_address(address, Some(amount_sats), comment)
-            .map_err(|e| BackendError::TxRejected(e.to_string()))?;
+            .map_err(|e| BackendError::UnsafeDestination(e.to_string()))?;
 
-        // Anti-SSRF DNS guard: resolve host before contacting the LNURL-pay endpoint and reject
-        // any private, loopback, link-local (169.254.0.0/16), or non-routable address.
-        let addrs: Vec<std::net::SocketAddr> =
-            tokio::net::lookup_host((parsed.domain.as_str(), 443))
-                .await
-                .map_err(|e| {
-                    BackendError::Unavailable(format!(
-                        "failed to resolve lightning_address domain '{}': {e}",
-                        parsed.domain
-                    ))
-                })?
-                .collect();
-        if addrs.is_empty() || addrs.iter().any(|sa| !is_public_ip(sa.ip())) {
-            return Err(BackendError::TxRejected(format!(
-                "lightning_address domain '{}' resolved to a non-public IP address",
-                parsed.domain
-            )));
-        }
+        self.validate_lightning_address_host(&parsed.domain).await?;
 
         let lnaddr = LightningAddress::from_str(&parsed.normalized).map_err(|e| {
             BackendError::TxRejected(format!("invalid lightning address '{}': {e}", parsed.normalized))

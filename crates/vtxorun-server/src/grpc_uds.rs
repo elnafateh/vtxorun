@@ -7,9 +7,9 @@ use std::sync::Arc;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use vtxorun_core::{
-    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, PendingRoundSummary,
-    PolicyError, PolicyLock, RecoveryMode, Session, SessionBalance, SessionId, VtxorunError,
-    WalletVtxoSummary,
+    compute_recovery_intent_digest, compute_spend_intent_digest, BackendError, Destination,
+    PendingRoundSummary, PolicyError, PolicyLock, RecoveryMode, Session, SessionBalance, SessionId,
+    VtxorunError, WalletVtxoSummary,
 };
 
 use crate::manager::{
@@ -135,6 +135,9 @@ fn vtxorun_status(err: VtxorunError) -> Status {
         VtxorunError::Policy(PolicyError::SigningFailed(message)) => Status::internal(message),
         VtxorunError::Policy(err) => Status::permission_denied(err.to_string()),
         VtxorunError::State(err) => Status::aborted(err.to_string()),
+        VtxorunError::Backend(BackendError::UnsafeDestination(msg)) => {
+            Status::invalid_argument(msg)
+        }
         VtxorunError::Backend(err) => Status::internal(err.to_string()),
         VtxorunError::Storage(err) => Status::internal(err),
     }

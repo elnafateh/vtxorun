@@ -18,8 +18,8 @@ use secp256k1::schnorr::Signature as SchnorrSignature;
 use secp256k1::{Message, PublicKey, Secp256k1};
 use serde::{Deserialize, Serialize};
 use vtxorun_core::{
-    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, PolicyError,
-    PolicyLock, RecoveryMode, SessionId, VtxorunError,
+    compute_recovery_intent_digest, compute_spend_intent_digest, BackendError, Destination,
+    PolicyError, PolicyLock, RecoveryMode, SessionId, VtxorunError,
 };
 
 #[cfg(feature = "bark")]
@@ -189,6 +189,7 @@ impl IntoResponse for ApiError {
             VtxorunError::Policy(PolicyError::SigningFailed(_)) => StatusCode::INTERNAL_SERVER_ERROR,
             VtxorunError::Policy(_) => StatusCode::FORBIDDEN,
             VtxorunError::State(_) => StatusCode::CONFLICT,
+            VtxorunError::Backend(BackendError::UnsafeDestination(_)) => StatusCode::BAD_REQUEST,
             VtxorunError::Backend(_) | VtxorunError::Storage(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }

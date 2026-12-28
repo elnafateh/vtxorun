@@ -1725,6 +1725,8 @@ impl SessionManager {
                     ))
                     .into());
                 }
+                // Runtime anti-SSRF DNS check before estimating fees or reserving budget.
+                wallet.validate_lightning_address_host(&parsed.domain).await?;
             }
         }
 

@@ -143,6 +143,12 @@ pub trait SessionWallet: Send + Sync {
         retry_for_secs: Option<u64>,
     ) -> Result<LightningPayReceipt, BackendError>;
 
+    /// Performs runtime anti-SSRF host validation (e.g. DNS public-IP check) for a Lightning Address
+    /// domain before reserving budget or contacting the LNURL-pay endpoint.
+    async fn validate_lightning_address_host(&self, _domain: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// Resolves and pays a validated public Lightning Address (`user@domain`).
     async fn pay_lightning_address(
         &self,
