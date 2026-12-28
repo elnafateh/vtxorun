@@ -107,11 +107,15 @@ pub struct HealthResponse {
     pub status: &'static str,
 }
 
-/// Wallet policy/recovery key discovery response.
+/// Wallet policy/recovery key and shared on-chain CPFP anchor wallet discovery response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalletAddressResponse {
     pub policy_pubkey_hex: String,
     pub recovery_pubkey_hex: String,
+    #[serde(default)]
+    pub onchain_cpfp_address: Option<String>,
+    #[serde(default)]
+    pub onchain_cpfp_balance_sats: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,9 +173,12 @@ async fn health() -> Json<HealthResponse> {
 async fn wallet_address(
     State(mgr): State<Arc<SessionManager>>,
 ) -> Result<Json<WalletAddressResponse>, ApiError> {
+    let cpfp = mgr.onchain_cpfp_info().await.ok().flatten();
     Ok(Json(WalletAddressResponse {
         policy_pubkey_hex: mgr.policy_pubkey_hex().unwrap_or_default(),
         recovery_pubkey_hex: mgr.recovery_pubkey_hex().unwrap_or_default(),
+        onchain_cpfp_address: cpfp.as_ref().map(|c| c.address.clone()),
+        onchain_cpfp_balance_sats: cpfp.map(|c| c.balance_sats),
     }))
 }
 

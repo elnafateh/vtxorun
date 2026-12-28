@@ -6,24 +6,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ark::Address as ArkAddress;
 use async_trait::async_trait;
+use bark::actions::offboard::Progress as OffboardProgress;
 use bark::movement::MovementStatus;
+use bark::onchain::{OnchainWallet, OnchainWalletTrait};
+use bark::persist::sqlite::SqliteClient;
 use bark::vtxo::{VtxoLockHolder, VtxoStateKind};
 use bark::{AutoRefreshStrategy, Config, OpenWalletArgs, Wallet, WalletSeed};
 use bitcoin::{Address as BitcoinAddress, Amount, FeeRate, Network};
 use secp256k1::schnorr::Signature as SchnorrSignature;
 use secp256k1::{Message, Secp256k1};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell, RwLock};
 
 use crate::backend::{
     ArkoorSendReceipt, ChainTip, RecoveryDrainReceipt, SessionRecoveryAuth, SessionWallet,
     SessionWalletProvider, WalletMovementSummary,
 };
 use crate::error::BackendError;
-use crate::kdf::{derive_session_bark_seed, validate_session_id_for_path};
+use crate::kdf::{
+    derive_onchain_cpfp_seed, derive_session_bark_seed, validate_session_id_for_path,
+};
 use crate::signer::compute_session_recovery_sweep_digest;
 use crate::types::{
-    bytes_to_hex, AutoRefreshMode, Destination, PendingRoundSummary, RecoveryMode, RecoveryStatus,
-    SessionId, WalletBalance, WalletVtxoSummary,
+    bytes_to_hex, AutoRefreshMode, Destination, OnchainCpfpInfo, PendingRoundSummary, RecoveryMode,
+    RecoveryStatus, SessionId, WalletBalance, WalletExitSummary, WalletVtxoSummary,
 };
 
 /// Default maximum number of per-session Bark wallets kept open concurrently in memory.
@@ -95,6 +100,7 @@ impl BarkWalletProviderConfig {
 /// Per-session [`SessionWallet`] backed by a dedicated, isolated `bark::Wallet`.
 pub struct BarkSessionWallet {
     wallet: Arc<Wallet>,
+    onchain_cpfp: Option<Arc<RwLock<OnchainWallet>>>,
     data_dir: PathBuf,
     network: Network,
     auto_refresh_mode: AutoRefreshMode,
@@ -110,6 +116,7 @@ impl BarkSessionWallet {
         mut config: Config,
         auto_refresh_mode: AutoRefreshMode,
         run_daemon: bool,
+        onchain_cpfp: Option<Arc<RwLock<OnchainWallet>>>,
         options: BarkOpenOptions,
     ) -> Result<Self, BackendError> {
         let data_dir = data_dir.into();
@@ -122,6 +129,10 @@ impl BarkSessionWallet {
         config.auto_refresh_strategy =
             BarkWalletProviderConfig::to_bark_auto_refresh_strategy(auto_refresh_mode);
 
+        let onchain_trait: Option<Arc<RwLock<dyn OnchainWalletTrait>>> = onchain_cpfp
+            .as_ref()
+            .map(|w| Arc::clone(w) as Arc<RwLock<dyn OnchainWalletTrait>>);
+
         let wallet = Wallet::open(
             network,
             seed,
@@ -129,6 +140,7 @@ impl BarkSessionWallet {
             OpenWalletArgs {
                 datadir: Some(data_dir.clone()),
                 run_daemon,
+                onchain: onchain_trait,
                 create_if_not_exists: options.create_if_not_exists,
                 create_without_server: options.create_without_server,
                 skip_recovery: options.skip_recovery,
@@ -140,6 +152,7 @@ impl BarkSessionWallet {
 
         Ok(Self {
             wallet: Arc::new(wallet),
+            onchain_cpfp,
             data_dir,
             network,
             auto_refresh_mode,
@@ -450,6 +463,18 @@ impl SessionWallet for BarkSessionWallet {
         Ok(out)
     }
 
+    async fn exit_summary(&self) -> Result<WalletExitSummary, BackendError> {
+        let exit_mgr = self.wallet.exit_mgr();
+        let active_exits = exit_mgr.get_exit_vtxos().await.len();
+        let claimable_exits = exit_mgr.list_claimable().await.len();
+        let exits_needing_cpfp = exit_mgr.exits_needing_cpfp().await.len();
+        Ok(WalletExitSummary {
+            active_exits,
+            claimable_exits,
+            exits_needing_cpfp,
+        })
+    }
+
     async fn chain_tip(&self) -> Result<ChainTip, BackendError> {
         let height = self.chain_height("reading chain tip").await?;
         let unix_time = current_unix_time()?;
@@ -528,30 +553,98 @@ impl SessionWallet for BarkSessionWallet {
         let tip_height = self.chain_height("offboarding session wallet").await?;
 
         let pre_balance = self.balance().await?;
-        let offboard = self
-            .wallet
-            .offboard_all(btc_addr)
-            .await
-            .map_err(|e| BackendError::Unavailable(format!("bark offboard_all failed: {e:#}")))?;
-        let post_balance = self.balance().await?;
-        let remaining = post_balance.total_sats();
-        let swept = pre_balance.total_sats().saturating_sub(remaining);
-        let status = if remaining == 0 {
-            RecoveryStatus::Settled
-        } else {
-            RecoveryStatus::OffboardPending
-        };
 
-        Ok(RecoveryDrainReceipt {
-            mode_used: RecoveryMode::CooperativeOffboard,
-            status,
-            sweep_txids: vec![offboard.txid.to_string()],
-            swept_amount_sats: swept,
-            remaining_balance_sats: remaining,
-            broadcast_height: tip_height,
-            exit_maturing: false,
-            movement_id: Some(format!("bark:movement:{}", offboard.movement_id.0)),
-        })
+        // 1. If a Bark offboard checkpoint is already parked from an earlier attempt, re-drive it
+        //    instead of creating a duplicate checkpoint or falling back to unilateral exit.
+        let existing_pending = self.wallet.pending_offboards().await.unwrap_or_default();
+        if !existing_pending.is_empty() {
+            let _ = self.wallet.sync_pending_offboards().await;
+            let after_pending = self.wallet.pending_offboards().await.unwrap_or_default();
+            let post_balance = self.balance().await?;
+            let remaining = post_balance.total_sats();
+            let mut sweep_txids = Vec::new();
+            let mut movement_id = None;
+            for ob in &after_pending {
+                if let OffboardProgress::AwaitingConfirmations {
+                    offboard_txid,
+                    movement_id: mid,
+                    ..
+                } = &ob.progress
+                {
+                    sweep_txids.push(offboard_txid.to_string());
+                    movement_id = Some(format!("bark:movement:{}", mid.0));
+                }
+            }
+            let status = if remaining == 0 && after_pending.is_empty() {
+                RecoveryStatus::Settled
+            } else {
+                RecoveryStatus::OffboardPending
+            };
+            let swept = pre_balance.total_sats().saturating_sub(remaining);
+            return Ok(RecoveryDrainReceipt {
+                mode_used: RecoveryMode::CooperativeOffboard,
+                status,
+                sweep_txids,
+                swept_amount_sats: swept,
+                remaining_balance_sats: remaining,
+                broadcast_height: tip_height,
+                exit_maturing: false,
+                movement_id,
+                exits_needing_cpfp: 0,
+                cpfp_warning: None,
+            });
+        }
+
+        // 2. Start a fresh cooperative offboard.
+        match self.wallet.offboard_all(btc_addr).await {
+            Ok(offboard) => {
+                let post_balance = self.balance().await?;
+                let remaining = post_balance.total_sats();
+                let swept = pre_balance.total_sats().saturating_sub(remaining);
+                let status = if remaining == 0 {
+                    RecoveryStatus::Settled
+                } else {
+                    RecoveryStatus::OffboardPending
+                };
+                Ok(RecoveryDrainReceipt {
+                    mode_used: RecoveryMode::CooperativeOffboard,
+                    status,
+                    sweep_txids: vec![offboard.txid.to_string()],
+                    swept_amount_sats: swept,
+                    remaining_balance_sats: remaining,
+                    broadcast_height: tip_height,
+                    exit_maturing: false,
+                    movement_id: Some(format!("bark:movement:{}", offboard.movement_id.0)),
+                    exits_needing_cpfp: 0,
+                    cpfp_warning: None,
+                })
+            }
+            Err(err) => {
+                // CRITICAL: If Bark persisted & parked an Offboard checkpoint (locking the vTXOs
+                // in ReadyForOffboard / OffboardTxPrepared) before returning Err, return
+                // OffboardPending cleanly instead of BackendError::Unavailable so AUTO never
+                // creates a split-brain unilateral exit on top of a parked offboard!
+                let pending_after = self.wallet.pending_offboards().await.unwrap_or_default();
+                let post_balance = self.balance().await.unwrap_or(pre_balance);
+                if !pending_after.is_empty() || post_balance.pending_offboard_sats > 0 {
+                    return Ok(RecoveryDrainReceipt {
+                        mode_used: RecoveryMode::CooperativeOffboard,
+                        status: RecoveryStatus::OffboardPending,
+                        sweep_txids: Vec::new(),
+                        swept_amount_sats: 0,
+                        remaining_balance_sats: post_balance.total_sats(),
+                        broadcast_height: tip_height,
+                        exit_maturing: false,
+                        movement_id: None,
+                        exits_needing_cpfp: 0,
+                        cpfp_warning: None,
+                    });
+                }
+                Err(BackendError::Unavailable(format!(
+                    "bark offboard_all failed: {err:#}"
+                )))
+            }
+        }
     }
 
     async fn progress_unilateral_exit(
@@ -581,12 +674,31 @@ impl SessionWallet for BarkSessionWallet {
                 BackendError::Unavailable(format!("bark progress_exits failed: {e:#}"))
             })?;
 
+        let fee_rate_override = fee_rate_sat_vb
+            .map(|sat_vb| {
+                FeeRate::from_sat_per_vb(sat_vb).ok_or_else(|| {
+                    BackendError::TxRejected(format!("invalid fee_rate_sat_vb {sat_vb}"))
+                })
+            })
+            .transpose()?;
+
+        let mut cpfp_error_msg: Option<String> = None;
         if !self.wallet.exit_mgr().exits_needing_cpfp().await.is_empty() {
-            let _ = self
+            // Sync the shared master on-chain CPFP anchor wallet before attempting CPFP bumping.
+            if let Some(onchain) = &self.onchain_cpfp {
+                let mut guard = onchain.write().await;
+                if let Err(e) = guard.sync(self.wallet.chain()).await {
+                    cpfp_error_msg = Some(format!("failed to sync on-chain CPFP wallet: {e:#}"));
+                }
+            }
+            if let Err(e) = self
                 .wallet
                 .exit_mgr()
-                .progress_exits_with_cpfp(self.wallet.as_ref(), None)
-                .await;
+                .progress_exits_with_cpfp(self.wallet.as_ref(), fee_rate_override)
+                .await
+            {
+                cpfp_error_msg = Some(format!("CPFP exit fee-bumping failed: {e:#}"));
+            }
         }
 
         let claimable = self.wallet.exit_mgr().list_claimable().await;
@@ -594,14 +706,6 @@ impl SessionWallet for BarkSessionWallet {
         let mut swept_amount_sats = 0u64;
 
         if !claimable.is_empty() {
-            let fee_rate_override = fee_rate_sat_vb
-                .map(|sat_vb| {
-                    FeeRate::from_sat_per_vb(sat_vb).ok_or_else(|| {
-                        BackendError::TxRejected(format!("invalid fee_rate_sat_vb {sat_vb}"))
-                    })
-                })
-                .transpose()?;
-
             let psbt = self
                 .wallet
                 .exit_mgr()
@@ -645,6 +749,18 @@ impl SessionWallet for BarkSessionWallet {
 
         let post_balance = self.balance().await?;
         let remaining = post_balance.total_sats();
+        let exits_needing_cpfp = self.wallet.exit_mgr().exits_needing_cpfp().await.len();
+        let cpfp_warning = if exits_needing_cpfp > 0 {
+            let base = format!(
+                "{exits_needing_cpfp} unilateral exit(s) awaiting CPFP anchor fee-bump; fund the shared on-chain CPFP wallet address"
+            );
+            Some(match cpfp_error_msg {
+                Some(detail) => format!("{base} ({detail})"),
+                None => base,
+            })
+        } else {
+            cpfp_error_msg
+        };
         let (status, exit_maturing) = if remaining == 0 && !sweep_txids.is_empty() {
             (RecoveryStatus::Settled, false)
         } else {
@@ -660,6 +776,8 @@ impl SessionWallet for BarkSessionWallet {
             broadcast_height: tip_height,
             exit_maturing,
             movement_id: None,
+            exits_needing_cpfp,
+            cpfp_warning,
         })
     }
 
@@ -729,11 +847,18 @@ struct WalletPoolState {
     lru: VecDeque<SessionId>,
 }
 
+struct SharedOnchainCpfp {
+    wallet: Arc<RwLock<OnchainWallet>>,
+    address: String,
+}
+
 /// Manages a bounded LRU pool of isolated per-session [`BarkSessionWallet`] instances
-/// derived deterministically from a single master `vtxorun` seed via HKDF-SHA256.
+/// derived deterministically from a single master `vtxorun` seed via HKDF-SHA256,
+/// plus one shared master on-chain CPFP anchor wallet for unilateral exit fee-bumping.
 pub struct BarkWalletProvider {
     config: BarkWalletProviderConfig,
     pool: Mutex<WalletPoolState>,
+    shared_onchain_cpfp: OnceCell<SharedOnchainCpfp>,
 }
 
 impl BarkWalletProvider {
@@ -751,7 +876,42 @@ impl BarkWalletProvider {
                 wallets: HashMap::new(),
                 lru: VecDeque::new(),
             }),
+            shared_onchain_cpfp: OnceCell::new(),
         })
+    }
+
+    async fn get_or_init_onchain_cpfp(&self) -> Result<&SharedOnchainCpfp, BackendError> {
+        self.shared_onchain_cpfp
+            .get_or_try_init(|| async {
+                let db_path = self.config.root_dir.join("onchain-cpfp.sqlite");
+                let db = SqliteClient::open(&db_path).map_err(|e| {
+                    BackendError::Internal(format!(
+                        "failed to open shared on-chain CPFP wallet db {}: {e:#}",
+                        db_path.display()
+                    ))
+                })?;
+                let seed =
+                    derive_onchain_cpfp_seed(&self.config.master_seed, self.config.network);
+                let mut wallet =
+                    OnchainWallet::load_or_create(self.config.network, seed, Arc::new(db))
+                        .await
+                        .map_err(|e| {
+                            BackendError::Internal(format!(
+                                "failed to load shared on-chain CPFP wallet: {e:#}"
+                            ))
+                        })?;
+                // Reuse index 0 deterministically across restarts so operators get one stable address.
+                let keychain = bark::onchain::bdk_wallet::KeychainKind::External;
+                let address = wallet.peek_address(keychain, 0).address.to_string();
+                if wallet.derivation_index(keychain).is_none() {
+                    let _ = OnchainWalletTrait::address(&mut wallet).await;
+                }
+                Ok(SharedOnchainCpfp {
+                    wallet: Arc::new(RwLock::new(wallet)),
+                    address,
+                })
+            })
+            .await
     }
 
     pub fn config(&self) -> &BarkWalletProviderConfig {
@@ -799,6 +959,7 @@ impl BarkWalletProvider {
         let bark_seed = WalletSeed::new_from_seed(self.config.network, &derived_seed);
         let bark_config = self.config.load_bark_config(&dir)?;
         let run_daemon = self.config.should_run_daemon();
+        let onchain_cpfp = Some(Arc::clone(&self.get_or_init_onchain_cpfp().await?.wallet));
 
         let opened = Arc::new(
             BarkSessionWallet::open(
@@ -808,6 +969,7 @@ impl BarkWalletProvider {
                 bark_config,
                 self.config.auto_refresh_mode,
                 run_daemon,
+                onchain_cpfp,
                 self.config.open_options,
             )
             .await?,
@@ -877,6 +1039,18 @@ impl SessionWalletProvider for BarkWalletProvider {
             .try_lock()
             .map(|pool| pool.wallets.contains_key(session_id))
             .unwrap_or(false)
+    }
+
+    async fn onchain_cpfp_info(&self) -> Result<Option<OnchainCpfpInfo>, BackendError> {
+        let shared = self.get_or_init_onchain_cpfp().await?;
+        let balance_sats = {
+            let guard = shared.wallet.read().await;
+            OnchainWalletTrait::balance(&*guard).await.to_sat()
+        };
+        Ok(Some(OnchainCpfpInfo {
+            address: shared.address.clone(),
+            balance_sats,
+        }))
     }
 }
 

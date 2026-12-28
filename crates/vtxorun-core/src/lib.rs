@@ -25,8 +25,8 @@ pub use bark_backend::{
 pub use error::{BackendError, PolicyError, StateTransitionError, VtxorunError};
 pub use in_process_signer::InProcessPolicySigner;
 pub use kdf::{
-    derive_session_bark_seed, hkdf_sha256_expand, hkdf_sha256_extract, hmac_sha256,
-    validate_session_id_for_path,
+    derive_onchain_cpfp_seed, derive_session_bark_seed, hkdf_sha256_expand, hkdf_sha256_extract,
+    hmac_sha256, validate_session_id_for_path,
 };
 pub use mock_backend::MockWalletProvider;
 pub use signer::{
@@ -43,8 +43,8 @@ pub use treasury::{
 };
 pub use types::{
     AutoRefreshMode, DecisionId, DecisionOutcome, Destination, DustChangeWarning, ExitFloorPolicy,
-    InflightOpKind, InflightOperation, PendingRoundSummary, PolicyAction, PolicyDecision,
-    PolicyLock, RecoveryMode, RecoveryStatus, RoundId, Session, SessionBalance, SessionId,
-    SessionStatus, SessionWalletRecord, VtxoId, VtxoRecord, VtxoStatus, WalletBalance,
-    WalletVtxoSummary,
+    InflightOpKind, InflightOperation, OnchainCpfpInfo, PendingRoundSummary, PolicyAction,
+    PolicyDecision, PolicyLock, RecoveryMode, RecoveryStatus, RoundId, Session, SessionBalance,
+    SessionId, SessionStatus, SessionWalletRecord, VtxoId, VtxoRecord, VtxoStatus, WalletBalance,
+    WalletExitSummary, WalletVtxoSummary,
 };

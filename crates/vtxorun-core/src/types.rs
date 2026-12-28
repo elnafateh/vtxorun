@@ -448,17 +448,49 @@ pub struct SessionBalance {
     pub excess_above_cap_sats: u64,
 }
 
+/// Live unilateral-exit state summary projected directly from a session wallet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletExitSummary {
+    /// Number of vTXOs currently tracked in Bark's unilateral exit state machine
+    /// (including exits in `awaiting-cpfp-broadcast` before on-chain broadcast).
+    pub active_exits: usize,
+    /// Number of exits that have matured past CSV and are ready to claim/drain.
+    pub claimable_exits: usize,
+    /// Number of exits currently stalled awaiting a CPFP anchor fee-bump child tx.
+    pub exits_needing_cpfp: usize,
+}
+
+/// Live summary of the shared master on-chain CPFP anchor wallet (when configured).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnchainCpfpInfo {
+    pub address: String,
+    pub balance_sats: u64,
+}
+
 impl SessionBalance {
     pub fn compute(session: &Session, wallet: WalletBalance, now: i64) -> Self {
+        Self::compute_with_exits(session, wallet, &WalletExitSummary::default(), now)
+    }
+
+    /// Pessimistic balance calculation accounting for active unilateral exits (even those
+    /// stalled in `awaiting-cpfp-broadcast` where Bark still reports the vTXO as spendable).
+    pub fn compute_with_exits(
+        session: &Session,
+        wallet: WalletBalance,
+        exits: &WalletExitSummary,
+        now: i64,
+    ) -> Self {
         let pending_sats = wallet.pending_sats();
         let total_sats = wallet.total_sats();
         let remaining_cap_sats = session.remaining_cap_sats();
-        let effective_spendable_sats =
-            if session.status == SessionStatus::Active && !session.is_expired_at(now) {
-                remaining_cap_sats.min(wallet.spendable_sats)
-            } else {
-                0
-            };
+        let effective_spendable_sats = if session.status == SessionStatus::Active
+            && !session.is_expired_at(now)
+            && exits.active_exits == 0
+        {
+            remaining_cap_sats.min(wallet.spendable_sats)
+        } else {
+            0
+        };
         let excess_above_cap_sats = total_sats.saturating_sub(remaining_cap_sats);
         Self {
             spendable_sats: wallet.spendable_sats,

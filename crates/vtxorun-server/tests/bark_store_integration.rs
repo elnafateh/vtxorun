@@ -273,6 +273,14 @@ async fn per_session_bark_wallets_isolate_sessions_and_drive_unilateral_exit_off
     assert_eq!(after_fail.session.spent_sats, 0);
     assert_eq!(after_fail.session.reserved_sats, 0);
 
+    // Shared master on-chain CPFP wallet is deterministically derived & exposed.
+    let cpfp1 = provider.onchain_cpfp_info().await.unwrap().expect("shared CPFP wallet must be configured");
+    let cpfp2 = provider.onchain_cpfp_info().await.unwrap().expect("shared CPFP wallet must be configured");
+    assert_eq!(cpfp1.address, cpfp2.address);
+    assert!(cpfp1.address.starts_with("bcrt1p"));
+    assert_eq!(cpfp1.balance_sats, 0);
+    assert!(root_dir.join("onchain-cpfp.sqlite").exists());
+
     // Close s1 and run session-level recovery (AUTO falls back to UNILATERAL_EXIT offline).
     let closing = manager.close_session(&s1.session_id).await.unwrap();
     assert_eq!(closing.status, SessionStatus::Closing);
@@ -290,7 +298,8 @@ async fn per_session_bark_wallets_isolate_sessions_and_drive_unilateral_exit_off
     assert_eq!(rec.status, RecoveryStatus::Exiting);
     assert!(rec.exit_maturing);
 
-    // Verify Bark's real unilateral exit state machine started tracking the vTXO.
+    // Verify Bark's real unilateral exit state machine started tracking the vTXO,
+    // and SessionDetails accurately reports active exit / CPFP state without false spendable balance.
     let ark_vtxo_id: ArkVtxoId = bark_vtxo.point().into();
     assert!(w1
         .wallet()
@@ -299,6 +308,10 @@ async fn per_session_bark_wallets_isolate_sessions_and_drive_unilateral_exit_off
         .await
         .unwrap()
         .is_some());
+    let details_exiting = manager.get_session(&s1.session_id).await.unwrap();
+    assert_eq!(details_exiting.recovery_status, RecoveryStatus::Exiting);
+    assert!(details_exiting.exit_maturing);
+    assert_eq!(details_exiting.balance.effective_spendable_sats, 0);
 
     // Closing empty s2 unloads its Bark wallet from the pool automatically.
     let s2_closed = manager.close_session(&s2.session_id).await.unwrap();

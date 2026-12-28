@@ -132,6 +132,12 @@ pub trait SessionStore: Send + Sync {
         now: i64,
     ) -> Result<(), VtxorunError>;
 
+    async fn abort_session_recovery(
+        &self,
+        session_id: &SessionId,
+        decision_id: &DecisionId,
+    ) -> Result<(), VtxorunError>;
+
     async fn commit_session_recovery(
         &self,
         session_id: &SessionId,
@@ -1103,6 +1109,25 @@ impl SessionStore for SqliteStore {
             .map_err(map_sqlite_err)?;
 
             tx.commit().map_err(map_sqlite_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn abort_session_recovery(
+        &self,
+        session_id: &SessionId,
+        decision_id: &DecisionId,
+    ) -> Result<(), VtxorunError> {
+        let sid = session_id.0.clone();
+        let did = decision_id.0.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM inflight_operations
+                 WHERE session_id = ?1 AND decision_id = ?2 AND op_kind = 'SESSION_RECOVERY'",
+                params![sid, did],
+            )
+            .map_err(map_sqlite_err)?;
             Ok(())
         })
         .await

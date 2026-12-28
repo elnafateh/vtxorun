@@ -14,8 +14,8 @@ use crate::backend::{
 use crate::error::BackendError;
 use crate::kdf::{derive_session_bark_seed, validate_session_id_for_path};
 use crate::types::{
-    bytes_to_hex, Destination, PendingRoundSummary, RecoveryMode, RecoveryStatus, SessionId,
-    WalletBalance, WalletVtxoSummary,
+    bytes_to_hex, Destination, OnchainCpfpInfo, PendingRoundSummary, RecoveryMode, RecoveryStatus,
+    SessionId, WalletBalance, WalletExitSummary, WalletVtxoSummary,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +24,8 @@ enum MockVtxoBucket {
     NeedsRefresh,
     PendingBoard,
     PendingInRound,
-    Exiting { claimable_at_height: u32 },
+    PendingOffboard,
+    Exiting { claimable_at_height: u32, needs_cpfp: bool },
     Spent,
 }
 
@@ -60,8 +61,10 @@ struct MockSessionWalletState {
     swept_txids: Vec<String>,
     fail_next_send: bool,
     fail_next_offboard: bool,
+    park_next_offboard: bool,
     offboard_unavailable: bool,
     unilateral_exit_delay_blocks: u32,
+    cpfp_required_for_exit: bool,
 }
 
 impl MockSessionWalletState {
@@ -85,8 +88,10 @@ impl MockSessionWalletState {
             swept_txids: Vec::new(),
             fail_next_send: false,
             fail_next_offboard: false,
+            park_next_offboard: false,
             offboard_unavailable: false,
             unilateral_exit_delay_blocks: 0,
+            cpfp_required_for_exit: false,
         }
     }
 
@@ -144,8 +149,17 @@ impl MockSessionWalletState {
                     bal.pending_in_round_sats =
                         bal.pending_in_round_sats.saturating_add(v.amount_sats);
                 }
-                MockVtxoBucket::Exiting { .. } => {
-                    bal.pending_exit_sats = bal.pending_exit_sats.saturating_add(v.amount_sats);
+                MockVtxoBucket::PendingOffboard => {
+                    bal.pending_offboard_sats =
+                        bal.pending_offboard_sats.saturating_add(v.amount_sats);
+                }
+                MockVtxoBucket::Exiting { needs_cpfp, .. } => {
+                    if needs_cpfp {
+                        // Mirrors Bark 0.9.1: before CPFP broadcast, vTXO stays in `spendable`.
+                        bal.spendable_sats = bal.spendable_sats.saturating_add(v.amount_sats);
+                    } else {
+                        bal.pending_exit_sats = bal.pending_exit_sats.saturating_add(v.amount_sats);
+                    }
                 }
                 MockVtxoBucket::Spent => {}
             }
@@ -429,6 +443,20 @@ impl MockWalletProvider {
         ws.write().expect("wallet lock poisoned").fail_next_offboard = fail;
     }
 
+    /// Simulates Bark parking an Offboard action checkpoint (locking vTXOs in `pending_offboard`)
+    /// when PrepareOffboard times out transiently.
+    pub fn set_park_next_offboard(&self, session_id: &SessionId, park: bool) {
+        let ws = self.ensure_wallet_state(session_id);
+        ws.write().expect("wallet lock poisoned").park_next_offboard = park;
+    }
+
+    pub fn set_cpfp_required_for_exit(&self, session_id: &SessionId, required: bool) {
+        let ws = self.ensure_wallet_state(session_id);
+        ws.write()
+            .expect("wallet lock poisoned")
+            .cpfp_required_for_exit = required;
+    }
+
     pub fn set_unilateral_exit_delay_blocks(&self, session_id: &SessionId, blocks: u32) {
         let ws = self.ensure_wallet_state(session_id);
         ws.write()
@@ -553,8 +581,16 @@ impl SessionWallet for MockSessionWallet {
                     MockVtxoBucket::Spendable => ("SPENDABLE", false),
                     MockVtxoBucket::NeedsRefresh => ("SPENDABLE", true),
                     MockVtxoBucket::PendingBoard => ("PENDING_BOARD", false),
-                    MockVtxoBucket::PendingInRound => ("LOCKED", false),
-                    MockVtxoBucket::Exiting { .. } => ("EXITED", false),
+                    MockVtxoBucket::PendingInRound | MockVtxoBucket::PendingOffboard => {
+                        ("LOCKED", false)
+                    }
+                    MockVtxoBucket::Exiting { needs_cpfp, .. } => {
+                        if needs_cpfp {
+                            ("SPENDABLE", false)
+                        } else {
+                            ("EXITED", false)
+                        }
+                    }
                     MockVtxoBucket::Spent => ("SPENT", false),
                 };
                 WalletVtxoSummary {
@@ -586,6 +622,30 @@ impl SessionWallet for MockSessionWallet {
                 movement_id: None,
             })
             .collect())
+    }
+
+    async fn exit_summary(&self) -> Result<WalletExitSummary, BackendError> {
+        let tip = self.chain_tip().await?;
+        let guard = self
+            .wallet
+            .read()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+        let mut summary = WalletExitSummary::default();
+        for v in &guard.vtxos {
+            if let MockVtxoBucket::Exiting {
+                claimable_at_height,
+                needs_cpfp,
+            } = v.bucket
+            {
+                summary.active_exits += 1;
+                if needs_cpfp {
+                    summary.exits_needing_cpfp += 1;
+                } else if tip.height >= claimable_at_height {
+                    summary.claimable_exits += 1;
+                }
+            }
+        }
+        Ok(summary)
     }
 
     async fn chain_tip(&self) -> Result<ChainTip, BackendError> {
@@ -710,11 +770,38 @@ impl SessionWallet for MockSessionWallet {
             ));
         }
 
+        if guard.park_next_offboard {
+            guard.park_next_offboard = false;
+            for v in &mut guard.vtxos {
+                if matches!(
+                    v.bucket,
+                    MockVtxoBucket::Spendable | MockVtxoBucket::NeedsRefresh
+                ) {
+                    v.bucket = MockVtxoBucket::PendingOffboard;
+                }
+            }
+            let remaining = guard.balance().total_sats();
+            return Ok(RecoveryDrainReceipt {
+                mode_used: RecoveryMode::CooperativeOffboard,
+                status: RecoveryStatus::OffboardPending,
+                sweep_txids: Vec::new(),
+                swept_amount_sats: 0,
+                remaining_balance_sats: remaining,
+                broadcast_height: tip.height,
+                exit_maturing: false,
+                movement_id: None,
+                exits_needing_cpfp: 0,
+                cpfp_warning: None,
+            });
+        }
+
         let mut swept = 0u64;
         for v in &mut guard.vtxos {
             if matches!(
                 v.bucket,
-                MockVtxoBucket::Spendable | MockVtxoBucket::NeedsRefresh
+                MockVtxoBucket::Spendable
+                    | MockVtxoBucket::NeedsRefresh
+                    | MockVtxoBucket::PendingOffboard
             ) {
                 swept = swept.saturating_add(v.amount_sats);
                 v.bucket = MockVtxoBucket::Spent;
@@ -732,6 +819,8 @@ impl SessionWallet for MockSessionWallet {
                     broadcast_height: tip.height,
                     exit_maturing: false,
                     movement_id: None,
+                    exits_needing_cpfp: 0,
+                    cpfp_warning: None,
                 });
             }
             return Err(BackendError::TxRejected(
@@ -767,6 +856,8 @@ impl SessionWallet for MockSessionWallet {
             broadcast_height: tip.height,
             exit_maturing: false,
             movement_id: Some(format!("mock:movement:{movement_id}")),
+            exits_needing_cpfp: 0,
+            cpfp_warning: None,
         })
     }
 
@@ -782,6 +873,7 @@ impl SessionWallet for MockSessionWallet {
             .write()
             .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
         let delay = guard.unilateral_exit_delay_blocks;
+        let needs_cpfp = guard.cpfp_required_for_exit;
 
         // 1. Start exits for any spendable or needs_refresh vTXOs not yet exiting.
         for v in &mut guard.vtxos {
@@ -791,19 +883,33 @@ impl SessionWallet for MockSessionWallet {
             ) {
                 v.bucket = MockVtxoBucket::Exiting {
                     claimable_at_height: tip.height.saturating_add(delay),
+                    needs_cpfp,
                 };
+            } else if let MockVtxoBucket::Exiting {
+                needs_cpfp: ref mut flag,
+                ..
+            } = v.bucket
+            {
+                if !needs_cpfp {
+                    *flag = false;
+                }
             }
         }
 
-        // 2. Claim any exits whose timelock height has been reached.
+        // 2. Claim any exits whose timelock height has been reached and do not need CPFP.
         let mut claimed_sats = 0u64;
         let mut still_maturing = false;
+        let mut exits_needing_cpfp = 0usize;
         for v in &mut guard.vtxos {
             if let MockVtxoBucket::Exiting {
                 claimable_at_height,
+                needs_cpfp,
             } = v.bucket
             {
-                if tip.height >= claimable_at_height {
+                if needs_cpfp {
+                    exits_needing_cpfp += 1;
+                    still_maturing = true;
+                } else if tip.height >= claimable_at_height {
                     claimed_sats = claimed_sats.saturating_add(v.amount_sats);
                     v.bucket = MockVtxoBucket::Spent;
                 } else {
@@ -842,6 +948,14 @@ impl SessionWallet for MockSessionWallet {
             ));
         };
 
+        let cpfp_warning = if exits_needing_cpfp > 0 {
+            Some(format!(
+                "{exits_needing_cpfp} unilateral exit(s) awaiting CPFP anchor fee-bump; fund on-chain CPFP wallet"
+            ))
+        } else {
+            None
+        };
+
         Ok(RecoveryDrainReceipt {
             mode_used: RecoveryMode::UnilateralExit,
             status,
@@ -851,6 +965,8 @@ impl SessionWallet for MockSessionWallet {
             broadcast_height: tip.height,
             exit_maturing,
             movement_id: movement_id_str,
+            exits_needing_cpfp,
+            cpfp_warning,
         })
     }
 
@@ -942,5 +1058,21 @@ impl SessionWalletProvider for MockWalletProvider {
             .expect("mock lock poisoned")
             .open_wallets
             .contains(session_id)
+    }
+
+    async fn onchain_cpfp_info(&self) -> Result<Option<OnchainCpfpInfo>, BackendError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| BackendError::Internal("mock lock poisoned".into()))?;
+        let prefix = match guard.network {
+            Network::Bitcoin => "bc1p",
+            Network::Regtest => "bcrt1p",
+            _ => "tb1p",
+        };
+        Ok(Some(OnchainCpfpInfo {
+            address: format!("{prefix}mockcpfpanchor0000000000000000000000000000000000000000"),
+            balance_sats: 100_000,
+        }))
     }
 }

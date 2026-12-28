@@ -5,6 +5,7 @@ use crate::error::VtxorunError;
 use crate::types::SessionId;
 
 const HKDF_SALT_V2: &[u8] = b"vtxorun:bark-session-wallet:v2";
+const HKDF_SALT_ONCHAIN_CPFP_V2: &[u8] = b"vtxorun:onchain-cpfp-wallet:v2";
 const SHA256_BLOCK_LEN: usize = 64;
 const SHA256_DIGEST_LEN: usize = 32;
 
@@ -120,6 +121,16 @@ pub fn derive_session_bark_seed(
     let mut okm = [0u8; 64];
     hkdf_sha256_expand(&prk, &info, &mut okm);
     Ok(okm)
+}
+
+/// Deterministically derives a 64-byte seed for the shared master on-chain CPFP anchor wallet
+/// used to fee-bump unilateral exits across all per-session Bark wallets.
+pub fn derive_onchain_cpfp_seed(master_seed: &[u8; 64], network: Network) -> [u8; 64] {
+    let prk = hkdf_sha256_extract(HKDF_SALT_ONCHAIN_CPFP_V2, master_seed);
+    let tag = network_tag(network);
+    let mut okm = [0u8; 64];
+    hkdf_sha256_expand(&prk, tag.as_bytes(), &mut okm);
+    okm
 }
 
 #[cfg(test)]

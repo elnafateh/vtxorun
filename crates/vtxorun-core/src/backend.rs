@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::BackendError;
 use crate::types::{
-    Destination, PendingRoundSummary, RecoveryMode, RecoveryStatus, SessionId, WalletBalance,
-    WalletVtxoSummary,
+    Destination, OnchainCpfpInfo, PendingRoundSummary, RecoveryMode, RecoveryStatus, SessionId,
+    WalletBalance, WalletExitSummary, WalletVtxoSummary,
 };
 
 /// Current L1 chain tip observed by the Ark backend.
@@ -52,6 +52,10 @@ pub struct RecoveryDrainReceipt {
     pub broadcast_height: u32,
     pub exit_maturing: bool,
     pub movement_id: Option<String>,
+    #[serde(default)]
+    pub exits_needing_cpfp: usize,
+    #[serde(default)]
+    pub cpfp_warning: Option<String>,
 }
 
 /// Lightweight movement record used to reconcile in-flight operations after a crash.
@@ -86,6 +90,11 @@ pub trait SessionWallet: Send + Sync {
 
     /// Lists pending interactive or delegated rounds directly from the wallet.
     async fn list_pending_rounds(&self) -> Result<Vec<PendingRoundSummary>, BackendError>;
+
+    /// Returns the live unilateral-exit summary (active, claimable, and CPFP-blocked exits).
+    async fn exit_summary(&self) -> Result<WalletExitSummary, BackendError> {
+        Ok(WalletExitSummary::default())
+    }
 
     /// Returns the current L1 chain tip observed by this wallet.
     async fn chain_tip(&self) -> Result<ChainTip, BackendError>;
@@ -154,4 +163,9 @@ pub trait SessionWalletProvider: Send + Sync {
 
     /// Whether `session_id`'s wallet is currently loaded in the provider's in-memory cache.
     fn is_wallet_open(&self, session_id: &SessionId) -> bool;
+
+    /// Returns the shared master on-chain CPFP anchor wallet address & balance when configured.
+    async fn onchain_cpfp_info(&self) -> Result<Option<OnchainCpfpInfo>, BackendError> {
+        Ok(None)
+    }
 }

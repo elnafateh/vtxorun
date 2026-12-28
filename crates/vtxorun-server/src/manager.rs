@@ -8,11 +8,11 @@ use sha2::{Digest, Sha256};
 use vtxorun_core::{
     compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, derive_treasury,
     validate_session_id_for_path, BackendError, DecisionId, DecisionOutcome, Destination,
-    DustChangeWarning, ExitFloorPolicy, InflightOpKind, PendingRoundSummary, PolicyAction,
-    PolicyDecision, PolicyError, PolicyLock, PolicySigner, RecoveryMode, RecoveryStatus, Session,
-    SessionBalance, SessionId, SessionRecoveryAuth, SessionStatus, SessionWallet,
-    SessionWalletProvider, SessionWalletRecord, SignArkoorSpendRequest, SignSessionRecoveryRequest,
-    VtxorunError, WalletBalance, WalletVtxoSummary,
+    DustChangeWarning, ExitFloorPolicy, InflightOpKind, OnchainCpfpInfo, PendingRoundSummary,
+    PolicyAction, PolicyDecision, PolicyError, PolicyLock, PolicySigner, RecoveryMode,
+    RecoveryStatus, Session, SessionBalance, SessionId, SessionRecoveryAuth, SessionStatus,
+    SessionWallet, SessionWalletProvider, SessionWalletRecord, SignArkoorSpendRequest,
+    SignSessionRecoveryRequest, VtxorunError, WalletBalance, WalletExitSummary, WalletVtxoSummary,
 };
 use vtxorun_store::{ReserveOutcome, SessionStore};
 
@@ -120,6 +120,10 @@ pub struct RecoverySweepAuthorization {
     pub status: RecoveryStatus,
     #[serde(default)]
     pub exit_maturing: bool,
+    #[serde(default)]
+    pub exits_needing_cpfp: usize,
+    #[serde(default)]
+    pub cpfp_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +135,10 @@ pub struct SessionDetails {
     pub recovery_status: RecoveryStatus,
     pub sweep_txid: Option<String>,
     pub exit_maturing: bool,
+    #[serde(default)]
+    pub exits_needing_cpfp: usize,
+    #[serde(default)]
+    pub cpfp_warning: Option<String>,
     pub funding_address: Option<String>,
 }
 
@@ -190,6 +198,10 @@ impl SessionManager {
 
     pub fn wallet_provider(&self) -> &Arc<dyn SessionWalletProvider> {
         &self.wallet_provider
+    }
+
+    pub async fn onchain_cpfp_info(&self) -> Result<Option<OnchainCpfpInfo>, VtxorunError> {
+        Ok(self.wallet_provider.onchain_cpfp_info().await?)
     }
 
     fn session_lock(&self, session_id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
@@ -589,16 +601,22 @@ impl SessionManager {
         wallet: Option<&dyn SessionWallet>,
         now: i64,
     ) -> Result<SessionDetails, VtxorunError> {
-        let (wallet_balance, vtxos, pending_rounds) = match wallet {
+        let (wallet_balance, vtxos, pending_rounds, exit_summary) = match wallet {
             Some(w) => (
                 w.balance().await?,
                 w.list_vtxos().await?,
                 w.list_pending_rounds().await?,
+                w.exit_summary().await?,
             ),
-            None => (WalletBalance::default(), Vec::new(), Vec::new()),
+            None => (
+                WalletBalance::default(),
+                Vec::new(),
+                Vec::new(),
+                WalletExitSummary::default(),
+            ),
         };
 
-        let balance = SessionBalance::compute(&session, wallet_balance, now);
+        let balance = SessionBalance::compute_with_exits(&session, wallet_balance, &exit_summary, now);
         let funding_address = self
             .store
             .get_session_wallet(&session.session_id)
@@ -618,27 +636,28 @@ impl SessionManager {
                     .and_then(|json| serde_json::from_str::<RecoverySweepAuthorization>(json).ok())
             });
 
-        let inflight_recovery = self
-            .store
-            .get_inflight_operation(&session.session_id)
-            .await?
-            .is_some_and(|op| op.op_kind == InflightOpKind::SessionRecovery);
-
-        let exit_maturing = wallet_balance.pending_exit_sats > 0 || inflight_recovery;
-        let recovery_status = if wallet_balance.pending_exit_sats > 0 {
+        // Derive exit_maturing strictly from real Bark unilateral-exit state (never from a
+        // parked or failed cooperative offboard).
+        let exit_maturing =
+            wallet_balance.pending_exit_sats > 0 || exit_summary.active_exits > 0;
+        let recovery_status = if exit_maturing {
             RecoveryStatus::Exiting
         } else if wallet_balance.pending_offboard_sats > 0 {
             RecoveryStatus::OffboardPending
-        } else if inflight_recovery {
-            RecoveryStatus::Exiting
         } else if latest_recovery.is_some() && wallet_balance.total_sats() == 0 {
             RecoveryStatus::Settled
-        } else if latest_recovery.is_some() {
-            RecoveryStatus::OffboardPending
         } else {
             RecoveryStatus::None
         };
         let sweep_txid = latest_recovery.map(|r| r.sweep_txid);
+        let cpfp_warning = if exit_summary.exits_needing_cpfp > 0 {
+            Some(format!(
+                "{} unilateral exit(s) awaiting CPFP anchor fee-bump; fund the shared on-chain CPFP wallet address",
+                exit_summary.exits_needing_cpfp
+            ))
+        } else {
+            None
+        };
 
         Ok(SessionDetails {
             session,
@@ -648,6 +667,8 @@ impl SessionManager {
             recovery_status,
             sweep_txid,
             exit_maturing,
+            exits_needing_cpfp: exit_summary.exits_needing_cpfp,
+            cpfp_warning,
             funding_address,
         })
     }
@@ -1155,10 +1176,20 @@ impl SessionManager {
             .await?;
         let _ = wallet.sync().await;
         let wallet_balance = wallet.balance().await?;
+        let exit_summary = wallet.exit_summary().await?;
         if wallet_balance.total_sats() == 0 {
             return Err(VtxorunError::InvalidRequest(format!(
                 "session {} wallet has zero balance to recover",
                 cmd.session_id
+            )));
+        }
+
+        // Prevent split-brain between a parked Bark cooperative offboard checkpoint and
+        // unilateral exits on the same vTXOs.
+        if cmd.mode == RecoveryMode::UnilateralExit && wallet_balance.pending_offboard_sats > 0 {
+            return Err(VtxorunError::InflightConflict(format!(
+                "cannot start unilateral exit for session {} while {} sats are locked in a pending Bark offboard checkpoint; sync or retry cooperative offboard",
+                cmd.session_id, wallet_balance.pending_offboard_sats
             )));
         }
 
@@ -1211,11 +1242,11 @@ impl SessionManager {
             recovery_pubkey: session.policy_lock.recovery_pubkey,
         };
 
-        let receipt = match cmd.mode {
+        let receipt_res = match cmd.mode {
             RecoveryMode::CooperativeOffboard => {
                 wallet
                     .offboard_all(&session.treasury_address, &recovery_auth)
-                    .await?
+                    .await
             }
             RecoveryMode::UnilateralExit => {
                 wallet
@@ -1224,35 +1255,68 @@ impl SessionManager {
                         cmd.fee_rate_sat_vb,
                         &recovery_auth,
                     )
-                    .await?
+                    .await
             }
             RecoveryMode::Auto => {
-                if wallet_balance.pending_exit_sats > 0 {
+                if wallet_balance.pending_exit_sats > 0 || exit_summary.active_exits > 0 {
                     wallet
                         .progress_unilateral_exit(
                             &session.treasury_address,
                             cmd.fee_rate_sat_vb,
                             &recovery_auth,
                         )
-                        .await?
+                        .await
+                } else if wallet_balance.pending_offboard_sats > 0 {
+                    // Re-drive the existing parked Bark offboard checkpoint; never launch
+                    // conflicting unilateral exits on locked offboard inputs.
+                    wallet
+                        .offboard_all(&session.treasury_address, &recovery_auth)
+                        .await
                 } else {
                     match wallet
                         .offboard_all(&session.treasury_address, &recovery_auth)
                         .await
                     {
-                        Ok(r) => r,
-                        Err(BackendError::Unavailable(_)) => {
-                            wallet
-                                .progress_unilateral_exit(
-                                    &session.treasury_address,
-                                    cmd.fee_rate_sat_vb,
-                                    &recovery_auth,
-                                )
-                                .await?
+                        Ok(r) => Ok(r),
+                        Err(BackendError::Unavailable(offboard_err)) => {
+                            // Only fall back to unilateral exit if Bark did NOT leave a pending
+                            // offboard checkpoint locking the vTXOs.
+                            let post_bal = wallet.balance().await.unwrap_or(wallet_balance);
+                            if post_bal.pending_offboard_sats > 0 {
+                                Err(BackendError::Unavailable(offboard_err))
+                            } else {
+                                wallet
+                                    .progress_unilateral_exit(
+                                        &session.treasury_address,
+                                        cmd.fee_rate_sat_vb,
+                                        &recovery_auth,
+                                    )
+                                    .await
+                            }
                         }
-                        Err(other) => return Err(VtxorunError::Backend(other)),
+                        Err(other) => Err(other),
                     }
                 }
+            }
+        };
+
+        let receipt = match receipt_res {
+            Ok(r) => r,
+            Err(backend_err) => {
+                // Clean up the inflight recovery row when nothing is actually pending in Bark
+                // so failed calls do not leave orphaned state or bogus exit_maturing=true.
+                let post_bal = wallet.balance().await.unwrap_or(wallet_balance);
+                let post_exits = wallet.exit_summary().await.unwrap_or_default();
+                if post_bal.pending_offboard_sats == 0
+                    && post_bal.pending_exit_sats == 0
+                    && post_exits.active_exits == 0
+                {
+                    let _ = self
+                        .store
+                        .abort_session_recovery(&cmd.session_id, &decision_id)
+                        .await;
+                }
+                return Err(VtxorunError::Backend(backend_err));
             }
         };
 
@@ -1276,6 +1340,8 @@ impl SessionManager {
             replayed: false,
             status: receipt.status,
             exit_maturing: receipt.exit_maturing,
+            exits_needing_cpfp: receipt.exits_needing_cpfp,
+            cpfp_warning: receipt.cpfp_warning,
         };
 
         if settled {

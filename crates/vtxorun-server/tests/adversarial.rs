@@ -1168,6 +1168,161 @@ async fn adversarial_12_cross_session_isolation_under_concurrent_refreshes_and_s
     assert_eq!(d2.session.spent_sats, 5_000);
 }
 
+#[tokio::test]
+async fn adversarial_13_parked_offboard_never_splits_into_unilateral_exit_and_clears_failed_recovery() {
+    let h = TestHarness::new().await;
+
+    // Part A (Defect #1): Parked Bark offboard checkpoint returns OFFBOARD_PENDING,
+    // never falls back to UNILATERAL_EXIT, and blocks explicit UNILATERAL_EXIT split-brain.
+    let s1 = h.create_funded_session(20_000, 15_000, 1_700_100_000).await;
+    h.manager.close_session(&s1.session_id).await.unwrap();
+    h.provider.set_park_next_offboard(&s1.session_id, true);
+
+    let parked = h
+        .manager
+        .recover_session(RecoverSessionCommand {
+            session_id: s1.session_id.clone(),
+            mode: RecoveryMode::Auto,
+            fee_rate_sat_vb: None,
+            idempotency_key: "rec-parked-1".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(parked.mode_used, RecoveryMode::CooperativeOffboard);
+    assert_eq!(parked.status, RecoveryStatus::OffboardPending);
+    assert!(!parked.exit_maturing);
+    assert_eq!(parked.exits_needing_cpfp, 0);
+    assert_eq!(parked.remaining_balance_sats, 15_000);
+
+    // Passive GET reflects OFFBOARD_PENDING with exit_maturing=false (no false unilateral exit).
+    let details_parked = h.manager.get_session(&s1.session_id).await.unwrap();
+    assert_eq!(details_parked.recovery_status, RecoveryStatus::OffboardPending);
+    assert!(!details_parked.exit_maturing);
+    assert_eq!(details_parked.balance.pending_sats, 15_000);
+
+    // Explicit UNILATERAL_EXIT while offboard checkpoint is parked must fail closed!
+    let split_attempt = h
+        .manager
+        .recover_session(RecoverSessionCommand {
+            session_id: s1.session_id.clone(),
+            mode: RecoveryMode::UnilateralExit,
+            fee_rate_sat_vb: Some(2),
+            idempotency_key: "rec-split-attempt".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(split_attempt, VtxorunError::InflightConflict(_)));
+
+    // Retrying AUTO with the same idempotency_key re-drives the parked offboard and settles cleanly.
+    let settled = h
+        .manager
+        .recover_session(RecoverSessionCommand {
+            session_id: s1.session_id.clone(),
+            mode: RecoveryMode::Auto,
+            fee_rate_sat_vb: None,
+            idempotency_key: "rec-parked-1".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(settled.mode_used, RecoveryMode::CooperativeOffboard);
+    assert_eq!(settled.status, RecoveryStatus::Settled);
+    assert!(!settled.exit_maturing);
+    assert_eq!(settled.swept_amount_sats, 15_000);
+    assert_eq!(settled.remaining_balance_sats, 0);
+    assert!(!h.provider.is_wallet_open(&s1.session_id));
+
+    // Part B (Defect #2): Hard COOPERATIVE_OFFBOARD failure before Bark parks anything must clear
+    // inflight_operations and NEVER report exit_maturing=true.
+    let s2 = h.create_funded_session(20_000, 10_000, 1_700_100_000).await;
+    h.manager.close_session(&s2.session_id).await.unwrap();
+    h.provider.set_fail_next_offboard(&s2.session_id, true);
+
+    let failed = h
+        .manager
+        .recover_session(RecoverSessionCommand {
+            session_id: s2.session_id.clone(),
+            mode: RecoveryMode::CooperativeOffboard,
+            fee_rate_sat_vb: None,
+            idempotency_key: "rec-hard-fail".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(failed, VtxorunError::Backend(_)));
+
+    assert!(
+        h.store
+            .get_inflight_operation(&s2.session_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "failed offboard with no pending Bark state must clear inflight_operations"
+    );
+    let details_after_fail = h.manager.get_session(&s2.session_id).await.unwrap();
+    assert_eq!(details_after_fail.recovery_status, RecoveryStatus::None);
+    assert!(!details_after_fail.exit_maturing);
+}
+
+#[tokio::test]
+async fn adversarial_14_unilateral_exit_cpfp_gap_surfaces_warning_and_exposes_cpfp_wallet() {
+    let h = TestHarness::new().await;
+    let app = router(h.manager.clone());
+
+    // /v1/wallet/address exposes the shared master on-chain CPFP anchor wallet.
+    let (w_status, w_val) = json_request(&app, "GET", "/v1/wallet/address", None).await;
+    assert_eq!(w_status, StatusCode::OK);
+    assert!(w_val["onchain_cpfp_address"]
+        .as_str()
+        .is_some_and(|a| a.starts_with("tb1p")));
+    assert_eq!(w_val["onchain_cpfp_balance_sats"].as_u64(), Some(100_000));
+
+    // Simulate unilateral exit stalled in awaiting-cpfp-broadcast.
+    let session = h.create_funded_session(20_000, 10_000, 1_700_100_000).await;
+    h.manager.close_session(&session.session_id).await.unwrap();
+    h.provider.set_cpfp_required_for_exit(&session.session_id, true);
+
+    let stalled = h
+        .manager
+        .recover_session(RecoverSessionCommand {
+            session_id: session.session_id.clone(),
+            mode: RecoveryMode::UnilateralExit,
+            fee_rate_sat_vb: Some(2),
+            idempotency_key: "rec-cpfp-1".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(stalled.status, RecoveryStatus::Exiting);
+    assert!(stalled.exit_maturing);
+    assert_eq!(stalled.exits_needing_cpfp, 1);
+    assert!(stalled.cpfp_warning.is_some());
+
+    // Even though Bark still counts pre-CPFP vTXOs in spendable_sats, SessionDetails surfaces
+    // exit_maturing=true, exits_needing_cpfp=1, cpfp_warning, and effective_spendable_sats=0.
+    let details = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(details.recovery_status, RecoveryStatus::Exiting);
+    assert!(details.exit_maturing);
+    assert_eq!(details.exits_needing_cpfp, 1);
+    assert!(details.cpfp_warning.is_some());
+    assert_eq!(details.balance.effective_spendable_sats, 0);
+
+    // Once on-chain CPFP wallet is funded, retry settles cleanly.
+    h.provider.set_cpfp_required_for_exit(&session.session_id, false);
+    let settled = h
+        .manager
+        .recover_session(RecoverSessionCommand {
+            session_id: session.session_id.clone(),
+            mode: RecoveryMode::UnilateralExit,
+            fee_rate_sat_vb: Some(2),
+            idempotency_key: "rec-cpfp-1".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(settled.status, RecoveryStatus::Settled);
+    assert!(!settled.exit_maturing);
+    assert_eq!(settled.exits_needing_cpfp, 0);
+    assert!(settled.cpfp_warning.is_none());
+    assert!(!h.provider.is_wallet_open(&session.session_id));
+}
+
 #[test]
 fn exit_floor_scales_linearly_with_feerate() {
     let policy = ExitFloorPolicy::default();

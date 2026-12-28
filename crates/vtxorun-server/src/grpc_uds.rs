@@ -229,6 +229,8 @@ fn session_details_message(details: SessionDetails) -> proto::SessionDetailsMess
         sweep_txid: details.sweep_txid,
         exit_maturing: details.exit_maturing,
         funding_address: details.funding_address.unwrap_or_default(),
+        exits_needing_cpfp: details.exits_needing_cpfp as u32,
+        cpfp_warning: details.cpfp_warning,
     }
 }
 
@@ -277,6 +279,8 @@ fn recovery_response(auth: RecoverySweepAuthorization) -> proto::RecoveryRespons
         replayed: auth.replayed,
         status: auth.status.as_str().to_string(),
         exit_maturing: auth.exit_maturing,
+        exits_needing_cpfp: auth.exits_needing_cpfp as u32,
+        cpfp_warning: auth.cpfp_warning,
     }
 }
 

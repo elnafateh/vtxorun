@@ -11,7 +11,7 @@ bark = ["dep:bark-wallet", "dep:ark-lib", "dep:tokio"]
 [dependencies]
 ark-lib = { version = "0.9.1", optional = true }
 async-trait.workspace = true
-bark-wallet = { version = "0.9.1", optional = true }
+bark-wallet = { version = "0.9.1", features = ["onchain-bdk"], optional = true }
 bitcoin.workspace = true
 secp256k1.workspace = true
 serde.workspace = true

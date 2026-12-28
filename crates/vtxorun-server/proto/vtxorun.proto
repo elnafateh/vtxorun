@@ -75,6 +75,8 @@ message SessionDetailsMessage {
   optional string sweep_txid = 6;
   bool exit_maturing = 7;
   string funding_address = 8;
+  uint32 exits_needing_cpfp = 9;
+  optional string cpfp_warning = 10;
 }
 
 message CreateSessionRequest {
@@ -164,4 +166,6 @@ message RecoveryResponse {
   bool replayed = 9;
   string status = 10;
   bool exit_maturing = 11;
+  uint32 exits_needing_cpfp = 12;
+  optional string cpfp_warning = 13;
 }
