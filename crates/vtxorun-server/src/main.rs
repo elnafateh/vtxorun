@@ -109,6 +109,7 @@ fn backend_config_from_env() -> Result<BackendConfig, Box<dyn std::error::Error>
             {
                 let network = parse_network(
                     &std::env::var("VTXORUN_BARK_NETWORK")
+                        .or_else(|_| std::env::var("VTXORUN_NETWORK"))
                         .unwrap_or_else(|_| "signet".to_string()),
                 )?;
                 let root_dir = std::path::PathBuf::from(
@@ -183,8 +184,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = router(manager);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
-    println!("vtxorun-server listening on http://127.0.0.1:8080");
+    let listen_addr = std::env::var("VTXORUN_LISTEN_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+    let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
+    println!("vtxorun-server listening on http://{listen_addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }
