@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::BackendError;
 use crate::types::{
-    Destination, OnchainCpfpInfo, PendingRoundSummary, RecoveryMode, RecoveryStatus, SessionId,
-    WalletBalance, WalletExitSummary, WalletVtxoSummary,
+    Destination, LightningPaymentStatus, OnchainCpfpInfo, PendingRoundSummary, RecoveryMode,
+    RecoveryStatus, SessionId, WalletBalance, WalletExitSummary, WalletVtxoSummary,
 };
 
 /// Current L1 chain tip observed by the Ark backend.
@@ -26,6 +26,17 @@ pub struct ArkoorSendReceipt {
     pub amount_sats: u64,
     pub change_sats: u64,
     pub input_count: usize,
+}
+
+/// Receipt returned after a session wallet executes or checks a Lightning BOLT11 payment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LightningPayReceipt {
+    pub status: LightningPaymentStatus,
+    pub payment_hash_hex: String,
+    pub preimage_hex: Option<String>,
+    pub invoice_amount_sats: u64,
+    pub fee_sats: u64,
+    pub movement_id: Option<String>,
 }
 
 /// Policy-signed recovery authorization passed into the session wallet recovery driver.
@@ -108,6 +119,25 @@ pub trait SessionWallet: Send + Sync {
         destination: &Destination,
         amount_sats: u64,
     ) -> Result<ArkoorSendReceipt, BackendError>;
+
+    /// Estimates the exact ASP/Lightning send fee for `amount_sats` given the session's spendable vTXOs.
+    async fn estimate_lightning_send_fee(&self, amount_sats: u64) -> Result<u64, BackendError>;
+
+    /// Pays a verified BOLT11 Lightning invoice directly from this session wallet's Ark vTXOs.
+    async fn pay_lightning_invoice(
+        &self,
+        bolt11: &str,
+        user_amount_sats: Option<u64>,
+        wait: bool,
+        retry_for_secs: Option<u64>,
+    ) -> Result<LightningPayReceipt, BackendError>;
+
+    /// Drives and checks the current settlement state of an in-flight or previously paid Lightning invoice.
+    async fn check_lightning_payment(
+        &self,
+        payment_hash_hex: &str,
+        wait: bool,
+    ) -> Result<Option<LightningPayReceipt>, BackendError>;
 
     /// Cooperatively offboards all eligible vTXOs in this session wallet to `treasury_address`.
     async fn offboard_all(

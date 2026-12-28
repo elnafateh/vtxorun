@@ -2,24 +2,28 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ark::lightning::{Bolt11Invoice, PaymentHash};
 use ark::Address as ArkAddress;
 use async_trait::async_trait;
+use bark::actions::lightning::pay::LightningSendState;
 use bark::actions::offboard::Progress as OffboardProgress;
 use bark::movement::MovementStatus;
 use bark::onchain::{OnchainWallet, OnchainWalletTrait};
 use bark::persist::sqlite::SqliteClient;
 use bark::vtxo::{VtxoLockHolder, VtxoStateKind};
-use bark::{AutoRefreshStrategy, Config, OpenWalletArgs, Wallet, WalletSeed};
+use bark::{
+    AutoRefreshStrategy, Config, LightningSendOptions, OpenWalletArgs, Wallet, WalletSeed,
+};
 use bitcoin::{Address as BitcoinAddress, Amount, FeeRate, Network};
 use secp256k1::schnorr::Signature as SchnorrSignature;
 use secp256k1::{Message, Secp256k1};
 use tokio::sync::{Mutex, OnceCell, RwLock};
 
 use crate::backend::{
-    ArkoorSendReceipt, ChainTip, RecoveryDrainReceipt, SessionRecoveryAuth, SessionWallet,
-    SessionWalletProvider, WalletMovementSummary,
+    ArkoorSendReceipt, ChainTip, LightningPayReceipt, RecoveryDrainReceipt, SessionRecoveryAuth,
+    SessionWallet, SessionWalletProvider, WalletMovementSummary,
 };
 use crate::error::BackendError;
 use crate::kdf::{
@@ -27,8 +31,9 @@ use crate::kdf::{
 };
 use crate::signer::compute_session_recovery_sweep_digest;
 use crate::types::{
-    bytes_to_hex, AutoRefreshMode, Destination, OnchainCpfpInfo, PendingRoundSummary, RecoveryMode,
-    RecoveryStatus, SessionId, WalletBalance, WalletExitSummary, WalletVtxoSummary,
+    bytes_to_hex, AutoRefreshMode, Destination, LightningPaymentStatus, OnchainCpfpInfo,
+    PendingRoundSummary, RecoveryMode, RecoveryStatus, SessionId, WalletBalance, WalletExitSummary,
+    WalletVtxoSummary,
 };
 
 /// Default maximum number of per-session Bark wallets kept open concurrently in memory.
@@ -331,6 +336,72 @@ fn map_bark_balance(bal: &bark::Balance) -> WalletBalance {
     }
 }
 
+impl BarkSessionWallet {
+    async fn build_lightning_receipt(
+        &self,
+        hash: PaymentHash,
+        state: LightningSendState,
+        fallback_amount_sats: Option<u64>,
+    ) -> Result<Option<LightningPayReceipt>, BackendError> {
+        let payment_hash_hex = bytes_to_hex(hash.as_ref());
+        match state {
+            LightningSendState::Paid(paid) => {
+                let matching_mv = self.wallet.history().await.ok().and_then(|history| {
+                    history
+                        .into_iter()
+                        .filter(|mv| mv.lightning_payment_hash() == Some(hash))
+                        .max_by_key(|mv| mv.id.0)
+                });
+                let movement_id = matching_mv
+                    .as_ref()
+                    .map(|mv| format!("bark:movement:{}", mv.id.0));
+                let fee_sats = matching_mv
+                    .as_ref()
+                    .map(|mv| mv.offchain_fee.to_sat())
+                    .unwrap_or(0);
+                let invoice_amount_sats = matching_mv
+                    .as_ref()
+                    .and_then(|mv| mv.sent_to.first().map(|d| d.amount.to_sat()))
+                    .or(fallback_amount_sats)
+                    .unwrap_or(0);
+                Ok(Some(LightningPayReceipt {
+                    status: LightningPaymentStatus::Paid,
+                    payment_hash_hex,
+                    preimage_hex: Some(bytes_to_hex(paid.preimage.as_ref())),
+                    invoice_amount_sats,
+                    fee_sats,
+                    movement_id,
+                }))
+            }
+            LightningSendState::InProgress(cp) => {
+                let movement_id = cp
+                    .movement_id
+                    .map(|id| format!("bark:movement:{}", id.0))
+                    .or_else(|| None);
+                let movement_id = match movement_id {
+                    Some(mid) => Some(mid),
+                    None => self.wallet.history().await.ok().and_then(|history| {
+                        history
+                            .into_iter()
+                            .filter(|mv| mv.lightning_payment_hash() == Some(hash))
+                            .max_by_key(|mv| mv.id.0)
+                            .map(|mv| format!("bark:movement:{}", mv.id.0))
+                    }),
+                };
+                Ok(Some(LightningPayReceipt {
+                    status: LightningPaymentStatus::Pending,
+                    payment_hash_hex,
+                    preimage_hex: None,
+                    invoice_amount_sats: cp.payment_amount.to_sat(),
+                    fee_sats: cp.fee.to_sat(),
+                    movement_id,
+                }))
+            }
+            LightningSendState::Unknown => Ok(None),
+        }
+    }
+}
+
 #[async_trait]
 impl SessionWallet for BarkSessionWallet {
     async fn funding_address(&self) -> Result<String, BackendError> {
@@ -542,6 +613,117 @@ impl SessionWallet for BarkSessionWallet {
             change_sats,
             input_count,
         })
+    }
+
+    async fn estimate_lightning_send_fee(&self, amount_sats: u64) -> Result<u64, BackendError> {
+        let est = self
+            .wallet
+            .estimate_lightning_send_fee(Amount::from_sat(amount_sats))
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!("bark estimate_lightning_send_fee failed: {e:#}"))
+            })?;
+        Ok(est.fee.to_sat())
+    }
+
+    async fn pay_lightning_invoice(
+        &self,
+        bolt11: &str,
+        user_amount_sats: Option<u64>,
+        wait: bool,
+        retry_for_secs: Option<u64>,
+    ) -> Result<LightningPayReceipt, BackendError> {
+        let invoice = Bolt11Invoice::from_str(bolt11.trim()).map_err(|e| {
+            BackendError::TxRejected(format!("invalid BOLT11 invoice for bark payment: {e}"))
+        })?;
+        let payment_hash = PaymentHash::from(&invoice);
+        let fallback_amount = invoice
+            .amount_milli_satoshis()
+            .map(|msat| msat.div_ceil(1_000))
+            .or(user_amount_sats);
+
+        let opts = LightningSendOptions::default()
+            .wait(wait)
+            .retry_for(retry_for_secs.map(Duration::from_secs));
+
+        let pay_res = self
+            .wallet
+            .pay_lightning_invoice_with(invoice, user_amount_sats.map(Amount::from_sat), opts)
+            .await;
+
+        // Always inspect Bark's persisted Lightning send state before deciding whether to return
+        // Ok(Paid), Ok(Pending), or Err so we never release budget reservations while an HTLC
+        // checkpoint is still live or already settled.
+        let state = self
+            .wallet
+            .lightning_send_state(payment_hash)
+            .await
+            .map_err(|e| {
+                BackendError::Internal(format!("bark lightning_send_state lookup failed: {e:#}"))
+            })?;
+        if let Some(receipt) = self
+            .build_lightning_receipt(payment_hash, state, fallback_amount)
+            .await?
+        {
+            return Ok(receipt);
+        }
+
+        match pay_res {
+            Ok(_) => Err(BackendError::TxRejected(
+                "bark lightning payment did not settle and HTLCs were revoked".to_string(),
+            )),
+            Err(err) => Err(BackendError::TxRejected(format!(
+                "bark lightning payment failed: {err:#}"
+            ))),
+        }
+    }
+
+    async fn check_lightning_payment(
+        &self,
+        payment_hash_hex: &str,
+        wait: bool,
+    ) -> Result<Option<LightningPayReceipt>, BackendError> {
+        let hash = PaymentHash::from_str(payment_hash_hex.trim()).map_err(|e| {
+            BackendError::TxRejected(format!(
+                "invalid lightning payment_hash_hex '{payment_hash_hex}': {e}"
+            ))
+        })?;
+
+        // Fast path: already recorded as paid with no remaining checkpoint to finish.
+        let current = self
+            .wallet
+            .lightning_send_state(hash)
+            .await
+            .map_err(|e| {
+                BackendError::Internal(format!("bark lightning_send_state lookup failed: {e:#}"))
+            })?;
+        if matches!(current, LightningSendState::Paid(_))
+            && self
+                .wallet
+                .lightning_send_checkpoint(hash)
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            return self.build_lightning_receipt(hash, current, None).await;
+        }
+
+        match self.wallet.check_lightning_payment(hash, wait).await {
+            Ok(state) => self.build_lightning_receipt(hash, state, None).await,
+            Err(err) => {
+                // Re-inspect persisted state in case a network timeout occurred while HTLCs remain
+                // in progress or already settled.
+                if let Ok(state) = self.wallet.lightning_send_state(hash).await {
+                    if let Some(receipt) = self.build_lightning_receipt(hash, state, None).await? {
+                        return Ok(Some(receipt));
+                    }
+                }
+                Err(BackendError::Unavailable(format!(
+                    "bark check_lightning_payment failed: {err:#}"
+                )))
+            }
+        }
     }
 
     async fn offboard_all(

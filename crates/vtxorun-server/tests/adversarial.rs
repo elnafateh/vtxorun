@@ -1,22 +1,27 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use bitcoin::hashes::{sha256, Hash};
+use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
 use secp256k1::{Keypair, Message, PublicKey, Secp256k1, SecretKey};
 use serde_json::json;
 use tower::ServiceExt;
 use vtxorun_core::{
+    compute_lightning_pay_intent_digest, compute_lightning_pay_intent_digest_hex,
     compute_recovery_intent_digest, compute_spend_intent_digest, derive_treasury,
     CosignRoundTreeRequest, Destination, ExitFloorPolicy, ForfeitTxSpec, InProcessPolicySigner,
-    MockWalletProvider, PolicyError, PolicyLock, PolicySigner, RecoveryMode, RecoveryStatus,
-    ReplacementRoundProof, RoundId, RoundTreeLeaf, Session, SessionId, SessionStatus,
-    SessionWalletProvider, SignForfeitTxRequest, VtxoId, VtxoRecord, VtxoStatus, VtxorunError,
+    L402Scheme, LightningPaymentStatus, MockLightningOutcome, MockWalletProvider, PolicyError,
+    PolicyLock, PolicySigner, RecoveryMode, RecoveryStatus, ReplacementRoundProof, RoundId,
+    RoundTreeLeaf, Session, SessionId, SessionStatus, SessionWalletProvider, SignForfeitTxRequest,
+    VtxoId, VtxoRecord, VtxoStatus, VtxorunError,
 };
 use vtxorun_server::{
-    router, AuthorizeSpendCommand, Clock, CreateSessionCommand, RecoverSessionCommand,
-    RecoverySweepAuthorization, SessionDetails, SessionFundingAddressResponse, SessionManager,
-    SpendAuthorization,
+    router, AuthorizeSpendCommand, Clock, CreateSessionCommand, LightningPaymentAuthorization,
+    PayLightningCommand, RecoverSessionCommand, RecoverySweepAuthorization, SessionDetails,
+    SessionFundingAddressResponse, SessionManager, SpendAuthorization,
 };
 use vtxorun_store::{SessionStore, SqliteStore};
 
@@ -1329,4 +1334,704 @@ fn exit_floor_scales_linearly_with_feerate() {
     assert_eq!(policy.minimum_exit_floor_sats(1), 546);
     assert_eq!(policy.minimum_exit_floor_sats(2), 750);
     assert_eq!(policy.minimum_exit_floor_sats(10), 3_750);
+}
+
+fn build_bolt11_invoice(
+    currency: Currency,
+    amount_sats: Option<u64>,
+    timestamp_secs: u64,
+    expiry_secs: u64,
+    payee_sk_byte: u8,
+    preimage_byte: u8,
+) -> (String, PublicKey, String, String) {
+    let secp = Secp256k1::new();
+    let sk = SecretKey::from_slice(&[payee_sk_byte; 32]).unwrap();
+    let pk = PublicKey::from_secret_key(&secp, &sk);
+    let preimage = [preimage_byte; 32];
+    let payment_hash = sha256::Hash::hash(&preimage);
+    let payment_secret = PaymentSecret([0x55u8; 32]);
+
+    let mut builder = InvoiceBuilder::new(currency)
+        .description("vtxorun L402 adversarial test".to_string())
+        .payment_hash(payment_hash)
+        .payment_secret(payment_secret)
+        .min_final_cltv_expiry_delta(144)
+        .duration_since_epoch(Duration::from_secs(timestamp_secs))
+        .expiry_time(Duration::from_secs(expiry_secs));
+    if let Some(sats) = amount_sats {
+        builder = builder.amount_milli_satoshis(sats * 1_000);
+    }
+    let invoice = builder
+        .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &sk))
+        .unwrap();
+    (
+        invoice.to_string(),
+        pk,
+        hex_bytes(payment_hash.as_ref()),
+        hex_bytes(&preimage),
+    )
+}
+
+#[tokio::test]
+async fn adversarial_15_l402_and_lsat_payment_flow_replay_conflict_and_expired_replay() {
+    let h = TestHarness::new().await;
+    let app = router(h.manager.clone());
+
+    let (inv1, payee_pk, hash1, preimage1) =
+        build_bolt11_invoice(Currency::Signet, Some(250), 1_700_000_000, 600, 0x31, 0xa1);
+    let ln_allow = Destination(format!("ln:node:{payee_pk}"));
+
+    let session = h
+        .manager
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock: h.policy_lock(144),
+                treasury_destination: Destination(String::new()),
+                cap_sats: 5_000,
+                allowlisted_destinations: vec![ln_allow],
+                expires_at: 1_700_100_000,
+            },
+            None,
+            None,
+            Some(h.agent_recovery_pk),
+            Some(h.recovery_pk),
+            Some(144),
+        )
+        .await
+        .unwrap();
+    h.provider
+        .fund_spendable(&session.session_id, 5_000, 900_000);
+    h.provider
+        .set_lightning_fee_sats(&session.session_id, 4);
+    h.manager.sync_session(&session.session_id).await.unwrap();
+
+    let macaroon1 = "AgELbWFjYXJvb24tMDAx";
+    let www_auth = format!(r#"L402 macaroon="{macaroon1}", invoice="{inv1}""#);
+
+    // 1. Missing required max_fee_sats is rejected (422 Unprocessable Entity — no hidden default).
+    let (missing_fee_status, _) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "l402-1",
+            "www_authenticate": www_auth,
+            "agent_signature_hex": "00"
+        })),
+    )
+    .await;
+    assert_eq!(missing_fee_status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Recovery key signature cannot authorize Lightning payments (400 Bad Request).
+    let digest1 = compute_lightning_pay_intent_digest(
+        &session.session_id,
+        &hash1,
+        250,
+        50,
+        Some(macaroon1),
+        "l402-1",
+    );
+    let bad_role_sig = h.sign_digest(&h.agent_recovery_sk, digest1);
+    let (bad_role_status, _) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "l402-1",
+            "www_authenticate": www_auth,
+            "max_fee_sats": 50,
+            "agent_signature_hex": bad_role_sig
+        })),
+    )
+    .await;
+    assert_eq!(bad_role_status, StatusCode::BAD_REQUEST);
+
+    // 3. Valid agent-signed L402 payment succeeds, returns preimage & Authorization header,
+    //    and refunds unused fee headroom (50 reserved - 4 actual = 46 sats refunded).
+    let valid_sig1 = h.sign_digest(&h.agent_sk, digest1);
+    let (pay_status, pay_val) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "l402-1",
+            "www_authenticate": www_auth,
+            "max_fee_sats": 50,
+            "agent_signature_hex": valid_sig1
+        })),
+    )
+    .await;
+    assert_eq!(pay_status, StatusCode::OK, "unexpected response: {pay_val}");
+    let auth1: LightningPaymentAuthorization = serde_json::from_value(pay_val).unwrap();
+    assert_eq!(auth1.status, LightningPaymentStatus::Paid);
+    assert!(!auth1.replayed);
+    assert_eq!(auth1.payment_hash_hex, hash1);
+    assert_eq!(auth1.payee_pubkey_hex, payee_pk.to_string());
+    assert_eq!(auth1.invoice_amount_sats, 250);
+    assert_eq!(auth1.fee_sats, 4);
+    assert_eq!(auth1.total_spent_sats, 254);
+    assert_eq!(auth1.l402_scheme, Some(L402Scheme::L402));
+    assert_eq!(auth1.macaroon.as_deref(), Some(macaroon1));
+    let returned_preimage = auth1.preimage_hex.as_deref().expect("preimage must be set");
+    assert_eq!(returned_preimage.len(), 64);
+    assert_ne!(returned_preimage, preimage1); // mock derives deterministic preimage from hash
+    assert_eq!(
+        auth1.authorization_header.as_deref(),
+        Some(format!("L402 {macaroon1}:{returned_preimage}").as_str())
+    );
+
+    let after1 = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after1.session.spent_sats, 254);
+    assert_eq!(after1.session.reserved_sats, 0);
+    assert_eq!(after1.balance.remaining_cap_sats, 5_000 - 254);
+    assert_eq!(after1.balance.spendable_sats, 5_000 - 254);
+
+    // 4. Advance clock PAST the BOLT11 invoice expiry and replay with the same idempotency_key:
+    //    must still return the cached preimage & L402 Authorization header without double-paying!
+    h.clock.advance(1_000);
+    let (replay_status, replay_val) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "l402-1",
+            "www_authenticate": www_auth,
+            "max_fee_sats": 50,
+            "agent_signature_hex": valid_sig1
+        })),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::OK);
+    let replay: LightningPaymentAuthorization = serde_json::from_value(replay_val).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.decision_id, auth1.decision_id);
+    assert_eq!(replay.preimage_hex, auth1.preimage_hex);
+    assert_eq!(replay.authorization_header, auth1.authorization_header);
+
+    // 5. Conflicting max_fee_sats with same idempotency_key returns 409 Conflict.
+    let conflict_digest = compute_lightning_pay_intent_digest(
+        &session.session_id,
+        &hash1,
+        250,
+        60,
+        Some(macaroon1),
+        "l402-1",
+    );
+    let conflict_sig = h.sign_digest(&h.agent_sk, conflict_digest);
+    let (conflict_status, _) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "l402-1",
+            "www_authenticate": www_auth,
+            "max_fee_sats": 60,
+            "agent_signature_hex": conflict_sig
+        })),
+    )
+    .await;
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+
+    // 6. Legacy LSAT challenge header returns `LSAT <macaroon>:<preimage>`.
+    let (inv2, _, hash2, _) =
+        build_bolt11_invoice(Currency::Signet, Some(100), 1_700_001_000, 600, 0x31, 0xa2);
+    let macaroon2 = "YWJjZGVmMTIz";
+    let lsat_header = format!(r#"LSAT invoice="{inv2}", macaroon="{macaroon2}""#);
+    let digest2 = compute_lightning_pay_intent_digest(
+        &session.session_id,
+        &hash2,
+        100,
+        20,
+        Some(macaroon2),
+        "lsat-2",
+    );
+    let sig2 = h.sign_digest(&h.agent_sk, digest2);
+    let (lsat_status, lsat_val) = json_request(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{}/pay-lightning", session.session_id),
+        Some(json!({
+            "idempotency_key": "lsat-2",
+            "www_authenticate": lsat_header,
+            "max_fee_sats": 20,
+            "agent_signature_hex": sig2
+        })),
+    )
+    .await;
+    assert_eq!(lsat_status, StatusCode::OK);
+    let auth2: LightningPaymentAuthorization = serde_json::from_value(lsat_val).unwrap();
+    assert_eq!(auth2.l402_scheme, Some(L402Scheme::Lsat));
+    assert!(auth2
+        .authorization_header
+        .as_deref()
+        .unwrap()
+        .starts_with(&format!("LSAT {macaroon2}:")));
+}
+
+#[tokio::test]
+async fn adversarial_16_lightning_allowlist_protocol_isolation_micropayment_and_fee_caps() {
+    let h = TestHarness::new().await;
+
+    let (inv_allowed, pk1, _, _) =
+        build_bolt11_invoice(Currency::Signet, Some(10), 1_700_000_000, 600, 0x41, 0xb1);
+    let (inv_other_node, _, _, _) =
+        build_bolt11_invoice(Currency::Signet, Some(10), 1_700_000_000, 600, 0x42, 0xb2);
+    let (inv_mainnet, _, _, _) =
+        build_bolt11_invoice(Currency::Bitcoin, Some(10), 1_700_000_000, 600, 0x41, 0xb3);
+    let (inv_expired, _, _, _) =
+        build_bolt11_invoice(Currency::Signet, Some(10), 1_699_990_000, 60, 0x41, 0xb4);
+
+    // Session A: allows ONLY ln:node:<pk1>.
+    let s_ln = h
+        .manager
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock: h.policy_lock(144),
+                treasury_destination: Destination(String::new()),
+                cap_sats: 10_000,
+                allowlisted_destinations: vec![Destination(format!("ln:node:{pk1}"))],
+                expires_at: 1_700_100_000,
+            },
+            None,
+            None,
+            Some(h.agent_recovery_pk),
+            Some(h.recovery_pk),
+            Some(144),
+        )
+        .await
+        .unwrap();
+    h.provider.fund_spendable(&s_ln.session_id, 10_000, 900_000);
+    h.provider.set_lightning_fee_sats(&s_ln.session_id, 5);
+    h.manager.sync_session(&s_ln.session_id).await.unwrap();
+
+    // Cross-protocol isolation: ln:node:<pk1> cannot authorize Arkoor spends.
+    let ark_on_ln = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: s_ln.session_id.clone(),
+            idempotency_key: "cross-ark".to_string(),
+            destination: Destination(format!("ln:node:{pk1}")),
+            amount_sats: 1_000,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        ark_on_ln,
+        VtxorunError::Policy(PolicyError::DestinationNotAllowlisted(_))
+    ));
+
+    // Wrong Lightning payee rejected.
+    let wrong_node = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: s_ln.session_id.clone(),
+            idempotency_key: "wrong-node".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv_other_node.clone()),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 10,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        wrong_node,
+        VtxorunError::Policy(PolicyError::LightningPayeeNotAllowlisted(_))
+    ));
+
+    // Wrong network (mainnet invoice on signet server) rejected.
+    let wrong_net = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: s_ln.session_id.clone(),
+            idempotency_key: "wrong-net".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv_mainnet),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 10,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        wrong_net,
+        VtxorunError::Policy(PolicyError::InvoiceNetworkMismatch { .. })
+    ));
+
+    // Expired fresh invoice rejected.
+    let expired = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: s_ln.session_id.clone(),
+            idempotency_key: "expired-inv".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv_expired),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 10,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        expired,
+        VtxorunError::Policy(PolicyError::InvoiceExpired { .. })
+    ));
+
+    // Explicit max_fee_sats below estimated fee (5 sats) rejected without mutating budget.
+    let fee_err = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: s_ln.session_id.clone(),
+            idempotency_key: "low-fee".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv_allowed.clone()),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 2,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        fee_err,
+        VtxorunError::Policy(PolicyError::FeeExceedsLimit {
+            fee_sats: 5,
+            max_fee_sats: 2
+        })
+    ));
+    let untouched = h.manager.get_session(&s_ln.session_id).await.unwrap();
+    assert_eq!(untouched.session.spent_sats, 0);
+    assert_eq!(untouched.session.reserved_sats, 0);
+
+    // Tiny 10-sat L402 micropayment succeeds even though ExitFloorPolicy is 750 sats!
+    let micro = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: s_ln.session_id.clone(),
+            idempotency_key: "micro-10".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv_allowed),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 10,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(micro.status, LightningPaymentStatus::Paid);
+    assert_eq!(micro.invoice_amount_sats, 10);
+    assert_eq!(micro.fee_sats, 5);
+    assert_eq!(micro.total_spent_sats, 15);
+
+    // Session B: Ark-only allowlist cannot authorize Lightning payments.
+    let s_ark = h.create_funded_session(10_000, 10_000, 1_700_100_000).await;
+    let ln_on_ark = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: s_ark.session_id.clone(),
+            idempotency_key: "ln-on-ark".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv_other_node.clone()),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 10,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        ln_on_ark,
+        VtxorunError::Policy(PolicyError::LightningPayeeNotAllowlisted(_))
+    ));
+
+    // Session C: explicit `ln:any` wildcard allows any Lightning node, but still blocks Arkoor.
+    let s_any = h
+        .manager
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock: h.policy_lock(144),
+                treasury_destination: Destination(String::new()),
+                cap_sats: 10_000,
+                allowlisted_destinations: vec![Destination("ln:any".to_string())],
+                expires_at: 1_700_100_000,
+            },
+            None,
+            None,
+            Some(h.agent_recovery_pk),
+            Some(h.recovery_pk),
+            Some(144),
+        )
+        .await
+        .unwrap();
+    h.provider
+        .fund_spendable(&s_any.session_id, 10_000, 900_000);
+    h.manager.sync_session(&s_any.session_id).await.unwrap();
+
+    let ark_on_any = h
+        .manager
+        .authorize_spend(AuthorizeSpendCommand {
+            session_id: s_any.session_id.clone(),
+            idempotency_key: "ark-on-ln-any".to_string(),
+            destination: h.payee.clone(),
+            amount_sats: 1_000,
+            allow_dust_change: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        ark_on_any,
+        VtxorunError::Policy(PolicyError::DestinationNotAllowlisted(_))
+    ));
+
+    let any_paid = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: s_any.session_id.clone(),
+            idempotency_key: "any-node-ok".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv_other_node),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 10,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(any_paid.status, LightningPaymentStatus::Paid);
+}
+
+#[tokio::test]
+async fn adversarial_17_lightning_pending_htlc_retry_revocation_and_crash_reconciliation() {
+    let h = TestHarness::new().await;
+
+    let session = h
+        .manager
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock: h.policy_lock(144),
+                treasury_destination: Destination(String::new()),
+                cap_sats: 10_000,
+                allowlisted_destinations: vec![Destination("ln:any".to_string())],
+                expires_at: 1_700_100_000,
+            },
+            None,
+            None,
+            Some(h.agent_recovery_pk),
+            Some(h.recovery_pk),
+            Some(144),
+        )
+        .await
+        .unwrap();
+    h.provider
+        .fund_spendable(&session.session_id, 10_000, 900_000);
+    h.provider.set_lightning_fee_sats(&session.session_id, 6);
+    h.manager.sync_session(&session.session_id).await.unwrap();
+
+    // Part A: Pending HTLC locks reserved_sats, blocks overlapping spends, and settles on retry.
+    let (inv1, _, hash1, _) =
+        build_bolt11_invoice(Currency::Signet, Some(300), 1_700_000_000, 600, 0x51, 0xc1);
+    let mac1 = "bWFjLXBlbmRpbmc=";
+    h.provider
+        .set_next_lightning_outcome(&session.session_id, MockLightningOutcome::Pending);
+
+    let pending = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "pend-1".to_string(),
+            www_authenticate: Some(format!(r#"L402 macaroon="{mac1}", invoice="{inv1}""#)),
+            invoice: None,
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 40,
+            wait: false,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending.status, LightningPaymentStatus::Pending);
+    assert!(pending.preimage_hex.is_none());
+    assert!(pending.authorization_header.is_none());
+
+    let mid = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(mid.session.reserved_sats, 340); // 300 + 40 max_fee
+    assert_eq!(mid.session.spent_sats, 0);
+
+    // Overlapping different-key Lightning payment fails with InflightConflict.
+    let (inv_other, _, _, _) =
+        build_bolt11_invoice(Currency::Signet, Some(50), 1_700_000_000, 600, 0x51, 0xc2);
+    let overlap = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "pend-overlap".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv_other),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 10,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(overlap, VtxorunError::InflightConflict(_)));
+
+    // Settle pending HTLC in Bark and retry with same idempotency_key -> settles & refunds fee headroom.
+    let preimage_hex = "ab".repeat(32);
+    h.provider
+        .settle_pending_lightning(&session.session_id, &hash1, preimage_hex.clone());
+    let settled = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "pend-1".to_string(),
+            www_authenticate: Some(format!(r#"L402 macaroon="{mac1}", invoice="{inv1}""#)),
+            invoice: None,
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 40,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(settled.status, LightningPaymentStatus::Paid);
+    assert_eq!(settled.preimage_hex.as_deref(), Some(preimage_hex.as_str()));
+    assert_eq!(
+        settled.authorization_header.as_deref(),
+        Some(format!("L402 {mac1}:{preimage_hex}").as_str())
+    );
+    let after_a = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after_a.session.spent_sats, 306); // 300 + 6 actual fee
+    assert_eq!(after_a.session.reserved_sats, 0);
+
+    // Part B: Pending HTLC that fails and revokes releases reserved_sats without poisoning key.
+    let (inv2, _, hash2, _) =
+        build_bolt11_invoice(Currency::Signet, Some(200), 1_700_000_000, 600, 0x51, 0xc3);
+    h.provider
+        .set_next_lightning_outcome(&session.session_id, MockLightningOutcome::Pending);
+    let p2 = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "revoke-1".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv2.clone()),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 30,
+            wait: false,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(p2.status, LightningPaymentStatus::Pending);
+
+    h.provider
+        .fail_and_revoke_pending_lightning(&session.session_id, &hash2);
+    h.manager.sync_session(&session.session_id).await.unwrap();
+    let after_revoke = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after_revoke.session.reserved_sats, 0);
+    assert_eq!(after_revoke.session.spent_sats, 306);
+
+    // Same idempotency_key can now succeed cleanly (was not poisoned!).
+    let retry_ok = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "revoke-1".to_string(),
+            www_authenticate: None,
+            invoice: Some(inv2),
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 30,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(retry_ok.status, LightningPaymentStatus::Paid);
+    assert_eq!(retry_ok.total_spent_sats, 206);
+
+    // Part C: Crash recovery — inflight row left in SQLite while Bark already settled the payment.
+    let (inv3, pk3, hash3, _) =
+        build_bolt11_invoice(Currency::Signet, Some(150), 1_700_000_000, 600, 0x52, 0xc4);
+    let mac3 = "Y3Jhc2gtbWFj";
+    let crash_hash = compute_lightning_pay_intent_digest_hex(
+        &session.session_id,
+        &hash3,
+        150,
+        25,
+        Some(mac3),
+        "crash-ln-1",
+    );
+    h.store
+        .reserve_lightning_pay_or_replay(
+            &session.session_id,
+            "crash-ln-1",
+            &crash_hash,
+            &Destination(format!("ln:node:{pk3}")),
+            175,
+            150,
+            &hash3,
+            Some(L402Scheme::L402),
+            Some(mac3),
+            None,
+            1_700_000_010,
+        )
+        .await
+        .unwrap();
+    let crash_preimage = "cd".repeat(32);
+    h.provider.inject_paid_lightning(
+        &session.session_id,
+        &hash3,
+        crash_preimage.clone(),
+        150,
+        4,
+    );
+
+    // Daemon startup reconciliation commits actual spend (154), refunds 21 sats, and caches token!
+    h.manager.reconcile_on_startup().await.unwrap();
+    let after_crash = h.manager.get_session(&session.session_id).await.unwrap();
+    assert_eq!(after_crash.session.reserved_sats, 0);
+    assert_eq!(after_crash.session.spent_sats, 306 + 206 + 154);
+
+    // Agent retry returns the recovered preimage & L402 Authorization header with replayed=true!
+    let recovered = h
+        .manager
+        .pay_lightning(PayLightningCommand {
+            session_id: session.session_id.clone(),
+            idempotency_key: "crash-ln-1".to_string(),
+            www_authenticate: Some(format!(r#"L402 macaroon="{mac3}", invoice="{inv3}""#)),
+            invoice: None,
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: 25,
+            wait: true,
+            retry_for_secs: None,
+        })
+        .await
+        .unwrap();
+    assert!(recovered.replayed);
+    assert_eq!(recovered.status, LightningPaymentStatus::Paid);
+    assert_eq!(
+        recovered.preimage_hex.as_deref(),
+        Some(crash_preimage.as_str())
+    );
+    assert_eq!(
+        recovered.authorization_header.as_deref(),
+        Some(format!("L402 {mac3}:{crash_preimage}").as_str())
+    );
 }

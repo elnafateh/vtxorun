@@ -7,14 +7,15 @@ use std::sync::Arc;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use vtxorun_core::{
-    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, PendingRoundSummary,
-    PolicyError, PolicyLock, RecoveryMode, Session, SessionBalance, SessionId, VtxorunError,
-    WalletVtxoSummary,
+    compute_lightning_pay_intent_digest, compute_recovery_intent_digest,
+    compute_spend_intent_digest, Destination, PendingRoundSummary, PolicyError, PolicyLock,
+    RecoveryMode, Session, SessionBalance, SessionId, VtxorunError, WalletVtxoSummary,
 };
 
 use crate::manager::{
-    AuthorizeSpendCommand, CreateSessionCommand, PolicyCoSignArtifact, RecoverSessionCommand,
-    RecoverySweepAuthorization, SessionDetails, SessionManager, SpendAuthorization,
+    AuthorizeSpendCommand, CreateSessionCommand, LightningPaymentAuthorization,
+    PayLightningCommand, PolicyCoSignArtifact, RecoverSessionCommand, RecoverySweepAuthorization,
+    SessionDetails, SessionManager, SpendAuthorization,
 };
 use crate::{
     parse_compressed_pubkey_hex, verify_agent_spend_signature, verify_recovery_intent_signature,
@@ -266,6 +267,28 @@ fn spend_response(auth: SpendAuthorization) -> proto::SpendResponse {
     }
 }
 
+fn pay_lightning_response(auth: LightningPaymentAuthorization) -> proto::PayLightningResponse {
+    proto::PayLightningResponse {
+        decision_id: auth.decision_id.0,
+        session_id: auth.session_id.0,
+        idempotency_key: auth.idempotency_key,
+        status: auth.status.as_str().to_string(),
+        payment_hash_hex: auth.payment_hash_hex,
+        payee_pubkey_hex: auth.payee_pubkey_hex,
+        preimage_hex: auth.preimage_hex,
+        invoice_amount_sats: auth.invoice_amount_sats,
+        fee_sats: auth.fee_sats,
+        total_spent_sats: auth.total_spent_sats,
+        movement_id: auth.movement_id,
+        l402_scheme: auth.l402_scheme.map(|s| s.as_str().to_string()),
+        macaroon: auth.macaroon,
+        authorization_header: auth.authorization_header,
+        replayed: auth.replayed,
+        payment_intent_digest_hex: auth.payment_intent_digest_hex,
+        policy_cosign: Some(co_sign_message(auth.policy_cosign)),
+    }
+}
+
 fn recovery_response(auth: RecoverySweepAuthorization) -> proto::RecoveryResponse {
     proto::RecoveryResponse {
         decision_id: auth.decision_id.0,
@@ -445,6 +468,77 @@ impl ControlPlane for ControlPlaneService {
             .await
             .map_err(vtxorun_status)?;
         Ok(Response::new(spend_response(auth)))
+    }
+
+    async fn pay_lightning(
+        &self,
+        request: Request<proto::PayLightningRequest>,
+    ) -> Result<Response<proto::PayLightningResponse>, Status> {
+        let req = request.into_inner();
+        let max_fee_sats = req.max_fee_sats.ok_or_else(|| {
+            Status::invalid_argument("max_fee_sats is explicitly required for PayLightning")
+        })?;
+        let session_id = SessionId(req.session_id);
+        let session = self
+            .manager
+            .get_session(&session_id)
+            .await
+            .map_err(vtxorun_status)?
+            .session;
+        let resolved = self
+            .manager
+            .resolve_lightning_input(
+                req.www_authenticate.as_deref(),
+                req.invoice.as_deref(),
+                req.macaroon.as_deref(),
+                req.amount_sats,
+            )
+            .map_err(vtxorun_status)?;
+        let digest = compute_lightning_pay_intent_digest(
+            &session_id,
+            &resolved.parsed.payment_hash_hex,
+            resolved.parsed.amount_sats,
+            max_fee_sats,
+            resolved.l402_macaroon.as_deref(),
+            &req.idempotency_key,
+        );
+        if let Err(err) = verify_agent_spend_signature(
+            &session.policy_lock.agent_pubkey,
+            digest,
+            &req.agent_signature_hex,
+        ) {
+            if session.policy_lock.agent_pubkey != session.agent_recovery_pubkey
+                && verify_secp256k1_signature(
+                    &session.agent_recovery_pubkey,
+                    digest,
+                    &req.agent_signature_hex,
+                    "agent_recovery_signature_hex",
+                )
+                .is_ok()
+            {
+                return Err(Status::invalid_argument(
+                    "recovery key signature cannot authorize lightning payments; agent key signature required",
+                ));
+            }
+            return Err(vtxorun_status(err));
+        }
+
+        let auth = self
+            .manager
+            .pay_lightning(PayLightningCommand {
+                session_id,
+                idempotency_key: req.idempotency_key,
+                www_authenticate: req.www_authenticate,
+                invoice: req.invoice,
+                macaroon: req.macaroon,
+                amount_sats: req.amount_sats,
+                max_fee_sats,
+                wait: req.wait.unwrap_or(true),
+                retry_for_secs: req.retry_for_secs,
+            })
+            .await
+            .map_err(vtxorun_status)?;
+        Ok(Response::new(pay_lightning_response(auth)))
     }
 
     async fn recover(

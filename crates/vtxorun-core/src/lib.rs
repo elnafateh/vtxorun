@@ -4,14 +4,15 @@ pub mod bark_backend;
 pub mod error;
 pub mod in_process_signer;
 pub mod kdf;
+pub mod l402;
 pub mod mock_backend;
 pub mod signer;
 pub mod treasury;
 pub mod types;
 
 pub use backend::{
-    ArkoorSendReceipt, ChainTip, RecoveryDrainReceipt, SessionRecoveryAuth, SessionWallet,
-    SessionWalletProvider, WalletMovementSummary,
+    ArkoorSendReceipt, ChainTip, LightningPayReceipt, RecoveryDrainReceipt, SessionRecoveryAuth,
+    SessionWallet, SessionWalletProvider, WalletMovementSummary,
 };
 #[cfg(feature = "bark")]
 pub use bark::{
@@ -28,13 +29,20 @@ pub use kdf::{
     derive_onchain_cpfp_seed, derive_session_bark_seed, hkdf_sha256_expand, hkdf_sha256_extract,
     hmac_sha256, validate_session_id_for_path,
 };
-pub use mock_backend::MockWalletProvider;
+pub use l402::{
+    build_l402_authorization_header, parse_and_verify_bolt11,
+    parse_and_verify_bolt11_ignoring_expiry, parse_www_authenticate, validate_macaroon,
+    L402Challenge, L402Scheme, ParsedBolt11Invoice,
+};
+pub use mock_backend::{MockLightningOutcome, MockWalletProvider};
 pub use signer::{
+    compute_lightning_pay_intent_digest, compute_lightning_pay_intent_digest_hex,
     compute_recovery_intent_digest, compute_recovery_intent_digest_hex,
     compute_session_recovery_sweep_digest, compute_spend_intent_digest,
     compute_spend_intent_digest_hex, ArkoorSpendSignature, CosignRoundTreeRequest,
-    ForfeitSignature, ForfeitTxSpec, PolicySigner, ReplacementRoundProof, RoundTreeCosignature,
-    RoundTreeLeaf, SessionRecoverySignature, SignArkoorSpendRequest, SignForfeitTxRequest,
+    ForfeitSignature, ForfeitTxSpec, LightningPaymentSignature, PolicySigner,
+    ReplacementRoundProof, RoundTreeCosignature, RoundTreeLeaf, SessionRecoverySignature,
+    SignArkoorSpendRequest, SignForfeitTxRequest, SignLightningPaymentRequest,
     SignSessionRecoveryRequest,
 };
 pub use treasury::{
@@ -43,8 +51,8 @@ pub use treasury::{
 };
 pub use types::{
     AutoRefreshMode, DecisionId, DecisionOutcome, Destination, DustChangeWarning, ExitFloorPolicy,
-    InflightOpKind, InflightOperation, OnchainCpfpInfo, PendingRoundSummary, PolicyAction,
-    PolicyDecision, PolicyLock, RecoveryMode, RecoveryStatus, RoundId, Session, SessionBalance,
-    SessionId, SessionStatus, SessionWalletRecord, VtxoId, VtxoRecord, VtxoStatus, WalletBalance,
-    WalletExitSummary, WalletVtxoSummary,
+    InflightOpKind, InflightOperation, LightningPaymentStatus, OnchainCpfpInfo,
+    PendingRoundSummary, PolicyAction, PolicyDecision, PolicyLock, RecoveryMode, RecoveryStatus,
+    RoundId, Session, SessionBalance, SessionId, SessionStatus, SessionWalletRecord, VtxoId,
+    VtxoRecord, VtxoStatus, WalletBalance, WalletExitSummary, WalletVtxoSummary,
 };

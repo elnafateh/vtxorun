@@ -8,8 +8,9 @@ use sha2::{Digest, Sha256};
 use crate::error::PolicyError;
 use crate::signer::{
     compute_session_recovery_sweep_digest, ArkoorSpendSignature, CosignRoundTreeRequest,
-    ForfeitSignature, PolicySigner, RoundTreeCosignature, SessionRecoverySignature,
-    SignArkoorSpendRequest, SignForfeitTxRequest, SignSessionRecoveryRequest,
+    ForfeitSignature, LightningPaymentSignature, PolicySigner, RoundTreeCosignature,
+    SessionRecoverySignature, SignArkoorSpendRequest, SignForfeitTxRequest,
+    SignLightningPaymentRequest, SignSessionRecoveryRequest,
 };
 use crate::types::{bytes_to_hex, SessionStatus};
 
@@ -79,6 +80,30 @@ fn compute_arkoor_digest(req: &SignArkoorSpendRequest) -> [u8; 32] {
     hash_bytes(&mut hasher, req.destination.0.as_bytes());
     hasher.update(req.requested_sats.to_be_bytes());
     hasher.update([u8::from(req.allow_dust_change)]);
+    hasher.finalize().into()
+}
+
+fn compute_lightning_pay_policy_digest(req: &SignLightningPaymentRequest) -> [u8; 32] {
+    fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"vtxorun:lightning_pay:v1:");
+    hash_bytes(&mut hasher, req.session.session_id.0.as_bytes());
+    hash_bytes(&mut hasher, req.idempotency_key.as_bytes());
+    hash_bytes(&mut hasher, req.payment_hash_hex.to_ascii_lowercase().as_bytes());
+    hash_bytes(&mut hasher, req.payee_pubkey_hex.to_ascii_lowercase().as_bytes());
+    hasher.update(req.invoice_amount_sats.to_be_bytes());
+    hasher.update(req.max_fee_sats.to_be_bytes());
+    match &req.macaroon {
+        Some(m) => {
+            hasher.update([1u8]);
+            hash_bytes(&mut hasher, m.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
     hasher.finalize().into()
 }
 
@@ -195,6 +220,95 @@ impl PolicySigner for InProcessPolicySigner {
             policy_signature_hex,
             remaining_spendable_sats,
             exit_floor_sats,
+        })
+    }
+
+    async fn sign_lightning_payment(
+        &self,
+        req: &SignLightningPaymentRequest,
+    ) -> Result<LightningPaymentSignature, PolicyError> {
+        if req.session.status != SessionStatus::Active {
+            return Err(PolicyError::SessionNotActive(
+                req.session.session_id.0.clone(),
+                req.session.status.as_str().to_string(),
+            ));
+        }
+
+        if req.session.is_expired_at(req.current_time) {
+            return Err(PolicyError::SessionExpired(
+                req.session.session_id.0.clone(),
+                req.session.expires_at,
+                req.current_time,
+            ));
+        }
+
+        if req.invoice_amount_sats == 0 {
+            return Err(PolicyError::InvalidInput(
+                "invoice_amount_sats must be greater than zero".to_string(),
+            ));
+        }
+
+        if !req.session.is_lightning_payee_allowlisted(&req.payee_pubkey_hex) {
+            return Err(PolicyError::LightningPayeeNotAllowlisted(
+                req.payee_pubkey_hex.clone(),
+            ));
+        }
+
+        if req.session.policy_lock.policy_pubkey != self.policy_pubkey {
+            return Err(PolicyError::SigningFailed(
+                "signer policy_pubkey does not match session policy_lock".to_string(),
+            ));
+        }
+
+        if req.estimated_fee_sats > req.max_fee_sats {
+            return Err(PolicyError::FeeExceedsLimit {
+                fee_sats: req.estimated_fee_sats,
+                max_fee_sats: req.max_fee_sats,
+            });
+        }
+
+        let reserved_budget_sats = req
+            .invoice_amount_sats
+            .checked_add(req.max_fee_sats)
+            .ok_or_else(|| PolicyError::InvalidInput("lightning amount + max_fee overflow".into()))?;
+
+        let new_spent = req
+            .session
+            .spent_sats
+            .checked_add(reserved_budget_sats)
+            .ok_or(PolicyError::CapExceeded {
+                spent_sats: req.session.spent_sats,
+                requested_sats: reserved_budget_sats,
+                cap_sats: req.session.cap_sats,
+            })?;
+        if new_spent > req.session.cap_sats {
+            return Err(PolicyError::CapExceeded {
+                spent_sats: req.session.spent_sats,
+                requested_sats: reserved_budget_sats,
+                cap_sats: req.session.cap_sats,
+            });
+        }
+
+        let required_wallet_sats = req
+            .invoice_amount_sats
+            .checked_add(req.estimated_fee_sats)
+            .ok_or_else(|| PolicyError::InvalidInput("lightning amount + fee overflow".into()))?;
+        if req.available_spendable_sats < required_wallet_sats {
+            return Err(PolicyError::InsufficientBalance {
+                available_sats: req.available_spendable_sats,
+                required_sats: required_wallet_sats,
+            });
+        }
+
+        // Note: Lightning outputs do NOT create L1/Ark dust vTXOs, so tiny L402 micropayments
+        // (e.g. 10 sats) are intentionally exempt from ExitFloorPolicy.
+        let digest = compute_lightning_pay_policy_digest(req);
+        let policy_signature_hex = self.sign_digest(&self.policy_keypair, &digest)?;
+
+        Ok(LightningPaymentSignature {
+            policy_digest_hex: bytes_to_hex(&digest),
+            policy_signature_hex,
+            reserved_budget_sats,
         })
     }
 

@@ -15,6 +15,22 @@ pub enum PolicyError {
     #[error("destination '{0}' is not in session allowlist")]
     DestinationNotAllowlisted(String),
 
+    #[error("lightning payee node '{0}' is not in session allowlist")]
+    LightningPayeeNotAllowlisted(String),
+
+    #[error("lightning fee {fee_sats} sats exceeds max allowed {max_fee_sats} sats")]
+    FeeExceedsLimit { fee_sats: u64, max_fee_sats: u64 },
+
+    #[error("BOLT11 invoice {payment_hash} expired at {expires_at} (current time: {current_time})")]
+    InvoiceExpired {
+        payment_hash: String,
+        expires_at: i64,
+        current_time: i64,
+    },
+
+    #[error("BOLT11 invoice network '{actual}' does not match session network '{expected}'")]
+    InvoiceNetworkMismatch { expected: String, actual: String },
+
     #[error("session cap exceeded: spent ({spent_sats}) + requested ({requested_sats}) > cap ({cap_sats})")]
     CapExceeded {
         spent_sats: u64,

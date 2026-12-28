@@ -18,8 +18,9 @@ use secp256k1::schnorr::Signature as SchnorrSignature;
 use secp256k1::{Message, PublicKey, Secp256k1};
 use serde::{Deserialize, Serialize};
 use vtxorun_core::{
-    compute_recovery_intent_digest, compute_spend_intent_digest, Destination, PolicyError,
-    PolicyLock, RecoveryMode, SessionId, VtxorunError,
+    compute_lightning_pay_intent_digest, compute_recovery_intent_digest,
+    compute_spend_intent_digest, Destination, PolicyError, PolicyLock, RecoveryMode, SessionId,
+    VtxorunError,
 };
 
 #[cfg(feature = "bark")]
@@ -28,9 +29,9 @@ pub use backend::{BackendConfig, MockBackendConfig};
 #[cfg(all(feature = "grpc-uds", unix))]
 pub use grpc_uds::{proto as grpc_proto, ControlPlaneClient, ControlPlaneServer, UdsServer};
 pub use manager::{
-    AuthorizeSpendCommand, Clock, CreateSessionCommand, PolicyCoSignArtifact,
-    RecoverSessionCommand, RecoverySweepAuthorization, SessionDetails, SessionManager,
-    SpendAuthorization, SystemClock,
+    AuthorizeSpendCommand, Clock, CreateSessionCommand, LightningPaymentAuthorization,
+    PayLightningCommand, PolicyCoSignArtifact, RecoverSessionCommand, RecoverySweepAuthorization,
+    ResolvedLightningInput, SessionDetails, SessionManager, SpendAuthorization, SystemClock,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +70,38 @@ pub struct AuthorizeSpendRequest {
     /// Opt-in to allow leaving residual balance below the dynamic exit floor with a warning.
     #[serde(default)]
     pub allow_dust_change: bool,
+    #[serde(
+        default,
+        alias = "agent_signature",
+        alias = "agent_sig_hex",
+        alias = "signature_hex",
+        alias = "signature"
+    )]
+    pub agent_signature_hex: String,
+}
+
+fn default_wait_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PayLightningRequest {
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub www_authenticate: Option<String>,
+    #[serde(default)]
+    pub invoice: Option<String>,
+    #[serde(default)]
+    pub macaroon: Option<String>,
+    #[serde(default)]
+    pub amount_sats: Option<u64>,
+    /// Explicit required maximum routing + ASP fee budget in satoshis.
+    pub max_fee_sats: u64,
+    #[serde(default = "default_wait_true")]
+    pub wait: bool,
+    #[serde(default)]
+    pub retry_for_secs: Option<u64>,
     #[serde(
         default,
         alias = "agent_signature",
@@ -348,6 +381,66 @@ async fn authorize_spend(
     Ok(Json(auth))
 }
 
+async fn pay_lightning(
+    State(mgr): State<Arc<SessionManager>>,
+    Path(session_id): Path<String>,
+    Json(req): Json<PayLightningRequest>,
+) -> Result<Json<LightningPaymentAuthorization>, ApiError> {
+    let session_id = SessionId(session_id);
+    let session = mgr.get_session(&session_id).await?.session;
+    let resolved = mgr.resolve_lightning_input(
+        req.www_authenticate.as_deref(),
+        req.invoice.as_deref(),
+        req.macaroon.as_deref(),
+        req.amount_sats,
+    )?;
+    let digest = compute_lightning_pay_intent_digest(
+        &session_id,
+        &resolved.parsed.payment_hash_hex,
+        resolved.parsed.amount_sats,
+        req.max_fee_sats,
+        resolved.l402_macaroon.as_deref(),
+        &req.idempotency_key,
+    );
+    if let Err(err) = verify_agent_spend_signature(
+        &session.policy_lock.agent_pubkey,
+        digest,
+        &req.agent_signature_hex,
+    ) {
+        if session.policy_lock.agent_pubkey != session.agent_recovery_pubkey
+            && verify_secp256k1_signature(
+                &session.agent_recovery_pubkey,
+                digest,
+                &req.agent_signature_hex,
+                "agent_recovery_signature_hex",
+            )
+            .is_ok()
+        {
+            return Err(VtxorunError::InvalidRequest(
+                "recovery key signature cannot authorize lightning payments; agent key signature required"
+                    .to_string(),
+            )
+            .into());
+        }
+        return Err(err.into());
+    }
+
+    let auth = mgr
+        .pay_lightning(PayLightningCommand {
+            session_id,
+            idempotency_key: req.idempotency_key,
+            www_authenticate: req.www_authenticate,
+            invoice: req.invoice,
+            macaroon: req.macaroon,
+            amount_sats: req.amount_sats,
+            max_fee_sats: req.max_fee_sats,
+            wait: req.wait,
+            retry_for_secs: req.retry_for_secs,
+        })
+        .await?;
+    Ok(Json(auth))
+}
+
 fn decode_hex_bytes(value: &str, field: &str) -> Result<Vec<u8>, VtxorunError> {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() % 2 != 0 {
@@ -503,6 +596,10 @@ pub fn router(manager: Arc<SessionManager>) -> Router {
         .route("/v1/sessions/:session_id/pause", post(pause_session))
         .route("/v1/sessions/:session_id/resume", post(resume_session))
         .route("/v1/sessions/:session_id/spend", post(authorize_spend))
+        .route(
+            "/v1/sessions/:session_id/pay-lightning",
+            post(pay_lightning),
+        )
         .route("/v1/sessions/:session_id/recover", post(recover_session))
         .route("/v1/sessions/:session_id/close", post(close_session))
         .with_state(manager)

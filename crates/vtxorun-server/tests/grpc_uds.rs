@@ -3,15 +3,18 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bitcoin::hashes::{sha256, Hash};
+use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
 use secp256k1::{Keypair, Message, PublicKey, Secp256k1, SecretKey};
 use tokio::sync::oneshot;
 use tonic::transport::Endpoint;
 use tonic::Code;
 use vtxorun_core::{
-    compute_recovery_intent_digest, compute_spend_intent_digest, Destination,
-    InProcessPolicySigner, MockWalletProvider, RecoveryMode, SessionId, SessionWalletProvider,
+    compute_lightning_pay_intent_digest, compute_recovery_intent_digest,
+    compute_spend_intent_digest, Destination, InProcessPolicySigner, MockWalletProvider,
+    RecoveryMode, SessionId, SessionWalletProvider,
 };
 use vtxorun_server::grpc_uds::{proto, ControlPlaneClient, UdsServer};
 use vtxorun_server::{Clock, SessionManager};
@@ -492,4 +495,139 @@ fn uds_socket_permissions_stale_cleanup_and_active_socket_guard() {
     assert!(active_path.exists());
     drop(active);
     let _ = std::fs::remove_file(&active_path);
+}
+
+#[tokio::test]
+async fn grpc_pay_lightning_l402_validation_replay_and_fee_cap() {
+    let h = setup_harness().await;
+    let (path, shutdown, task) = start_server(h.manager.clone(), "pay-ln").await;
+    let mut client = connect(&path).await;
+
+    // Build a real Signet BOLT11 invoice for 120 sats.
+    let payee_sk = SecretKey::from_slice(&[0x61; 32]).unwrap();
+    let payee_pk = PublicKey::from_secret_key(&h.secp, &payee_sk);
+    let payment_hash = sha256::Hash::hash(&[0x77; 32]);
+    let payment_hash_hex = hex_bytes(payment_hash.as_ref());
+    let invoice = InvoiceBuilder::new(Currency::Signet)
+        .description("grpc L402 test".to_string())
+        .payment_hash(payment_hash)
+        .payment_secret(PaymentSecret([0x33u8; 32]))
+        .min_final_cltv_expiry_delta(144)
+        .duration_since_epoch(Duration::from_secs(1_700_000_000))
+        .expiry_time(Duration::from_secs(600))
+        .amount_milli_satoshis(120_000)
+        .build_signed(|hash| h.secp.sign_ecdsa_recoverable(hash, &payee_sk))
+        .unwrap()
+        .to_string();
+
+    let mut req = create_request(&h, 1_700_010_000, "grpc-ln-sess");
+    req.allowlisted_destinations = vec![format!("ln:node:{payee_pk}")];
+    let created = client.create_session(req).await.unwrap().into_inner();
+    let sid = SessionId(created.session_id.clone());
+    h.provider.fund_spendable(&sid, 10_000, 900_000);
+    h.provider.set_lightning_fee_sats(&sid, 3);
+    client
+        .sync_session(proto::SyncSessionRequest {
+            session_id: created.session_id.clone(),
+        })
+        .await
+        .unwrap();
+
+    let macaroon = "Z3JwYy1sNDAy";
+    let www_auth = format!(r#"L402 macaroon="{macaroon}", invoice="{invoice}""#);
+    let digest = compute_lightning_pay_intent_digest(
+        &sid,
+        &payment_hash_hex,
+        120,
+        25,
+        Some(macaroon),
+        "grpc-ln-1",
+    );
+    let agent_sig = h.sign_digest(&h.agent_sk, digest);
+
+    // 1. Omitted max_fee_sats -> InvalidArgument (explicit max_fee_sats required).
+    let missing_fee = client
+        .pay_lightning(proto::PayLightningRequest {
+            session_id: created.session_id.clone(),
+            idempotency_key: "grpc-ln-1".to_string(),
+            www_authenticate: Some(www_auth.clone()),
+            invoice: None,
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: None,
+            wait: Some(true),
+            retry_for_secs: None,
+            agent_signature_hex: agent_sig.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_fee.code(), Code::InvalidArgument);
+
+    // 2. Cross-role recovery signature -> InvalidArgument.
+    let bad_role_sig = h.sign_digest(&h.agent_recovery_sk, digest);
+    let cross_role = client
+        .pay_lightning(proto::PayLightningRequest {
+            session_id: created.session_id.clone(),
+            idempotency_key: "grpc-ln-1".to_string(),
+            www_authenticate: Some(www_auth.clone()),
+            invoice: None,
+            macaroon: None,
+            amount_sats: None,
+            max_fee_sats: Some(25),
+            wait: Some(true),
+            retry_for_secs: None,
+            agent_signature_hex: bad_role_sig,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(cross_role.code(), Code::InvalidArgument);
+
+    // 3. Valid agent-signed PayLightning -> PAID with L402 Authorization header.
+    let pay_req = proto::PayLightningRequest {
+        session_id: created.session_id.clone(),
+        idempotency_key: "grpc-ln-1".to_string(),
+        www_authenticate: Some(www_auth),
+        invoice: None,
+        macaroon: None,
+        amount_sats: None,
+        max_fee_sats: Some(25),
+        wait: Some(true),
+        retry_for_secs: None,
+        agent_signature_hex: agent_sig,
+    };
+    let paid = client
+        .pay_lightning(pay_req.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!paid.replayed);
+    assert_eq!(paid.status, "PAID");
+    assert_eq!(paid.invoice_amount_sats, 120);
+    assert_eq!(paid.fee_sats, 3);
+    assert_eq!(paid.total_spent_sats, 123);
+    let preimage = paid.preimage_hex.as_deref().expect("preimage must exist");
+    assert_eq!(
+        paid.authorization_header.as_deref(),
+        Some(format!("L402 {macaroon}:{preimage}").as_str())
+    );
+
+    // 4. Same-key replay returns cached preimage & header without double-paying.
+    let replay = client.pay_lightning(pay_req).await.unwrap().into_inner();
+    assert!(replay.replayed);
+    assert_eq!(replay.decision_id, paid.decision_id);
+    assert_eq!(replay.preimage_hex, paid.preimage_hex);
+    assert_eq!(replay.authorization_header, paid.authorization_header);
+
+    let details = client
+        .get_session(proto::GetSessionRequest {
+            session_id: created.session_id,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(details.session.as_ref().unwrap().spent_sats, 123);
+    assert_eq!(details.session.as_ref().unwrap().reserved_sats, 0);
+
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

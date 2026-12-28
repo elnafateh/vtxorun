@@ -7,6 +7,7 @@ service ControlPlane {
   rpc GetSession(GetSessionRequest) returns (SessionDetailsMessage);
   rpc SyncSession(SyncSessionRequest) returns (SessionDetailsMessage);
   rpc Spend(SpendRequest) returns (SpendResponse);
+  rpc PayLightning(PayLightningRequest) returns (PayLightningResponse);
   rpc Recover(RecoverRequest) returns (RecoveryResponse);
   rpc CloseSession(CloseSessionRequest) returns (SessionMessage);
 }
@@ -143,6 +144,41 @@ message SpendResponse {
   bool change_below_exit_floor = 14;
   bool dust_change_warning = 15;
   uint64 exit_floor_sats = 16;
+}
+
+message PayLightningRequest {
+  string session_id = 1;
+  string idempotency_key = 2;
+  optional string www_authenticate = 3;
+  optional string invoice = 4;
+  optional string macaroon = 5;
+  optional uint64 amount_sats = 6;
+  // Explicit required maximum routing + ASP fee budget in satoshis.
+  optional uint64 max_fee_sats = 7;
+  // Wait for settlement (defaults to true when unset).
+  optional bool wait = 8;
+  optional uint64 retry_for_secs = 9;
+  string agent_signature_hex = 10;
+}
+
+message PayLightningResponse {
+  string decision_id = 1;
+  string session_id = 2;
+  string idempotency_key = 3;
+  string status = 4;
+  string payment_hash_hex = 5;
+  string payee_pubkey_hex = 6;
+  optional string preimage_hex = 7;
+  uint64 invoice_amount_sats = 8;
+  uint64 fee_sats = 9;
+  uint64 total_spent_sats = 10;
+  optional string movement_id = 11;
+  optional string l402_scheme = 12;
+  optional string macaroon = 13;
+  optional string authorization_header = 14;
+  bool replayed = 15;
+  string payment_intent_digest_hex = 16;
+  PolicyCoSignArtifactMessage policy_cosign = 17;
 }
 
 message RecoverRequest {

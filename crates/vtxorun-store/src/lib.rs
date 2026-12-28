@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection};
 use secp256k1::PublicKey;
 use vtxorun_core::{
-    DecisionId, DecisionOutcome, Destination, InflightOpKind, InflightOperation, PolicyAction,
-    PolicyDecision, PolicyError, PolicyLock, Session, SessionId, SessionStatus,
+    DecisionId, DecisionOutcome, Destination, InflightOpKind, InflightOperation, L402Scheme,
+    PolicyAction, PolicyDecision, PolicyError, PolicyLock, Session, SessionId, SessionStatus,
     SessionWalletRecord, VtxorunError,
 };
 
@@ -27,6 +27,9 @@ pub const SESSION_FUNDING_MIGRATION_SQL: &str =
 /// Embedded v2 Bark-as-Source-of-Truth wrapper migration SQL.
 pub const BARK_WRAPPER_V2_MIGRATION_SQL: &str =
     include_str!("../../../migrations/0006_bark_wrapper_v2.sql");
+/// Embedded v2.1 Lightning BOLT11 + L402/LSAT migration SQL.
+pub const LIGHTNING_L402_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/0007_lightning_l402.sql");
 
 /// Atomic reservation returned when reserving session budget for a spend.
 #[derive(Debug, Clone)]
@@ -40,6 +43,9 @@ pub struct SpendReservation {
 pub enum ReserveOutcome {
     Reserved(SpendReservation),
     Replayed(PolicyDecision),
+    /// An identical Lightning payment is already in-flight (e.g., pending HTLC settlement).
+    /// Caller should poll Bark (`check_lightning_payment`) rather than starting a duplicate send.
+    InflightPending(InflightOperation),
 }
 
 /// Persistence contract for session policies, budget reservations, crash-recovery journals,
@@ -104,11 +110,37 @@ pub trait SessionStore: Send + Sync {
         now: i64,
     ) -> Result<ReserveOutcome, VtxorunError>;
 
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_lightning_pay_or_replay(
+        &self,
+        session_id: &SessionId,
+        idempotency_key: &str,
+        request_hash: &str,
+        destination: &Destination,
+        reserved_budget_sats: u64,
+        invoice_amount_sats: u64,
+        payment_hash_hex: &str,
+        l402_scheme: Option<L402Scheme>,
+        l402_macaroon: Option<&str>,
+        bark_cursor_movement_id: Option<u64>,
+        now: i64,
+    ) -> Result<ReserveOutcome, VtxorunError>;
+
     async fn commit_spend_decision(
         &self,
         session_id: &SessionId,
         decision_id: &DecisionId,
         reserved_sats: u64,
+        decision: PolicyDecision,
+        now: i64,
+    ) -> Result<(), VtxorunError>;
+
+    async fn commit_spend_decision_with_actual(
+        &self,
+        session_id: &SessionId,
+        decision_id: &DecisionId,
+        reserved_sats: u64,
+        actual_spent_sats: u64,
         decision: PolicyDecision,
         now: i64,
     ) -> Result<(), VtxorunError>;
@@ -208,6 +240,19 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool, VtxorunError> {
         )
         .map_err(map_sqlite_err)?;
     Ok(exists != 0)
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, VtxorunError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        let name: String = row.get(1).map_err(map_sqlite_err)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn map_sqlite_err(err: rusqlite::Error) -> VtxorunError {
@@ -410,8 +455,18 @@ fn row_to_inflight(row: &rusqlite::Row<'_>) -> Result<InflightOperation, Vtxorun
         Some(v) => Some(i64_to_u64(v, "bark_cursor_movement_id")?),
         None => None,
     };
-    let created_at = row.get::<_, i64>(8).map_err(map_sqlite_err)?;
-    let updated_at = row.get::<_, i64>(9).map_err(map_sqlite_err)?;
+    let invoice_amount_sats = match row.get::<_, Option<i64>>(8).map_err(map_sqlite_err)? {
+        Some(v) => Some(i64_to_u64(v, "invoice_amount_sats")?),
+        None => None,
+    };
+    let payment_hash_hex = row.get::<_, Option<String>>(9).map_err(map_sqlite_err)?;
+    let l402_scheme = match row.get::<_, Option<String>>(10).map_err(map_sqlite_err)? {
+        Some(s) => Some(L402Scheme::from_str(&s)?.as_str().to_string()),
+        None => None,
+    };
+    let l402_macaroon = row.get::<_, Option<String>>(11).map_err(map_sqlite_err)?;
+    let created_at = row.get::<_, i64>(12).map_err(map_sqlite_err)?;
+    let updated_at = row.get::<_, i64>(13).map_err(map_sqlite_err)?;
 
     Ok(InflightOperation {
         session_id,
@@ -422,6 +477,10 @@ fn row_to_inflight(row: &rusqlite::Row<'_>) -> Result<InflightOperation, Vtxorun
         amount_sats,
         destination,
         bark_cursor_movement_id,
+        invoice_amount_sats,
+        payment_hash_hex,
+        l402_scheme,
+        l402_macaroon,
         created_at,
         updated_at,
     })
@@ -478,7 +537,9 @@ fn query_inflight(
     let mut stmt = conn
         .prepare(
             "SELECT session_id, decision_id, idempotency_key, op_kind, request_hash,
-                    amount_sats, destination, bark_cursor_movement_id, created_at, updated_at
+                    amount_sats, destination, bark_cursor_movement_id,
+                    invoice_amount_sats, payment_hash_hex, l402_scheme, l402_macaroon,
+                    created_at, updated_at
              FROM inflight_operations
              WHERE session_id = ?1",
         )
@@ -551,46 +612,49 @@ impl SessionStore for SqliteStore {
             let already_v2 = table_exists(conn, "session_wallets")?
                 && table_exists(conn, "inflight_operations")?
                 && !table_exists(conn, "vtxo_inventory")?;
-            if already_v2 {
-                return Ok(());
-            }
-
-            if !table_exists(conn, "sessions")? {
-                conn.execute_batch(INIT_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-            }
-            if table_exists(conn, "vtxo_inventory")? {
-                // Ensure pre-v2 intermediate tables exist before v2 migration copies decisions.
-                conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-                conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-                conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-                conn.execute_batch(SESSION_FUNDING_MIGRATION_SQL)
-                    .map_err(map_sqlite_err)?;
-
-                // Preflight safety guard: refuse destructive drop if v1 has live unsettled vTXOs.
-                let active_legacy: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM vtxo_inventory
-                         WHERE status NOT IN ('SETTLED', 'SPENT_OFFCHAIN')",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sqlite_err)?;
-                if active_legacy > 0 {
-                    return Err(VtxorunError::Storage(format!(
-                        "refusing v2 migration: legacy vtxo_inventory still has {active_legacy} unsettled vTXO(s); drain or reset v1 database first"
-                    )));
+            if !already_v2 {
+                if !table_exists(conn, "sessions")? {
+                    conn.execute_batch(INIT_MIGRATION_SQL)
+                        .map_err(map_sqlite_err)?;
                 }
-            } else {
-                conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
+                if table_exists(conn, "vtxo_inventory")? {
+                    // Ensure pre-v2 intermediate tables exist before v2 migration copies decisions.
+                    conn.execute_batch(SESSION_SCOPED_IDEMPOTENCY_MIGRATION_SQL)
+                        .map_err(map_sqlite_err)?;
+                    conn.execute_batch(RECOVERY_INTENTS_MIGRATION_SQL)
+                        .map_err(map_sqlite_err)?;
+                    conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
+                        .map_err(map_sqlite_err)?;
+                    conn.execute_batch(SESSION_FUNDING_MIGRATION_SQL)
+                        .map_err(map_sqlite_err)?;
+
+                    // Preflight safety guard: refuse destructive drop if v1 has live unsettled vTXOs.
+                    let active_legacy: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM vtxo_inventory
+                             WHERE status NOT IN ('SETTLED', 'SPENT_OFFCHAIN')",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(map_sqlite_err)?;
+                    if active_legacy > 0 {
+                        return Err(VtxorunError::Storage(format!(
+                            "refusing v2 migration: legacy vtxo_inventory still has {active_legacy} unsettled vTXO(s); drain or reset v1 database first"
+                        )));
+                    }
+                } else {
+                    conn.execute_batch(SESSION_TREASURY_MIGRATION_SQL)
+                        .map_err(map_sqlite_err)?;
+                }
+
+                conn.execute_batch(BARK_WRAPPER_V2_MIGRATION_SQL)
                     .map_err(map_sqlite_err)?;
             }
 
-            conn.execute_batch(BARK_WRAPPER_V2_MIGRATION_SQL)
-                .map_err(map_sqlite_err)?;
+            if !column_exists(conn, "inflight_operations", "payment_hash_hex")? {
+                conn.execute_batch(LIGHTNING_L402_MIGRATION_SQL)
+                    .map_err(map_sqlite_err)?;
+            }
             Ok(())
         })
         .await
@@ -963,11 +1027,185 @@ impl SessionStore for SqliteStore {
         .await
     }
 
+    async fn reserve_lightning_pay_or_replay(
+        &self,
+        session_id: &SessionId,
+        idempotency_key: &str,
+        request_hash: &str,
+        destination: &Destination,
+        reserved_budget_sats: u64,
+        invoice_amount_sats: u64,
+        payment_hash_hex: &str,
+        l402_scheme: Option<L402Scheme>,
+        l402_macaroon: Option<&str>,
+        bark_cursor_movement_id: Option<u64>,
+        now: i64,
+    ) -> Result<ReserveOutcome, VtxorunError> {
+        let sid = session_id.0.clone();
+        let idem_key = idempotency_key.to_string();
+        let req_hash = request_hash.to_string();
+        let dest_str = destination.0.clone();
+        let pay_hash = payment_hash_hex.to_string();
+        let scheme_str = l402_scheme.map(|s| s.as_str().to_string());
+        let macaroon_str = l402_macaroon.map(|s| s.to_string());
+
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+
+            // 1. Atomic idempotency check inside the immediate write lock.
+            if let Some(existing) = query_decision_by_key(&tx, &sid, &idem_key)? {
+                if existing.request_hash != req_hash {
+                    return Err(VtxorunError::IdempotencyConflict(idem_key));
+                }
+                tx.commit().map_err(map_sqlite_err)?;
+                return Ok(ReserveOutcome::Replayed(existing));
+            }
+
+            // 2. If the same Lightning payment is already pending in-flight, return it for polling;
+            //    if the same key has a different payload, reject as IdempotencyConflict;
+            //    otherwise reject overlapping operations with InflightConflict.
+            if let Some(inflight) = query_inflight(&tx, &sid)? {
+                if inflight.op_kind == InflightOpKind::LightningPay
+                    && inflight.idempotency_key == idem_key
+                {
+                    if inflight.request_hash != req_hash {
+                        return Err(VtxorunError::IdempotencyConflict(idem_key));
+                    }
+                    tx.commit().map_err(map_sqlite_err)?;
+                    return Ok(ReserveOutcome::InflightPending(inflight));
+                }
+                return Err(VtxorunError::InflightConflict(format!(
+                    "session {sid} already has an in-flight {:?} operation (key={})",
+                    inflight.op_kind, inflight.idempotency_key
+                )));
+            }
+
+            // 3. Load session & check status, expiry, and cumulative cap atomically.
+            let session = query_session(&tx, &sid)?
+                .ok_or_else(|| VtxorunError::SessionNotFound(sid.clone()))?;
+
+            if session.status != SessionStatus::Active {
+                return Err(PolicyError::SessionNotActive(
+                    sid,
+                    session.status.as_str().to_string(),
+                )
+                .into());
+            }
+
+            if session.is_expired_at(now) {
+                return Err(PolicyError::SessionExpired(sid, session.expires_at, now).into());
+            }
+
+            let committed_sats = session.spent_sats.saturating_add(session.reserved_sats);
+            let projected_sats = committed_sats.checked_add(reserved_budget_sats).ok_or(
+                PolicyError::CapExceeded {
+                    spent_sats: committed_sats,
+                    requested_sats: reserved_budget_sats,
+                    cap_sats: session.cap_sats,
+                },
+            )?;
+            if projected_sats > session.cap_sats {
+                return Err(PolicyError::CapExceeded {
+                    spent_sats: committed_sats,
+                    requested_sats: reserved_budget_sats,
+                    cap_sats: session.cap_sats,
+                }
+                .into());
+            }
+
+            let decision_id = DecisionId::new();
+            let reserved_i64 = u64_to_i64(reserved_budget_sats, "reserved_budget_sats")?;
+            let inv_amt_i64 = u64_to_i64(invoice_amount_sats, "invoice_amount_sats")?;
+            let cursor_i64 = match bark_cursor_movement_id {
+                Some(v) => Some(u64_to_i64(v, "bark_cursor_movement_id")?),
+                None => None,
+            };
+
+            // 4. Atomically reserve worst-case budget (invoice + max_fee) and journal the payment.
+            let sess_rows = tx
+                .execute(
+                    "UPDATE sessions
+                     SET reserved_sats = reserved_sats + ?1,
+                         updated_at = ?2
+                     WHERE session_id = ?3
+                       AND status = 'ACTIVE'
+                       AND spent_sats + reserved_sats + ?1 <= cap_sats",
+                    params![reserved_i64, now, sid],
+                )
+                .map_err(map_sqlite_err)?;
+            if sess_rows != 1 {
+                return Err(PolicyError::CapExceeded {
+                    spent_sats: committed_sats,
+                    requested_sats: reserved_budget_sats,
+                    cap_sats: session.cap_sats,
+                }
+                .into());
+            }
+
+            tx.execute(
+                "INSERT INTO inflight_operations (
+                    session_id, decision_id, idempotency_key, op_kind, request_hash,
+                    amount_sats, destination, bark_cursor_movement_id,
+                    invoice_amount_sats, payment_hash_hex, l402_scheme, l402_macaroon,
+                    created_at, updated_at
+                ) VALUES (?1, ?2, ?3, 'LIGHTNING_PAY', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                params![
+                    sid,
+                    decision_id.0,
+                    idem_key,
+                    req_hash,
+                    reserved_i64,
+                    dest_str,
+                    cursor_i64,
+                    inv_amt_i64,
+                    pay_hash,
+                    scheme_str,
+                    macaroon_str,
+                    now,
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+
+            tx.commit().map_err(map_sqlite_err)?;
+
+            let mut snapshot = session;
+            snapshot.spent_sats = committed_sats;
+
+            Ok(ReserveOutcome::Reserved(SpendReservation {
+                session: snapshot,
+                decision_id,
+            }))
+        })
+        .await
+    }
+
     async fn commit_spend_decision(
         &self,
         session_id: &SessionId,
         decision_id: &DecisionId,
         reserved_sats: u64,
+        decision: PolicyDecision,
+        now: i64,
+    ) -> Result<(), VtxorunError> {
+        self.commit_spend_decision_with_actual(
+            session_id,
+            decision_id,
+            reserved_sats,
+            reserved_sats,
+            decision,
+            now,
+        )
+        .await
+    }
+
+    async fn commit_spend_decision_with_actual(
+        &self,
+        session_id: &SessionId,
+        decision_id: &DecisionId,
+        reserved_sats: u64,
+        actual_spent_sats: u64,
         decision: PolicyDecision,
         now: i64,
     ) -> Result<(), VtxorunError> {
@@ -979,17 +1217,23 @@ impl SessionStore for SqliteStore {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
 
-            let sats_i64 = u64_to_i64(reserved_sats, "reserved_sats")?;
+            let session = query_session(&tx, &sid)?
+                .ok_or_else(|| VtxorunError::SessionNotFound(sid.clone()))?;
+            let max_additional_spent = session.cap_sats.saturating_sub(session.spent_sats);
+            let counted_spent_sats = actual_spent_sats.min(max_additional_spent);
+
+            let reserved_i64 = u64_to_i64(reserved_sats, "reserved_sats")?;
+            let actual_i64 = u64_to_i64(counted_spent_sats, "actual_spent_sats")?;
             let sess_rows = tx
                 .execute(
                     "UPDATE sessions
                      SET reserved_sats = reserved_sats - ?1,
-                         spent_sats = spent_sats + ?1,
-                         updated_at = ?2
-                     WHERE session_id = ?3
+                         spent_sats = spent_sats + ?2,
+                         updated_at = ?3
+                     WHERE session_id = ?4
                        AND reserved_sats >= ?1
-                       AND spent_sats + ?1 <= cap_sats",
-                    params![sats_i64, now, sid],
+                       AND spent_sats + ?2 <= cap_sats",
+                    params![reserved_i64, actual_i64, now, sid],
                 )
                 .map_err(map_sqlite_err)?;
             if sess_rows != 1 {
@@ -1295,7 +1539,7 @@ mod tests {
             .unwrap()
         {
             ReserveOutcome::Reserved(r) => r,
-            ReserveOutcome::Replayed(_) => panic!("expected fresh reservation"),
+            other => panic!("expected fresh reservation, got {other:?}"),
         };
 
         // Inflight journal row is recorded and blocks concurrent overlapping reservation.
@@ -1348,12 +1592,124 @@ mod tests {
             .unwrap()
         {
             ReserveOutcome::Replayed(d) => assert_eq!(d.movement_id.as_deref(), Some("bark:movement:8")),
-            ReserveOutcome::Reserved(_) => panic!("expected replay"),
+            other => panic!("expected replay, got {other:?}"),
         }
         let conflict = store
             .reserve_spend_or_replay(&sess.session_id, "k1", "hash-diff", &dest, 4_000, Some(8), 1_501)
             .await
             .unwrap_err();
         assert!(matches!(conflict, VtxorunError::IdempotencyConflict(_)));
+    }
+
+    #[tokio::test]
+    async fn lightning_reserve_pending_retry_and_fee_headroom_refund() {
+        let store = SqliteStore::in_memory().unwrap();
+        store.migrate().await.unwrap();
+        store.migrate().await.unwrap(); // idempotent 0007 re-run
+        let sess = sample_session("ln-s1");
+        store.create_session(sess.clone()).await.unwrap();
+
+        let dest = Destination("ln:node:02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+        // Reserve 100 sat invoice + 50 sat max_fee = 150 sats.
+        let res = match store
+            .reserve_lightning_pay_or_replay(
+                &sess.session_id,
+                "ln-k1",
+                "ln-hash1",
+                &dest,
+                150,
+                100,
+                "11".repeat(32).as_str(),
+                Some(L402Scheme::L402),
+                Some("AgELbWFj"),
+                Some(3),
+                1_500,
+            )
+            .await
+            .unwrap()
+        {
+            ReserveOutcome::Reserved(r) => r,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+
+        // Retrying the same key while in-flight returns InflightPending with L402 metadata intact.
+        match store
+            .reserve_lightning_pay_or_replay(
+                &sess.session_id,
+                "ln-k1",
+                "ln-hash1",
+                &dest,
+                150,
+                100,
+                "11".repeat(32).as_str(),
+                Some(L402Scheme::L402),
+                Some("AgELbWFj"),
+                Some(3),
+                1_501,
+            )
+            .await
+            .unwrap()
+        {
+            ReserveOutcome::InflightPending(op) => {
+                assert_eq!(op.op_kind, InflightOpKind::LightningPay);
+                assert_eq!(op.amount_sats, 150);
+                assert_eq!(op.invoice_amount_sats, Some(100));
+                assert_eq!(op.l402_scheme.as_deref(), Some("L402"));
+                assert_eq!(op.l402_macaroon.as_deref(), Some("AgELbWFj"));
+            }
+            other => panic!("expected InflightPending, got {other:?}"),
+        }
+
+        // Same key with mismatched request hash rejects with IdempotencyConflict.
+        let err = store
+            .reserve_lightning_pay_or_replay(
+                &sess.session_id,
+                "ln-k1",
+                "ln-hash-diff",
+                &dest,
+                150,
+                100,
+                "11".repeat(32).as_str(),
+                Some(L402Scheme::L402),
+                Some("AgELbWFj"),
+                Some(3),
+                1_501,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VtxorunError::IdempotencyConflict(_)));
+
+        // Commit actual spend = 100 + 3 sat fee = 103 sats; 47 sats fee headroom refunded.
+        let decision = PolicyDecision {
+            decision_id: res.decision_id.clone(),
+            session_id: sess.session_id.clone(),
+            idempotency_key: "ln-k1".to_string(),
+            action: PolicyAction::LightningPay,
+            outcome: DecisionOutcome::Approved,
+            requested_sats: 100,
+            fee_sats: 3,
+            destination: Some(dest),
+            movement_id: Some("bark:movement:4".to_string()),
+            request_hash: "ln-hash1".to_string(),
+            rejection_reason: None,
+            decision_payload_json: Some("{\"preimage_hex\":\"aa\"}".to_string()),
+            created_at: 1_502,
+        };
+        store
+            .commit_spend_decision_with_actual(
+                &sess.session_id,
+                &res.decision_id,
+                150,
+                103,
+                decision,
+                1_502,
+            )
+            .await
+            .unwrap();
+
+        let updated = store.get_session(&sess.session_id).await.unwrap().unwrap();
+        assert_eq!(updated.spent_sats, 103);
+        assert_eq!(updated.reserved_sats, 0);
+        assert_eq!(updated.remaining_cap_sats(), 10_000 - 103);
     }
 }

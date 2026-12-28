@@ -347,7 +347,33 @@ impl Session {
     }
 
     pub fn is_destination_allowlisted(&self, dest: &Destination) -> bool {
-        self.allowlisted_destinations.iter().any(|d| d == dest)
+        let lower = dest.0.trim().to_ascii_lowercase();
+        if lower.starts_with("ln:") {
+            return false;
+        }
+        self.allowlisted_destinations.iter().any(|d| {
+            let entry = d.0.trim();
+            !entry.to_ascii_lowercase().starts_with("ln:") && d == dest
+        })
+    }
+
+    /// Checks whether a cryptographically verified BOLT11 payee node pubkey is permitted by
+    /// the session's allowlist (`ln:node:<66-char-compressed-pubkey-hex>` or `ln:any`).
+    pub fn is_lightning_payee_allowlisted(&self, payee_pubkey_hex: &str) -> bool {
+        let target = payee_pubkey_hex.trim().to_ascii_lowercase();
+        if target.len() != 66 {
+            return false;
+        }
+        self.allowlisted_destinations.iter().any(|d| {
+            let entry = d.0.trim().to_ascii_lowercase();
+            if entry == "ln:any" {
+                return true;
+            }
+            if let Some(node) = entry.strip_prefix("ln:node:") {
+                return node.trim() == target;
+            }
+            false
+        })
     }
 }
 
@@ -541,6 +567,7 @@ pub struct SessionWalletRecord {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum InflightOpKind {
     ArkoorSpend,
+    LightningPay,
     SessionRecovery,
 }
 
@@ -548,6 +575,7 @@ impl InflightOpKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::ArkoorSpend => "ARKOOR_SPEND",
+            Self::LightningPay => "LIGHTNING_PAY",
             Self::SessionRecovery => "SESSION_RECOVERY",
         }
     }
@@ -559,13 +587,14 @@ impl FromStr for InflightOpKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "ARKOOR_SPEND" => Ok(Self::ArkoorSpend),
+            "LIGHTNING_PAY" => Ok(Self::LightningPay),
             "SESSION_RECOVERY" => Ok(Self::SessionRecovery),
             other => Err(StateTransitionError::UnknownState(other.to_string())),
         }
     }
 }
 
-/// Crash-recovery journal row persisted before invoking Bark spend/recovery mutations.
+/// Crash-recovery journal row persisted before invoking Bark spend/lightning/recovery mutations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InflightOperation {
     pub session_id: SessionId,
@@ -573,11 +602,55 @@ pub struct InflightOperation {
     pub idempotency_key: String,
     pub op_kind: InflightOpKind,
     pub request_hash: String,
+    /// Total sats reserved in `sessions.reserved_sats` (for Lightning: `invoice_amount + max_fee`).
     pub amount_sats: u64,
     pub destination: Destination,
     pub bark_cursor_movement_id: Option<u64>,
+    #[serde(default)]
+    pub invoice_amount_sats: Option<u64>,
+    #[serde(default)]
+    pub payment_hash_hex: Option<String>,
+    #[serde(default)]
+    pub l402_scheme: Option<String>,
+    #[serde(default)]
+    pub l402_macaroon: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Settlement status of an outgoing Lightning / L402 payment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LightningPaymentStatus {
+    Paid,
+    Pending,
+}
+
+impl LightningPaymentStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Paid => "PAID",
+            Self::Pending => "PENDING",
+        }
+    }
+}
+
+impl fmt::Display for LightningPaymentStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LightningPaymentStatus {
+    type Err = StateTransitionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "PAID" => Ok(Self::Paid),
+            "PENDING" => Ok(Self::Pending),
+            other => Err(StateTransitionError::UnknownState(other.to_string())),
+        }
+    }
 }
 
 /// Session-level recovery execution mode.
@@ -745,6 +818,7 @@ pub struct DustChangeWarning {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PolicyAction {
     ArkoorSpend,
+    LightningPay,
     RoundTreeCosign,
     ForfeitSign,
     RecoverySweep,
@@ -754,6 +828,7 @@ impl PolicyAction {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::ArkoorSpend => "ARKOOR_SPEND",
+            Self::LightningPay => "LIGHTNING_PAY",
             Self::RoundTreeCosign => "ROUND_TREE_COSIGN",
             Self::ForfeitSign => "FORFEIT_SIGN",
             Self::RecoverySweep => "RECOVERY_SWEEP",
@@ -767,6 +842,7 @@ impl FromStr for PolicyAction {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "ARKOOR_SPEND" => Ok(Self::ArkoorSpend),
+            "LIGHTNING_PAY" => Ok(Self::LightningPay),
             "ROUND_TREE_COSIGN" => Ok(Self::RoundTreeCosign),
             "FORFEIT_SIGN" => Ok(Self::ForfeitSign),
             "RECOVERY_SWEEP" => Ok(Self::RecoverySweep),

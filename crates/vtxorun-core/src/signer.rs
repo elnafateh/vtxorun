@@ -34,6 +34,29 @@ pub struct ArkoorSpendSignature {
     pub exit_floor_sats: u64,
 }
 
+/// Request payload sent across the signing boundary for a Lightning / L402 payment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignLightningPaymentRequest {
+    pub session: Session,
+    pub idempotency_key: String,
+    pub payment_hash_hex: String,
+    pub payee_pubkey_hex: String,
+    pub invoice_amount_sats: u64,
+    pub estimated_fee_sats: u64,
+    pub max_fee_sats: u64,
+    pub available_spendable_sats: u64,
+    pub macaroon: Option<String>,
+    pub current_time: i64,
+}
+
+/// Policy signer response for an approved Lightning / L402 payment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LightningPaymentSignature {
+    pub policy_digest_hex: String,
+    pub policy_signature_hex: String,
+    pub reserved_budget_sats: u64,
+}
+
 /// Leaf in a round vTXO tree presented to [`PolicySigner::cosign_round_tree`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundTreeLeaf {
@@ -171,6 +194,56 @@ pub fn compute_spend_intent_digest_hex(
     ))
 }
 
+/// Canonical, domain-separated digest of a Lightning / L402 payment intent signed by the agent key.
+pub fn compute_lightning_pay_intent_digest(
+    session_id: &SessionId,
+    payment_hash_hex: &str,
+    invoice_amount_sats: u64,
+    max_fee_sats: u64,
+    macaroon: Option<&str>,
+    idempotency_key: &str,
+) -> [u8; 32] {
+    fn hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"vtxorun:lightning_pay_intent:v1:");
+    hash_bytes(&mut hasher, session_id.0.as_bytes());
+    hash_bytes(&mut hasher, payment_hash_hex.to_ascii_lowercase().as_bytes());
+    hasher.update(invoice_amount_sats.to_be_bytes());
+    hasher.update(max_fee_sats.to_be_bytes());
+    match macaroon {
+        Some(m) => {
+            hasher.update([1u8]);
+            hash_bytes(&mut hasher, m.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    hash_bytes(&mut hasher, idempotency_key.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Hex-encoded canonical Lightning / L402 payment intent digest.
+pub fn compute_lightning_pay_intent_digest_hex(
+    session_id: &SessionId,
+    payment_hash_hex: &str,
+    invoice_amount_sats: u64,
+    max_fee_sats: u64,
+    macaroon: Option<&str>,
+    idempotency_key: &str,
+) -> String {
+    bytes_to_hex(&compute_lightning_pay_intent_digest(
+        session_id,
+        payment_hash_hex,
+        invoice_amount_sats,
+        max_fee_sats,
+        macaroon,
+        idempotency_key,
+    ))
+}
+
 /// Canonical, domain-separated session-level recovery intent digest signed by the agent recovery key.
 pub fn compute_recovery_intent_digest(
     session_id: &SessionId,
@@ -257,6 +330,14 @@ pub trait PolicySigner: Send + Sync {
         &self,
         req: &SignArkoorSpendRequest,
     ) -> Result<ArkoorSpendSignature, PolicyError>;
+
+    /// Validates Lightning payee allowlist (`ln:node:<pubkey>` or `ln:any`), explicit `max_fee_sats`,
+    /// cumulative session cap (`invoice_amount + max_fee`), TTL, and spendable balance before
+    /// authorizing a BOLT11 / L402 Lightning payment (without L1 exit-floor dust blocking).
+    async fn sign_lightning_payment(
+        &self,
+        req: &SignLightningPaymentRequest,
+    ) -> Result<LightningPaymentSignature, PolicyError>;
 
     /// Verifies round tree leaf and fee invariants before MuSig2/tree cosigning.
     async fn cosign_round_tree(
