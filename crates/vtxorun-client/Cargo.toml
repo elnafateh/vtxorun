@@ -8,6 +8,10 @@ license.workspace = true
 name = "vtxorun-agent"
 path = "src/bin/vtxorun-agent.rs"
 
+[[bin]]
+name = "vtxorun-mcp"
+path = "src/bin/vtxorun-mcp.rs"
+
 [dependencies]
 vtxorun-core = { path = "../vtxorun-core" }
 bitcoin.workspace = true
