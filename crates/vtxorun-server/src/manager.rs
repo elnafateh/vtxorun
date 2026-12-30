@@ -392,6 +392,21 @@ impl SessionManager {
         self.clock.now_unix_secs()
     }
 
+    /// Returns a point-in-time SQLite aggregate snapshot for `/metrics`.
+    pub async fn store_metrics_snapshot(
+        &self,
+    ) -> Result<vtxorun_store::StoreMetricsSnapshot, VtxorunError> {
+        self.store.metrics_snapshot().await
+    }
+
+    /// Loads only the persisted `Session` row from SQLite without touching the Bark wallet.
+    pub async fn get_session_record(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Session>, VtxorunError> {
+        self.store.get_session(session_id).await
+    }
+
     /// Resolves and cryptographically verifies a Lightning payment target — BOLT11/L402/LSAT,
     /// BOLT12 Offer (`lno1...`), or public Lightning Address (`user@domain`) — against the active
     /// wallet provider network (without enforcing expiry yet so idempotent replays of already-paid

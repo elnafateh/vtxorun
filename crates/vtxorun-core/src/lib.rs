@@ -48,6 +48,7 @@ pub use signer::{
     compute_lightning_address_pay_intent_digest, compute_lightning_address_pay_intent_digest_hex,
     compute_lightning_pay_intent_digest, compute_lightning_pay_intent_digest_hex,
     compute_recovery_intent_digest, compute_recovery_intent_digest_hex,
+    compute_session_read_auth_digest, compute_session_read_auth_digest_hex,
     compute_session_recovery_sweep_digest, compute_spend_intent_digest,
     compute_spend_intent_digest_hex, ArkoorSpendSignature, CosignRoundTreeRequest,
     ForfeitSignature, ForfeitTxSpec, LightningPayTarget, LightningPaymentSignature, PolicySigner,

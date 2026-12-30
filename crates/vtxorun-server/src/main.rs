@@ -10,7 +10,10 @@ use vtxorun_core::{write_private_file_atomic, AutoRefreshMode, MasterMnemonicMat
 use vtxorun_core::{InProcessPolicySigner, KeyProtection, PolicySigner, SignerKeyMaterial};
 #[cfg(feature = "bark")]
 use vtxorun_server::BarkBackendConfig;
-use vtxorun_server::{router, BackendConfig, MockBackendConfig, SessionManager};
+use vtxorun_server::{
+    router_with_config, BackendConfig, MockBackendConfig, ServerSecurityConfig, SessionManager,
+    MIN_MAINNET_OPERATOR_TOKEN_BYTES,
+};
 use vtxorun_signer::{RemotePolicySigner, SignerEndpointConfig};
 use vtxorun_store::{SessionStore, SqliteStore};
 
@@ -244,9 +247,46 @@ fn backend_config_from_env(
     }
 }
 
+fn validate_security_config_for_network(
+    network: Network,
+    cfg: &ServerSecurityConfig,
+) -> Result<(), StartupError> {
+    match &cfg.operator_token {
+        Some(token) => {
+            if network == Network::Bitcoin && token.raw_len() < MIN_MAINNET_OPERATOR_TOKEN_BYTES {
+                return Err(format!(
+                    "MAINNET SAFETY GUARD: VTXORUN_OPERATOR_TOKEN must be at least \
+                     {MIN_MAINNET_OPERATOR_TOKEN_BYTES} bytes on bitcoin mainnet (got {} bytes)",
+                    token.raw_len()
+                )
+                .into());
+            }
+        }
+        None => {
+            if network == Network::Bitcoin {
+                return Err(format!(
+                    "MAINNET SAFETY GUARD: refusing to start without operator authentication on \
+                     bitcoin mainnet; set VTXORUN_OPERATOR_TOKEN or VTXORUN_OPERATOR_TOKEN_FILE \
+                     (min {MIN_MAINNET_OPERATOR_TOKEN_BYTES} bytes)"
+                )
+                .into());
+            }
+            eprintln!(
+                "WARNING: vtxorun-server starting without VTXORUN_OPERATOR_TOKEN (network={network:?}); \
+                 operator endpoints are unauthenticated (DO NOT USE ON MAINNET)"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), StartupError> {
     let network = network_from_env()?;
+    let security_cfg = ServerSecurityConfig::from_env()
+        .map_err(|e| -> StartupError { e.into() })?;
+    validate_security_config_for_network(network, &security_cfg)?;
+
     let protection = KeyProtection::from_env()?;
     let signer_cfg = SignerStartupConfig::from_env();
     let signer = build_policy_signer(network, &signer_cfg, protection.as_ref()).await?;
@@ -278,7 +318,7 @@ async fn main() -> Result<(), StartupError> {
         });
     }
 
-    let app = router(manager);
+    let app = router_with_config(manager, security_cfg);
 
     let listen_addr = env_opt("VTXORUN_LISTEN_ADDR")
         .unwrap_or_else(|| "127.0.0.1:8080".to_string());
@@ -361,6 +401,28 @@ mod tests {
             err.to_string().contains("plaintext http:// is forbidden"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn mainnet_requires_strong_operator_token() {
+        let mut cfg = ServerSecurityConfig::permissive();
+        let err = validate_security_config_for_network(Network::Bitcoin, &cfg)
+            .expect_err("mainnet must refuse missing operator token");
+        assert!(err.to_string().contains("MAINNET SAFETY GUARD"));
+
+        cfg.operator_token = Some(vtxorun_server::OperatorToken::new("too-short").unwrap());
+        let err2 = validate_security_config_for_network(Network::Bitcoin, &cfg)
+            .expect_err("mainnet must refuse short operator token");
+        assert!(err2.to_string().contains("MAINNET SAFETY GUARD"));
+
+        cfg.operator_token =
+            Some(vtxorun_server::OperatorToken::new("a".repeat(32)).unwrap());
+        validate_security_config_for_network(Network::Bitcoin, &cfg)
+            .expect("mainnet should accept 32+ byte operator token");
+
+        // Signet permits running without operator token for local dev
+        validate_security_config_for_network(Network::Signet, &ServerSecurityConfig::permissive())
+            .expect("signet should allow unauthenticated dev mode");
     }
 
     #[cfg(feature = "bark")]

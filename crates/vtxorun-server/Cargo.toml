@@ -27,12 +27,14 @@ secp256k1.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle = "2.6"
 tokio.workspace = true
 tokio-stream = { version = "0.1", features = ["net"], optional = true }
 tonic = { version = "0.14", features = ["transport", "codegen"], optional = true }
 tonic-prost = { version = "0.14", optional = true }
 tracing.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [build-dependencies]
 tonic-prost-build = "0.14"

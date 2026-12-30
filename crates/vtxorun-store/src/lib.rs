@@ -48,6 +48,17 @@ pub enum ReserveOutcome {
     InflightPending(InflightOperation),
 }
 
+/// Aggregated point-in-time metrics snapshot read from the SQLite store for `/metrics`.
+#[derive(Debug, Clone, Default)]
+pub struct StoreMetricsSnapshot {
+    pub sessions_by_status: Vec<(String, u64)>,
+    pub total_cap_sats: u64,
+    pub total_spent_sats: u64,
+    pub total_reserved_sats: u64,
+    pub inflight_operations_count: u64,
+    pub decisions_by_action_outcome: Vec<(String, String, u64)>,
+}
+
 /// Persistence contract for session policies, budget reservations, crash-recovery journals,
 /// per-session wallet bindings, and idempotent policy decisions.
 ///
@@ -185,6 +196,8 @@ pub trait SessionStore: Send + Sync {
         decision: Option<PolicyDecision>,
         now: i64,
     ) -> Result<(), VtxorunError>;
+
+    async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot, VtxorunError>;
 }
 
 /// SQLite-backed implementation of [`SessionStore`] using `BEGIN IMMEDIATE` transactions
@@ -1441,6 +1454,65 @@ impl SessionStore for SqliteStore {
 
             tx.commit().map_err(map_sqlite_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn metrics_snapshot(&self) -> Result<StoreMetricsSnapshot, VtxorunError> {
+        self.with_conn(move |conn| {
+            let mut snap = StoreMetricsSnapshot::default();
+
+            let mut stmt = conn
+                .prepare("SELECT status, COUNT(*) FROM sessions GROUP BY status")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let status: String = row.get(0)?;
+                    let count: i64 = row.get(1)?;
+                    Ok((status, count.max(0) as u64))
+                })
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                snap.sessions_by_status.push(row.map_err(map_sqlite_err)?);
+            }
+
+            let (cap, spent, reserved): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(cap_sats), 0), COALESCE(SUM(spent_sats), 0), COALESCE(SUM(reserved_sats), 0) FROM sessions",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(map_sqlite_err)?;
+            snap.total_cap_sats = cap.max(0) as u64;
+            snap.total_spent_sats = spent.max(0) as u64;
+            snap.total_reserved_sats = reserved.max(0) as u64;
+
+            let inflight: i64 = conn
+                .query_row("SELECT COUNT(*) FROM inflight_operations", [], |row| {
+                    row.get(0)
+                })
+                .map_err(map_sqlite_err)?;
+            snap.inflight_operations_count = inflight.max(0) as u64;
+
+            let mut dstmt = conn
+                .prepare(
+                    "SELECT action, outcome, COUNT(*) FROM policy_decisions GROUP BY action, outcome",
+                )
+                .map_err(map_sqlite_err)?;
+            let drows = dstmt
+                .query_map([], |row| {
+                    let action: String = row.get(0)?;
+                    let outcome: String = row.get(1)?;
+                    let count: i64 = row.get(2)?;
+                    Ok((action, outcome, count.max(0) as u64))
+                })
+                .map_err(map_sqlite_err)?;
+            for row in drows {
+                snap.decisions_by_action_outcome
+                    .push(row.map_err(map_sqlite_err)?);
+            }
+
+            Ok(snap)
         })
         .await
     }

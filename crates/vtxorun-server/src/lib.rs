@@ -2,13 +2,16 @@ pub mod backend;
 #[cfg(all(feature = "grpc-uds", unix))]
 pub mod grpc_uds;
 pub mod manager;
+pub mod observability;
+pub mod security;
 
 use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, Path, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -31,6 +34,12 @@ pub use manager::{
     AuthorizeSpendCommand, Clock, CreateSessionCommand, LightningPaymentAuthorization,
     PayLightningCommand, PolicyCoSignArtifact, RecoverSessionCommand, RecoverySweepAuthorization,
     ResolvedLightningTarget, SessionDetails, SessionManager, SpendAuthorization, SystemClock,
+};
+pub use observability::ServerMetrics;
+pub use security::{
+    OperatorToken, RateLimitConfig, SecurityState, ServerSecurityConfig,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_REQUEST_TIMEOUT_SECS, HEADER_AGENT_SIGNATURE,
+    HEADER_AGENT_TIMESTAMP, HEADER_OPERATOR_TOKEN, MIN_MAINNET_OPERATOR_TOKEN_BYTES,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -585,29 +594,89 @@ async fn recover_session(
     Ok(Json(auth))
 }
 
-/// Builds the vtxorun v2 control-plane HTTP/JSON router.
+async fn prometheus_metrics(State(sec): State<SecurityState>) -> Result<Response, ApiError> {
+    let store_snap = sec.manager.store_metrics_snapshot().await?;
+    let cpfp = sec.manager.onchain_cpfp_info().await.ok().flatten();
+    let body = sec
+        .metrics
+        .render_prometheus(&store_snap, cpfp.as_ref());
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    Ok(resp)
+}
+
+/// Builds the vtxorun v2 control-plane HTTP/JSON router with default permissive auth/rate-limit
+/// settings (preserving compatibility for unit/integration tests and local dev).
 pub fn router(manager: Arc<SessionManager>) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    router_with_config(manager, ServerSecurityConfig::permissive())
+}
+
+/// Builds the hardened vtxorun control-plane HTTP/JSON router with operator bearer auth,
+/// agent-signed session read/sync auth, token-bucket rate limiting, body size limits,
+/// request timeouts, security headers, structured JSON logging, and Prometheus `/metrics`.
+pub fn router_with_config(manager: Arc<SessionManager>, config: ServerSecurityConfig) -> Router {
+    let max_body_bytes = config.max_body_bytes;
+    let metrics = Arc::new(ServerMetrics::new());
+    let sec = SecurityState::new(manager.clone(), config, metrics);
+
+    let public_routes = Router::new().route("/health", get(health));
+
+    let metrics_route = Router::new()
+        .route("/metrics", get(prometheus_metrics))
+        .with_state(sec.clone())
+        .route_layer(middleware::from_fn_with_state(
+            sec.clone(),
+            security::require_operator_auth,
+        ));
+
+    let operator_routes = Router::new()
         .route("/v1/wallet/address", get(wallet_address))
         .route("/v1/sessions", post(create_session))
-        .route("/v1/sessions/:session_id", get(get_session))
         .route(
             "/v1/sessions/:session_id/funding-address",
             get(session_funding_address),
         )
-        .route("/v1/sessions/:session_id/sync", post(sync_session))
-        .route("/v1/sessions/:session_id/activate", post(sync_session))
         .route("/v1/sessions/:session_id/pause", post(pause_session))
         .route("/v1/sessions/:session_id/resume", post(resume_session))
+        .route("/v1/sessions/:session_id/close", post(close_session))
+        .with_state(manager.clone())
+        .route_layer(middleware::from_fn_with_state(
+            sec.clone(),
+            security::require_operator_auth,
+        ));
+
+    let session_read_routes = Router::new()
+        .route("/v1/sessions/:session_id", get(get_session))
+        .route("/v1/sessions/:session_id/sync", post(sync_session))
+        .route("/v1/sessions/:session_id/activate", post(sync_session))
+        .with_state(manager.clone())
+        .route_layer(middleware::from_fn_with_state(
+            sec.clone(),
+            security::require_operator_or_agent_read_auth,
+        ));
+
+    let agent_signed_routes = Router::new()
         .route("/v1/sessions/:session_id/spend", post(authorize_spend))
         .route(
             "/v1/sessions/:session_id/pay-lightning",
             post(pay_lightning),
         )
         .route("/v1/sessions/:session_id/recover", post(recover_session))
-        .route("/v1/sessions/:session_id/close", post(close_session))
-        .with_state(manager)
+        .with_state(manager);
+
+    public_routes
+        .merge(metrics_route)
+        .merge(operator_routes)
+        .merge(session_read_routes)
+        .merge(agent_signed_routes)
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .route_layer(middleware::from_fn_with_state(
+            sec,
+            security::security_and_observability_middleware,
+        ))
 }
 
 #[cfg(test)]

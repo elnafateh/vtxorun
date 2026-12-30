@@ -18,6 +18,7 @@ fn usage() {
 GLOBAL ENV / FLAGS:
   --server <url>             vtxorun-server base URL (env: VTXORUN_SERVER_URL, default: http://127.0.0.1:8080)
   --network <net>            bitcoin|signet|testnet|regtest (env: VTXORUN_NETWORK, default: signet)
+  --operator-token <tok>     Operator bearer token for admin commands (env: VTXORUN_OPERATOR_TOKEN)
   --agent-sk <hex>           32-byte agent secret key hex (env: VTXORUN_AGENT_SK_HEX)
   --recovery-sk <hex>        32-byte agent recovery secret key hex (env: VTXORUN_AGENT_RECOVERY_SK_HEX)
 
@@ -107,9 +108,16 @@ fn build_client(args: &[String]) -> Result<VtxorunClient, String> {
         .ok_or_else(|| "missing --agent-sk or VTXORUN_AGENT_SK_HEX".to_string())?;
     let recovery_sk = take_opt(args, "--recovery-sk")
         .or_else(|| std::env::var("VTXORUN_AGENT_RECOVERY_SK_HEX").ok());
+    let operator_token = take_opt(args, "--operator-token")
+        .or_else(|| std::env::var("VTXORUN_OPERATOR_TOKEN").ok());
 
-    VtxorunClient::from_hex_keys(server, network, &agent_sk, recovery_sk.as_deref())
-        .map_err(|e| e.to_string())
+    let mut client =
+        VtxorunClient::from_hex_keys(server, network, &agent_sk, recovery_sk.as_deref())
+            .map_err(|e| e.to_string())?;
+    if let Some(tok) = operator_token {
+        client = client.with_operator_token(tok);
+    }
+    Ok(client)
 }
 
 #[tokio::main]
@@ -170,7 +178,12 @@ async fn run() -> Result<(), String> {
                 .or_else(|| std::env::var("VTXORUN_SERVER_URL").ok())
                 .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
             let dummy = SecretKey::from_slice(&[0x01; 32]).unwrap();
-            let client = VtxorunClient::new(server, Network::Signet, dummy, None);
+            let mut client = VtxorunClient::new(server, Network::Signet, dummy, None);
+            if let Some(tok) = take_opt(&args, "--operator-token")
+                .or_else(|| std::env::var("VTXORUN_OPERATOR_TOKEN").ok())
+            {
+                client = client.with_operator_token(tok);
+            }
             let info = client.wallet_address().await.map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&info).unwrap());
             Ok(())

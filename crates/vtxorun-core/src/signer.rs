@@ -400,6 +400,29 @@ pub fn compute_recovery_intent_digest_hex(
     ))
 }
 
+/// Canonical, domain-separated digest signed by an agent key to authenticate
+/// session read (`GET /v1/sessions/:id`) and sync (`POST /v1/sessions/:id/sync`) requests
+/// without needing the operator admin bearer token.
+pub fn compute_session_read_auth_digest(
+    session_id: &SessionId,
+    unix_timestamp: i64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"vtxorun:session_read_auth:v1:");
+    hasher.update((session_id.0.len() as u64).to_be_bytes());
+    hasher.update(session_id.0.as_bytes());
+    hasher.update(unix_timestamp.to_be_bytes());
+    hasher.finalize().into()
+}
+
+/// Hex-encoded canonical session read/sync auth digest.
+pub fn compute_session_read_auth_digest_hex(
+    session_id: &SessionId,
+    unix_timestamp: i64,
+) -> String {
+    bytes_to_hex(&compute_session_read_auth_digest(session_id, unix_timestamp))
+}
+
 /// Request payload for authorizing a session-level recovery drain back to the derived treasury.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignSessionRecoveryRequest {

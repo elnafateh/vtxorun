@@ -3,6 +3,7 @@ pub mod mcp;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bitcoin::Network;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, WWW_AUTHENTICATE};
@@ -14,7 +15,7 @@ use thiserror::Error;
 use vtxorun_core::{
     bytes_to_hex, compute_bolt12_offer_pay_intent_digest,
     compute_lightning_address_pay_intent_digest, compute_lightning_pay_intent_digest,
-    compute_recovery_intent_digest, compute_spend_intent_digest,
+    compute_recovery_intent_digest, compute_session_read_auth_digest, compute_spend_intent_digest,
     parse_and_verify_bolt11_ignoring_expiry, parse_and_verify_bolt12_offer_ignoring_expiry,
     parse_and_verify_lightning_address, parse_www_authenticate, Destination, DustChangeWarning,
     L402Scheme, LightningPaymentStatus, PendingRoundSummary, RecoveryMode, RecoveryStatus, Session,
@@ -197,6 +198,7 @@ pub struct VtxorunClient {
     agent_pk: PublicKey,
     agent_recovery_sk: Option<SecretKey>,
     agent_recovery_pk: Option<PublicKey>,
+    operator_token: Option<String>,
 }
 
 impl VtxorunClient {
@@ -220,7 +222,21 @@ impl VtxorunClient {
             agent_pk,
             agent_recovery_sk,
             agent_recovery_pk,
+            operator_token: None,
         }
+    }
+
+    /// Configures an operator bearer token for admin endpoints
+    /// (`wallet_address`, `create_session`, `session_funding_address`, `pause`, `resume`, `close`).
+    ///
+    /// Note: `get_session` and `sync_session` automatically sign agent read-auth headers using
+    /// `agent_sk`, so agent-only callers (`vtxorun-mcp`) do NOT need an operator token.
+    pub fn with_operator_token(mut self, token: impl Into<String>) -> Self {
+        let trimmed = token.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.operator_token = Some(trimmed);
+        }
+        self
     }
 
     pub fn from_hex_keys(
@@ -265,6 +281,28 @@ impl VtxorunClient {
         bytes_to_hex(sig.as_ref())
     }
 
+    fn attach_operator_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.operator_token {
+            Some(tok) => req.header(AUTHORIZATION, format!("Bearer {tok}")),
+            None => req,
+        }
+    }
+
+    fn attach_agent_read_auth(
+        &self,
+        session_id: &str,
+        req: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let digest = compute_session_read_auth_digest(&SessionId(session_id.to_string()), ts);
+        let sig_hex = self.sign_digest(&self.agent_sk, digest);
+        req.header("x-vtxorun-agent-timestamp", ts.to_string())
+            .header("x-vtxorun-agent-signature", sig_hex)
+    }
+
     async fn parse_response<T: for<'de> Deserialize<'de>>(
         resp: reqwest::Response,
     ) -> Result<T, ClientError> {
@@ -283,11 +321,10 @@ impl VtxorunClient {
     }
 
     pub async fn wallet_address(&self) -> Result<WalletAddressInfo, ClientError> {
-        let resp = self
+        let req = self
             .http
-            .get(format!("{}/v1/wallet/address", self.base_url))
-            .send()
-            .await?;
+            .get(format!("{}/v1/wallet/address", self.base_url));
+        let resp = self.attach_operator_auth(req).send().await?;
         Self::parse_response(resp).await
     }
 
@@ -310,21 +347,21 @@ impl VtxorunClient {
             "session_id": params.session_id,
             "idempotency_key": params.idempotency_key,
         });
-        let resp = self
+        let req = self
             .http
             .post(format!("{}/v1/sessions", self.base_url))
-            .json(&body)
-            .send()
-            .await?;
+            .json(&body);
+        let resp = self.attach_operator_auth(req).send().await?;
         Self::parse_response(resp).await
     }
 
     pub async fn get_session(&self, session_id: &str) -> Result<SessionDetailsResponse, ClientError> {
-        let resp = self
+        let req = self
             .http
-            .get(format!("{}/v1/sessions/{session_id}", self.base_url))
-            .send()
-            .await?;
+            .get(format!("{}/v1/sessions/{session_id}", self.base_url));
+        let req = self.attach_operator_auth(req);
+        let req = self.attach_agent_read_auth(session_id, req);
+        let resp = req.send().await?;
         Self::parse_response(resp).await
     }
 
@@ -332,14 +369,11 @@ impl VtxorunClient {
         &self,
         session_id: &str,
     ) -> Result<SessionFundingAddressInfo, ClientError> {
-        let resp = self
-            .http
-            .get(format!(
-                "{}/v1/sessions/{session_id}/funding-address",
-                self.base_url
-            ))
-            .send()
-            .await?;
+        let req = self.http.get(format!(
+            "{}/v1/sessions/{session_id}/funding-address",
+            self.base_url
+        ));
+        let resp = self.attach_operator_auth(req).send().await?;
         Self::parse_response(resp).await
     }
 
@@ -347,29 +381,28 @@ impl VtxorunClient {
         &self,
         session_id: &str,
     ) -> Result<SessionDetailsResponse, ClientError> {
-        let resp = self
+        let req = self
             .http
-            .post(format!("{}/v1/sessions/{session_id}/sync", self.base_url))
-            .send()
-            .await?;
+            .post(format!("{}/v1/sessions/{session_id}/sync", self.base_url));
+        let req = self.attach_operator_auth(req);
+        let req = self.attach_agent_read_auth(session_id, req);
+        let resp = req.send().await?;
         Self::parse_response(resp).await
     }
 
     pub async fn pause_session(&self, session_id: &str) -> Result<Session, ClientError> {
-        let resp = self
+        let req = self
             .http
-            .post(format!("{}/v1/sessions/{session_id}/pause", self.base_url))
-            .send()
-            .await?;
+            .post(format!("{}/v1/sessions/{session_id}/pause", self.base_url));
+        let resp = self.attach_operator_auth(req).send().await?;
         Self::parse_response(resp).await
     }
 
     pub async fn resume_session(&self, session_id: &str) -> Result<Session, ClientError> {
-        let resp = self
+        let req = self
             .http
-            .post(format!("{}/v1/sessions/{session_id}/resume", self.base_url))
-            .send()
-            .await?;
+            .post(format!("{}/v1/sessions/{session_id}/resume", self.base_url));
+        let resp = self.attach_operator_auth(req).send().await?;
         Self::parse_response(resp).await
     }
 
@@ -378,12 +411,11 @@ impl VtxorunClient {
         session_id: &str,
         reason: Option<&str>,
     ) -> Result<Session, ClientError> {
-        let resp = self
+        let req = self
             .http
             .post(format!("{}/v1/sessions/{session_id}/close", self.base_url))
-            .json(&serde_json::json!({ "reason": reason }))
-            .send()
-            .await?;
+            .json(&serde_json::json!({ "reason": reason }));
+        let resp = self.attach_operator_auth(req).send().await?;
         Self::parse_response(resp).await
     }
 

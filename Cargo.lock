@@ -3898,6 +3898,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -3909,6 +3910,7 @@ dependencies = [
  "vtxorun-core",
  "vtxorun-signer",
  "vtxorun-store",
+ "zeroize",
 ]
 
 [[package]]
