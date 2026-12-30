@@ -4,6 +4,7 @@ pub mod bark_backend;
 pub mod error;
 pub mod in_process_signer;
 pub mod kdf;
+pub mod keystore;
 pub mod l402;
 pub mod mock_backend;
 pub mod signer;
@@ -28,6 +29,11 @@ pub use in_process_signer::InProcessPolicySigner;
 pub use kdf::{
     derive_onchain_cpfp_seed, derive_session_bark_seed, hkdf_sha256_expand, hkdf_sha256_extract,
     hmac_sha256, validate_session_id_for_path,
+};
+pub use keystore::{
+    pbkdf2_hmac_sha256, write_private_file_atomic, EncryptedKeystore, KeyProtection, KeystoreError,
+    MasterMnemonicMaterial, SignerKeyMaterial, DEFAULT_PBKDF2_ITERATIONS, PURPOSE_MASTER_MNEMONIC,
+    PURPOSE_SIGNER_KEYS,
 };
 pub use l402::{
     build_l402_authorization_header, is_public_ip, parse_and_verify_bolt11,

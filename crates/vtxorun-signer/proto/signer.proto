@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package vtxorun.signer.v1;
+
+// Isolated remote policy signer RPC service.
+//
+// Holds the operator's sovereign policy_sk and recovery_sk outside vtxorun-server's
+// process memory and independently re-verifies every policy rule before producing
+// BIP340 Schnorr signatures.
+service PolicySignerService {
+  rpc GetPublicKeys(GetPublicKeysRequest) returns (GetPublicKeysResponse);
+  rpc SignArkoorSpend(JsonSignRequest) returns (JsonSignResponse);
+  rpc SignLightningPayment(JsonSignRequest) returns (JsonSignResponse);
+  rpc CosignRoundTree(JsonSignRequest) returns (JsonSignResponse);
+  rpc SignForfeitTx(JsonSignRequest) returns (JsonSignResponse);
+  rpc SignSessionRecovery(JsonSignRequest) returns (JsonSignResponse);
+}
+
+message GetPublicKeysRequest {}
+
+message GetPublicKeysResponse {
+  string policy_pubkey_hex = 1;
+  string recovery_pubkey_hex = 2;
+}
+
+message JsonSignRequest {
+  string payload_json = 1;
+}
+
+message JsonSignResponse {
+  bool ok = 1;
+  string payload_json = 2;
+  string policy_error_json = 3;
+}

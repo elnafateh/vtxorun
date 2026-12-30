@@ -1,134 +1,228 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(feature = "bark")]
 use bitcoin::Network;
 use secp256k1::SecretKey;
 #[cfg(feature = "bark")]
-use std::io::Write;
-#[cfg(feature = "bark")]
-use std::path::Path;
-#[cfg(feature = "bark")]
 use std::str::FromStr;
 #[cfg(feature = "bark")]
-use vtxorun_core::AutoRefreshMode;
-use vtxorun_core::InProcessPolicySigner;
+use vtxorun_core::{write_private_file_atomic, AutoRefreshMode, MasterMnemonicMaterial};
+use vtxorun_core::{InProcessPolicySigner, KeyProtection, PolicySigner, SignerKeyMaterial};
 #[cfg(feature = "bark")]
 use vtxorun_server::BarkBackendConfig;
 use vtxorun_server::{router, BackendConfig, MockBackendConfig, SessionManager};
+use vtxorun_signer::{RemotePolicySigner, SignerEndpointConfig};
 use vtxorun_store::{SessionStore, SqliteStore};
 
-#[cfg(feature = "bark")]
-fn parse_network(value: &str) -> Result<Network, Box<dyn std::error::Error>> {
-    match value {
+type StartupError = Box<dyn std::error::Error + Send + Sync>;
+
+fn env_opt(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_network(value: &str) -> Result<Network, StartupError> {
+    match value.trim().to_ascii_lowercase().as_str() {
         "bitcoin" | "mainnet" => Ok(Network::Bitcoin),
         "testnet" => Ok(Network::Testnet),
+        "testnet4" => Ok(Network::Testnet4),
         "signet" => Ok(Network::Signet),
         "regtest" => Ok(Network::Regtest),
-        other => Err(format!("unsupported VTXORUN_BARK_NETWORK '{other}'").into()),
+        other => Err(format!("unsupported VTXORUN_BARK_NETWORK / VTXORUN_NETWORK '{other}'").into()),
     }
 }
 
-#[cfg(feature = "bark")]
-fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+fn network_from_env() -> Result<Network, StartupError> {
+    let raw = env_opt("VTXORUN_BARK_NETWORK")
+        .or_else(|| env_opt("VTXORUN_NETWORK"))
+        .unwrap_or_else(|| "signet".to_string());
+    parse_network(&raw)
+}
+
+#[derive(Debug, Clone)]
+struct SignerStartupConfig {
+    endpoint: Option<String>,
+    tls_ca: Option<PathBuf>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_domain: Option<String>,
+    keystore_path: Option<PathBuf>,
+}
+
+impl SignerStartupConfig {
+    fn from_env() -> Self {
+        Self {
+            endpoint: env_opt("VTXORUN_SIGNER_ENDPOINT"),
+            tls_ca: env_opt("VTXORUN_SIGNER_TLS_CA").map(PathBuf::from),
+            tls_cert: env_opt("VTXORUN_SIGNER_TLS_CERT").map(PathBuf::from),
+            tls_key: env_opt("VTXORUN_SIGNER_TLS_KEY").map(PathBuf::from),
+            tls_domain: env_opt("VTXORUN_SIGNER_TLS_DOMAIN"),
+            keystore_path: env_opt("VTXORUN_SIGNER_KEYSTORE_PATH").map(PathBuf::from),
+        }
     }
-    Ok(())
+}
+
+async fn build_policy_signer(
+    network: Network,
+    cfg: &SignerStartupConfig,
+    protection: Option<&KeyProtection>,
+) -> Result<Arc<dyn PolicySigner>, StartupError> {
+    if let Some(endpoint) = &cfg.endpoint {
+        let ep_cfg = SignerEndpointConfig::from_endpoint_and_tls_files(
+            endpoint,
+            cfg.tls_ca.as_deref(),
+            cfg.tls_cert.as_deref(),
+            cfg.tls_key.as_deref(),
+            cfg.tls_domain.clone(),
+        )?;
+        let remote = RemotePolicySigner::connect(ep_cfg).await?;
+        return Ok(Arc::new(remote));
+    }
+
+    if let Some(ks_path) = &cfg.keystore_path {
+        let prot = protection.ok_or(
+            "VTXORUN_SIGNER_KEYSTORE_PATH is set but no key protection is configured \
+             (set VTXORUN_KEY_ENCRYPTION_KEY_*, VTXORUN_KMS_UNWRAP_CMD, or VTXORUN_KEY_PASSPHRASE*)",
+        )?;
+        let keys = SignerKeyMaterial::load_encrypted(ks_path, prot)?;
+        return Ok(Arc::new(InProcessPolicySigner::new(
+            keys.policy_sk(),
+            keys.recovery_sk(),
+        )));
+    }
+
+    if network == Network::Bitcoin {
+        return Err(
+            "MAINNET SAFETY GUARD: refusing to start with hardcoded development signing keys on \
+             bitcoin mainnet; configure VTXORUN_SIGNER_ENDPOINT (recommended isolated vtxorun-signer) \
+             or VTXORUN_SIGNER_KEYSTORE_PATH with key encryption"
+                .into(),
+        );
+    }
+
+    eprintln!(
+        "WARNING: vtxorun-server is using hardcoded development signing keys (network={network:?}); \
+         DO NOT USE ON MAINNET"
+    );
+    let policy_sk = SecretKey::from_slice(&[0x11; 32])?;
+    let recovery_sk = SecretKey::from_slice(&[0x22; 32])?;
+    Ok(Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk)))
 }
 
 #[cfg(feature = "bark")]
-fn load_or_create_master_seed(root_dir: &Path) -> Result<[u8; 64], Box<dyn std::error::Error>> {
+fn load_or_create_master_seed(
+    root_dir: &Path,
+    network: Network,
+    master_keystore_path: Option<&Path>,
+    protection: Option<&KeyProtection>,
+) -> Result<[u8; 64], StartupError> {
     use bip39::Mnemonic;
 
     std::fs::create_dir_all(root_dir)?;
-    let mnemonic_path = root_dir.join("master_mnemonic");
-    let mnemonic = if mnemonic_path.exists() {
-        let contents = std::fs::read_to_string(&mnemonic_path).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
+    let plaintext_path = root_dir.join("master_mnemonic");
+
+    if network == Network::Bitcoin {
+        if plaintext_path.exists() {
+            return Err(format!(
+                "MAINNET SAFETY GUARD: refusing to run while plaintext master seed '{}' exists; \
+                 migrate to an encrypted keystore (master_mnemonic.enc.json) and securely delete the plaintext file",
+                plaintext_path.display()
+            )
+            .into());
+        }
+        if protection.is_none() {
+            return Err(
+                "MAINNET SAFETY GUARD: refusing to store or load an unencrypted master_mnemonic on \
+                 bitcoin mainnet; configure VTXORUN_KEY_ENCRYPTION_KEY_*, VTXORUN_KMS_UNWRAP_CMD, \
+                 or VTXORUN_KEY_PASSPHRASE*"
+                    .into(),
+            );
+        }
+    }
+
+    let use_encrypted = master_keystore_path.is_some() || protection.is_some();
+    let mnemonic = if use_encrypted {
+        let prot = protection.ok_or(
+            "VTXORUN_MASTER_KEYSTORE_PATH is set but no key protection is configured \
+             (set VTXORUN_KEY_ENCRYPTION_KEY_*, VTXORUN_KMS_UNWRAP_CMD, or VTXORUN_KEY_PASSPHRASE*)",
+        )?;
+        let enc_path = master_keystore_path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root_dir.join("master_mnemonic.enc.json"));
+        if enc_path.exists() {
+            let mat = MasterMnemonicMaterial::load_encrypted(&enc_path, prot)?;
+            Mnemonic::from_str(mat.as_str()).map_err(|e| {
                 format!(
-                    "failed to read master mnemonic {}: {e}",
-                    mnemonic_path.display()
-                ),
+                    "invalid encrypted master mnemonic in {}: {e}",
+                    enc_path.display()
+                )
+            })?
+        } else {
+            let mnemonic = Mnemonic::generate(24)
+                .map_err(|e| format!("failed to generate master mnemonic: {e}"))?;
+            let mat = MasterMnemonicMaterial::new(mnemonic.to_string())?;
+            mat.save_encrypted(&enc_path, prot)?;
+            mnemonic
+        }
+    } else if plaintext_path.exists() {
+        let contents = std::fs::read_to_string(&plaintext_path).map_err(|e| {
+            format!(
+                "failed to read master mnemonic {}: {e}",
+                plaintext_path.display()
             )
         })?;
         Mnemonic::from_str(contents.trim()).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "invalid master mnemonic in {}: {e}",
-                    mnemonic_path.display()
-                ),
+            format!(
+                "invalid master mnemonic in {}: {e}",
+                plaintext_path.display()
             )
         })?
     } else {
-        let mnemonic = Mnemonic::generate(24).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("failed to generate master mnemonic: {e}"),
-            )
-        })?;
-        write_private_file(&mnemonic_path, &format!("{mnemonic}\n")).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "failed to persist master mnemonic {}: {e}",
-                    mnemonic_path.display()
-                ),
+        let mnemonic = Mnemonic::generate(24)
+            .map_err(|e| format!("failed to generate master mnemonic: {e}"))?;
+        write_private_file_atomic(&plaintext_path, &format!("{mnemonic}\n")).map_err(|e| {
+            format!(
+                "failed to persist master mnemonic {}: {e}",
+                plaintext_path.display()
             )
         })?;
         mnemonic
     };
+
     Ok(mnemonic.to_seed(""))
 }
 
-fn backend_config_from_env() -> Result<BackendConfig, Box<dyn std::error::Error>> {
+fn backend_config_from_env(
+    network: Network,
+    protection: Option<&KeyProtection>,
+) -> Result<BackendConfig, StartupError> {
+    let _ = (network, protection);
     match std::env::var("VTXORUN_BACKEND").as_deref() {
         Ok("bark") => {
             #[cfg(feature = "bark")]
             {
-                let network = parse_network(
-                    &std::env::var("VTXORUN_BARK_NETWORK")
-                        .or_else(|_| std::env::var("VTXORUN_NETWORK"))
-                        .unwrap_or_else(|_| "signet".to_string()),
-                )?;
-                let root_dir = std::path::PathBuf::from(
-                    std::env::var("VTXORUN_BARK_ROOT_DIR")
-                        .or_else(|_| std::env::var("VTXORUN_BARK_DATA_DIR"))
-                        .unwrap_or_else(|_| "bark-data".to_string()),
+                let root_dir = PathBuf::from(
+                    env_opt("VTXORUN_BARK_ROOT_DIR")
+                        .or_else(|| env_opt("VTXORUN_BARK_DATA_DIR"))
+                        .unwrap_or_else(|| "bark-data".to_string()),
                 );
-                let config_path = std::env::var("VTXORUN_BARK_CONFIG")
-                    .ok()
-                    .map(std::path::PathBuf::from);
-                let auto_refresh_mode = match std::env::var("VTXORUN_BARK_AUTO_REFRESH") {
-                    Ok(raw) if !raw.trim().is_empty() => AutoRefreshMode::from_str(&raw)?,
-                    _ => AutoRefreshMode::Delegated,
+                let config_path = env_opt("VTXORUN_BARK_CONFIG").map(PathBuf::from);
+                let auto_refresh_mode = match env_opt("VTXORUN_BARK_AUTO_REFRESH") {
+                    Some(raw) => AutoRefreshMode::from_str(&raw)?,
+                    None => AutoRefreshMode::Delegated,
                 };
-                let max_open_wallets = std::env::var("VTXORUN_MAX_OPEN_WALLETS")
-                    .ok()
+                let max_open_wallets = env_opt("VTXORUN_MAX_OPEN_WALLETS")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(vtxorun_core::bark_backend::DEFAULT_MAX_OPEN_WALLETS);
-                let master_seed = load_or_create_master_seed(&root_dir)?;
+                let master_keystore_path = env_opt("VTXORUN_MASTER_KEYSTORE_PATH").map(PathBuf::from);
+                let master_seed = load_or_create_master_seed(
+                    &root_dir,
+                    network,
+                    master_keystore_path.as_deref(),
+                    protection,
+                )?;
                 Ok(BackendConfig::Bark(BarkBackendConfig {
                     root_dir,
                     network,
@@ -151,23 +245,25 @@ fn backend_config_from_env() -> Result<BackendConfig, Box<dyn std::error::Error>
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let store_path = std::env::var("VTXORUN_STORE_PATH")
-        .unwrap_or_else(|_| "vtxorun-store.sqlite".to_string());
+async fn main() -> Result<(), StartupError> {
+    let network = network_from_env()?;
+    let protection = KeyProtection::from_env()?;
+    let signer_cfg = SignerStartupConfig::from_env();
+    let signer = build_policy_signer(network, &signer_cfg, protection.as_ref()).await?;
+
+    let store_path = env_opt("VTXORUN_STORE_PATH")
+        .unwrap_or_else(|| "vtxorun-store.sqlite".to_string());
     let store = Arc::new(SqliteStore::open(store_path.as_str())?);
     store.migrate().await?;
 
-    // Ephemeral dev keys for local daemon startup; production loads keys from KMS/HSM.
-    let policy_sk = SecretKey::from_slice(&[0x11; 32])?;
-    let recovery_sk = SecretKey::from_slice(&[0x22; 32])?;
-    let signer = Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk));
-
-    let wallet_provider = backend_config_from_env()?.build().await?;
+    let wallet_provider = backend_config_from_env(network, protection.as_ref())?
+        .build()
+        .await?;
     let manager = Arc::new(SessionManager::new(store, signer, wallet_provider));
     manager.reconcile_on_startup().await?;
 
     #[cfg(all(feature = "grpc-uds", unix))]
-    if let Ok(socket_path) = std::env::var("VTXORUN_UDS_SOCKET") {
+    if let Some(socket_path) = env_opt("VTXORUN_UDS_SOCKET") {
         let uds = vtxorun_server::grpc_uds::UdsServer::bind(&socket_path)?;
         let uds_manager = manager.clone();
         tokio::spawn(async move {
@@ -184,41 +280,104 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = router(manager);
 
-    let listen_addr = std::env::var("VTXORUN_LISTEN_ADDR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let listen_addr = env_opt("VTXORUN_LISTEN_ADDR")
         .unwrap_or_else(|| "127.0.0.1:8080".to_string());
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
-    println!("vtxorun-server listening on http://{listen_addr}");
+    println!("vtxorun-server listening on http://{listen_addr} (network={network:?})");
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-#[cfg(all(test, feature = "bark"))]
+#[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
 
+    fn empty_signer_cfg() -> SignerStartupConfig {
+        SignerStartupConfig {
+            endpoint: None,
+            tls_ca: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_domain: None,
+            keystore_path: None,
+        }
+    }
+
     #[test]
-    fn master_seed_is_persisted_and_reloaded_from_root_dir() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+    fn parse_network_supports_all_networks() {
+        assert_eq!(parse_network("bitcoin").unwrap(), Network::Bitcoin);
+        assert_eq!(parse_network("mainnet").unwrap(), Network::Bitcoin);
+        assert_eq!(parse_network("signet").unwrap(), Network::Signet);
+        assert_eq!(parse_network("testnet").unwrap(), Network::Testnet);
+        assert_eq!(parse_network("regtest").unwrap(), Network::Regtest);
+        assert!(parse_network("bogus").is_err());
+    }
+
+    #[tokio::test]
+    async fn mainnet_refuses_hardcoded_dev_signing_keys() {
+        let err = build_policy_signer(Network::Bitcoin, &empty_signer_cfg(), None)
+            .await
+            .err()
+            .expect("mainnet must refuse dev signing keys");
+        assert!(
+            err.to_string().contains("MAINNET SAFETY GUARD"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mainnet_accepts_encrypted_signer_keystore() {
+        let dir = std::env::temp_dir().join(format!(
+            "vtxorun-mainnet-signer-ks-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ks_path = dir.join("signer.enc.json");
+        let prot = KeyProtection::raw_kek([0x77; 32]);
+        let keys = SignerKeyMaterial::generate();
+        keys.save_encrypted(&ks_path, &prot).unwrap();
+
+        let mut cfg = empty_signer_cfg();
+        cfg.keystore_path = Some(ks_path);
+
+        let signer = build_policy_signer(Network::Bitcoin, &cfg, Some(&prot))
+            .await
+            .expect("mainnet should accept encrypted signer keystore");
+        assert_eq!(signer.policy_pubkey(), Some(keys.policy_pubkey()));
+        assert_eq!(signer.recovery_pubkey(), Some(keys.recovery_pubkey()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_signer_refuses_plaintext_http_endpoint() {
+        let mut cfg = empty_signer_cfg();
+        cfg.endpoint = Some("http://127.0.0.1:9000".to_string());
+        let err = build_policy_signer(Network::Bitcoin, &cfg, None)
+            .await
+            .err()
+            .expect("plaintext http:// signer endpoint must be rejected");
+        assert!(
+            err.to_string().contains("plaintext http:// is forbidden"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(feature = "bark")]
+    #[test]
+    fn master_seed_plaintext_on_signet_and_encrypted_required_on_mainnet() {
         let root_dir = std::env::temp_dir().join(format!(
-            "vtxorun-master-seed-test-{}-{nonce}",
-            std::process::id()
+            "vtxorun-master-seed-test-{}",
+            uuid::Uuid::new_v4()
         ));
 
-        let first = load_or_create_master_seed(&root_dir).unwrap();
+        // 1. Signet without encryption keeps dev plaintext master_mnemonic (0600)
+        let first = load_or_create_master_seed(&root_dir, Network::Signet, None, None).unwrap();
         let mnemonic_path = root_dir.join("master_mnemonic");
         assert!(mnemonic_path.exists());
         let persisted = std::fs::read_to_string(&mnemonic_path).unwrap();
         assert_eq!(persisted.lines().count(), 1);
         assert_eq!(persisted.split_whitespace().count(), 24);
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -229,19 +388,35 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
-
-        let second = load_or_create_master_seed(&root_dir).unwrap();
+        let second = load_or_create_master_seed(&root_dir, Network::Signet, None, None).unwrap();
         assert_eq!(first, second);
-        assert_eq!(
-            std::fs::read_to_string(&mnemonic_path).unwrap(),
-            persisted
-        );
+
+        // 2. Mainnet refuses when plaintext master_mnemonic is present
+        let prot = KeyProtection::raw_kek([0x55; 32]);
+        let err = load_or_create_master_seed(&root_dir, Network::Bitcoin, None, Some(&prot))
+            .unwrap_err();
+        assert!(err.to_string().contains("MAINNET SAFETY GUARD"));
+
+        // 3. Mainnet refuses when no encryption protection is provided
+        let mainnet_dir = std::env::temp_dir().join(format!(
+            "vtxorun-mainnet-seed-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let err2 = load_or_create_master_seed(&mainnet_dir, Network::Bitcoin, None, None)
+            .unwrap_err();
+        assert!(err2.to_string().contains("MAINNET SAFETY GUARD"));
+
+        // 4. Mainnet succeeds with encrypted keystore (0600) and reloads deterministically
+        let enc_seed_1 =
+            load_or_create_master_seed(&mainnet_dir, Network::Bitcoin, None, Some(&prot)).unwrap();
+        let enc_path = mainnet_dir.join("master_mnemonic.enc.json");
+        assert!(enc_path.exists());
+        assert!(!mainnet_dir.join("master_mnemonic").exists());
+        let enc_seed_2 =
+            load_or_create_master_seed(&mainnet_dir, Network::Bitcoin, None, Some(&prot)).unwrap();
+        assert_eq!(enc_seed_1, enc_seed_2);
 
         let _ = std::fs::remove_dir_all(&root_dir);
-    }
-
-    #[test]
-    fn parse_network_supports_signet() {
-        assert_eq!(parse_network("signet").unwrap(), Network::Signet);
+        let _ = std::fs::remove_dir_all(&mainnet_dir);
     }
 }

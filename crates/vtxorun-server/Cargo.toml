@@ -16,6 +16,7 @@ grpc-uds = ["dep:prost", "dep:tonic", "dep:tonic-prost", "dep:tokio-stream"]
 
 [dependencies]
 vtxorun-core = { path = "../vtxorun-core" }
+vtxorun-signer = { path = "../vtxorun-signer" }
 vtxorun-store = { path = "../vtxorun-store" }
 async-trait.workspace = true
 axum.workspace = true

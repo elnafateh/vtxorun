@@ -2,6 +2,7 @@
 members = [
     "crates/vtxorun-core",
     "crates/vtxorun-store",
+    "crates/vtxorun-signer",
     "crates/vtxorun-server",
     "crates/vtxorun-client",
 ]
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 async-trait = "0.1"
 axum = "0.7"
 bitcoin = { version = "0.32", features = ["serde"] }
+chacha20poly1305 = "0.10"
 lightning = { version = "0.2.0", default-features = false, features = ["std"] }
 lightning-invoice = "0.34"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -28,3 +30,4 @@ thiserror = "2.0"
 tokio = { version = "1.40", features = ["full"] }
 tracing = "0.1"
 uuid = { version = "1.11", features = ["v4", "serde"] }
+zeroize = "1.9"

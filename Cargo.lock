@@ -1016,6 +1016,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
+ "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -3866,15 +3867,18 @@ dependencies = [
  "async-trait",
  "bark-wallet",
  "bitcoin",
+ "chacha20poly1305",
  "lightning",
  "lightning-invoice",
  "lnurl-rs",
  "secp256k1 0.29.100",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3903,7 +3907,29 @@ dependencies = [
  "tracing",
  "uuid",
  "vtxorun-core",
+ "vtxorun-signer",
  "vtxorun-store",
+]
+
+[[package]]
+name = "vtxorun-signer"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bitcoin",
+ "prost",
+ "secp256k1 0.29.100",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+ "uuid",
+ "vtxorun-core",
 ]
 
 [[package]]

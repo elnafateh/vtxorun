@@ -1,7 +1,8 @@
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Errors returned by [`crate::PolicySigner`] during policy validation or signing.
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PolicyError {
     #[error("session {0} is not active (current status: {1})")]
     SessionNotActive(String, String),
