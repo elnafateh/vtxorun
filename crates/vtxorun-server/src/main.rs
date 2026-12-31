@@ -11,7 +11,8 @@ use vtxorun_core::{InProcessPolicySigner, KeyProtection, PolicySigner, SignerKey
 #[cfg(feature = "bark")]
 use vtxorun_server::BarkBackendConfig;
 use vtxorun_server::{
-    router_with_config, BackendConfig, MockBackendConfig, ServerSecurityConfig, SessionManager,
+    router_with_config_and_metrics, spawn_maintenance_worker, BackendConfig, MaintenanceConfig,
+    MockBackendConfig, ServerMetrics, ServerSecurityConfig, SessionManager,
     MIN_MAINNET_OPERATOR_TOKEN_BYTES,
 };
 use vtxorun_signer::{RemotePolicySigner, SignerEndpointConfig};
@@ -286,6 +287,8 @@ async fn main() -> Result<(), StartupError> {
     let security_cfg = ServerSecurityConfig::from_env()
         .map_err(|e| -> StartupError { e.into() })?;
     validate_security_config_for_network(network, &security_cfg)?;
+    let maintenance_cfg = MaintenanceConfig::from_env()
+        .map_err(|e| -> StartupError { e.into() })?;
 
     let protection = KeyProtection::from_env()?;
     let signer_cfg = SignerStartupConfig::from_env();
@@ -301,6 +304,20 @@ async fn main() -> Result<(), StartupError> {
         .await?;
     let manager = Arc::new(SessionManager::new(store, signer, wallet_provider));
     manager.reconcile_on_startup().await?;
+
+    let metrics = Arc::new(ServerMetrics::new());
+    if maintenance_cfg.is_enabled() {
+        let maint_mgr = manager.clone();
+        let maint_metrics = metrics.clone();
+        let _maint_handle = spawn_maintenance_worker(
+            maint_mgr,
+            maintenance_cfg.clone(),
+            maint_metrics,
+            async {
+                let _ = tokio::signal::ctrl_c().await;
+            },
+        );
+    }
 
     #[cfg(all(feature = "grpc-uds", unix))]
     if let Some(socket_path) = env_opt("VTXORUN_UDS_SOCKET") {
@@ -318,7 +335,7 @@ async fn main() -> Result<(), StartupError> {
         });
     }
 
-    let app = router_with_config(manager, security_cfg);
+    let app = router_with_config_and_metrics(manager, security_cfg, metrics);
 
     let listen_addr = env_opt("VTXORUN_LISTEN_ADDR")
         .unwrap_or_else(|| "127.0.0.1:8080".to_string());

@@ -23,8 +23,8 @@ use secp256k1::{Message, Secp256k1};
 use tokio::sync::{Mutex, OnceCell, RwLock};
 
 use crate::backend::{
-    ArkoorSendReceipt, ChainTip, LightningPayReceipt, RecoveryDrainReceipt, SessionRecoveryAuth,
-    SessionWallet, SessionWalletProvider, WalletMovementSummary,
+    ArkoorSendReceipt, ChainTip, ConsolidationReceipt, LightningPayReceipt, RecoveryDrainReceipt,
+    SessionRecoveryAuth, SessionWallet, SessionWalletProvider, WalletMovementSummary,
 };
 use crate::error::BackendError;
 use crate::kdf::{
@@ -1182,6 +1182,164 @@ impl SessionWallet for BarkSessionWallet {
         }
         out.sort_by_key(|m| m.movement_id);
         Ok(out)
+    }
+
+    async fn consolidate_vtxos(
+        &self,
+        min_vtxo_count: usize,
+        max_exit_depth: u16,
+        force: bool,
+    ) -> Result<ConsolidationReceipt, BackendError> {
+        let spendable = self
+            .wallet
+            .spendable_vtxos()
+            .await
+            .map_err(|e| BackendError::Internal(format!("bark spendable_vtxos failed: {e:#}")))?;
+        let vtxo_count = spendable.len();
+        let total_sats: u64 = spendable.iter().map(|v| v.amount().to_sat()).sum();
+        let current_max_depth: u16 = spendable.iter().map(|v| v.exit_depth).max().unwrap_or(0);
+
+        if vtxo_count == 0 {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count: 0,
+                total_sats: 0,
+                max_exit_depth: 0,
+                round_id: None,
+                mode: "noop".to_string(),
+                reason: Some("no spendable vTXOs to consolidate".to_string()),
+            });
+        }
+
+        // Never double-schedule if a round is already actively locking funds.
+        let bal = self.balance().await?;
+        if bal.pending_in_round_sats > 0 {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count,
+                total_sats,
+                max_exit_depth: current_max_depth,
+                round_id: None,
+                mode: "noop".to_string(),
+                reason: Some(format!(
+                    "round already in flight ({} sats locked)",
+                    bal.pending_in_round_sats
+                )),
+            });
+        }
+
+        let meets_threshold = (min_vtxo_count > 0 && vtxo_count >= min_vtxo_count)
+            || (max_exit_depth > 0 && current_max_depth >= max_exit_depth);
+
+        if !force && !meets_threshold {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count,
+                total_sats,
+                max_exit_depth: current_max_depth,
+                round_id: None,
+                mode: "noop".to_string(),
+                reason: Some("below consolidation thresholds".to_string()),
+            });
+        }
+
+        if force && vtxo_count == 1 && current_max_depth <= 2 {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count,
+                total_sats,
+                max_exit_depth: current_max_depth,
+                round_id: None,
+                mode: "noop".to_string(),
+                reason: Some("already consolidated into a single shallow vTXO".to_string()),
+            });
+        }
+
+        let ids: Vec<_> = spendable.iter().map(|v| v.id()).collect();
+        match self.auto_refresh_mode {
+            AutoRefreshMode::Delegated => {
+                let state = self
+                    .wallet
+                    .refresh_vtxos_delegated(ids)
+                    .await
+                    .map_err(|e| {
+                        BackendError::Unavailable(format!(
+                            "bark delegated consolidation failed: {e:#}"
+                        ))
+                    })?;
+                Ok(ConsolidationReceipt {
+                    triggered: state.is_some(),
+                    vtxo_count,
+                    total_sats,
+                    max_exit_depth: current_max_depth,
+                    round_id: state.as_ref().map(|s| s.id().to_string()),
+                    mode: "delegated".to_string(),
+                    reason: if state.is_none() {
+                        Some("bark reported no vTXOs eligible for delegated refresh".to_string())
+                    } else {
+                        None
+                    },
+                })
+            }
+            AutoRefreshMode::SelfSigned => {
+                let status = self.wallet.refresh_vtxos(ids).await.map_err(|e| {
+                    BackendError::Unavailable(format!(
+                        "bark self-signed consolidation failed: {e:#}"
+                    ))
+                })?;
+                Ok(ConsolidationReceipt {
+                    triggered: status.is_some(),
+                    vtxo_count,
+                    total_sats,
+                    max_exit_depth: current_max_depth,
+                    round_id: status.as_ref().map(|s| format!("{s:?}")),
+                    mode: "self-signed".to_string(),
+                    reason: if status.is_none() {
+                        Some("bark reported no vTXOs eligible for interactive refresh".to_string())
+                    } else {
+                        None
+                    },
+                })
+            }
+            AutoRefreshMode::Disabled => {
+                if !force {
+                    return Ok(ConsolidationReceipt {
+                        triggered: false,
+                        vtxo_count,
+                        total_sats,
+                        max_exit_depth: current_max_depth,
+                        round_id: None,
+                        mode: "disabled".to_string(),
+                        reason: Some(
+                            "auto_refresh_mode is disabled; pass force=true for manual consolidation"
+                                .to_string(),
+                        ),
+                    });
+                }
+                let state = self
+                    .wallet
+                    .refresh_vtxos_delegated(ids)
+                    .await
+                    .map_err(|e| {
+                        BackendError::Unavailable(format!(
+                            "bark manual consolidation failed: {e:#}"
+                        ))
+                    })?;
+                Ok(ConsolidationReceipt {
+                    triggered: state.is_some(),
+                    vtxo_count,
+                    total_sats,
+                    max_exit_depth: current_max_depth,
+                    round_id: state.as_ref().map(|s| s.id().to_string()),
+                    mode: "delegated".to_string(),
+                    reason: if state.is_none() {
+                        Some("bark reported no vTXOs eligible for delegated refresh".to_string())
+                    } else {
+                        None
+                    },
+                })
+            }
+        }
     }
 
     async fn shutdown(&self) -> Result<(), BackendError> {

@@ -12,8 +12,8 @@ pub mod treasury;
 pub mod types;
 
 pub use backend::{
-    ArkoorSendReceipt, ChainTip, LightningPayReceipt, RecoveryDrainReceipt, SessionRecoveryAuth,
-    SessionWallet, SessionWalletProvider, WalletMovementSummary,
+    ArkoorSendReceipt, ChainTip, ConsolidationReceipt, LightningPayReceipt, RecoveryDrainReceipt,
+    SessionRecoveryAuth, SessionWallet, SessionWalletProvider, WalletMovementSummary,
 };
 #[cfg(feature = "bark")]
 pub use bark::{

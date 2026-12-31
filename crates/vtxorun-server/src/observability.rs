@@ -18,6 +18,12 @@ pub struct ServerMetrics {
     auth_failures: Mutex<BTreeMap<&'static str, u64>>,
     rate_limited: Mutex<BTreeMap<&'static str, u64>>,
     http_timeouts: AtomicU64,
+    maintenance_ticks: AtomicU64,
+    maintenance_sessions_synced: AtomicU64,
+    maintenance_sessions_skipped_busy: AtomicU64,
+    maintenance_consolidations: AtomicU64,
+    maintenance_recoveries_settled: AtomicU64,
+    maintenance_errors: AtomicU64,
 }
 
 impl ServerMetrics {
@@ -67,6 +73,27 @@ impl ServerMetrics {
 
     pub fn record_timeout(&self) {
         self.http_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_maintenance_tick(
+        &self,
+        sessions_synced: usize,
+        sessions_skipped_busy: usize,
+        consolidations_triggered: usize,
+        recoveries_settled: usize,
+        errors: usize,
+    ) {
+        self.maintenance_ticks.fetch_add(1, Ordering::Relaxed);
+        self.maintenance_sessions_synced
+            .fetch_add(sessions_synced as u64, Ordering::Relaxed);
+        self.maintenance_sessions_skipped_busy
+            .fetch_add(sessions_skipped_busy as u64, Ordering::Relaxed);
+        self.maintenance_consolidations
+            .fetch_add(consolidations_triggered as u64, Ordering::Relaxed);
+        self.maintenance_recoveries_settled
+            .fetch_add(recoveries_settled as u64, Ordering::Relaxed);
+        self.maintenance_errors
+            .fetch_add(errors as u64, Ordering::Relaxed);
     }
 
     /// Renders metrics in standard Prometheus `0.0.4` text format.
@@ -230,6 +257,54 @@ impl ServerMetrics {
             out.push_str("# TYPE vtxorun_onchain_cpfp_balance_sats gauge\n");
             let _ = writeln!(out, "vtxorun_onchain_cpfp_balance_sats {}", info.balance_sats);
         }
+
+        out.push_str("# HELP vtxorun_maintenance_ticks_total Completed background maintenance ticks.\n");
+        out.push_str("# TYPE vtxorun_maintenance_ticks_total counter\n");
+        let _ = writeln!(
+            out,
+            "vtxorun_maintenance_ticks_total {}",
+            self.maintenance_ticks.load(Ordering::Relaxed)
+        );
+
+        out.push_str("# HELP vtxorun_maintenance_sessions_synced_total Sessions synced by background maintenance.\n");
+        out.push_str("# TYPE vtxorun_maintenance_sessions_synced_total counter\n");
+        let _ = writeln!(
+            out,
+            "vtxorun_maintenance_sessions_synced_total {}",
+            self.maintenance_sessions_synced.load(Ordering::Relaxed)
+        );
+
+        out.push_str("# HELP vtxorun_maintenance_sessions_skipped_busy_total Sessions skipped by maintenance because a live operation held the session lock.\n");
+        out.push_str("# TYPE vtxorun_maintenance_sessions_skipped_busy_total counter\n");
+        let _ = writeln!(
+            out,
+            "vtxorun_maintenance_sessions_skipped_busy_total {}",
+            self.maintenance_sessions_skipped_busy.load(Ordering::Relaxed)
+        );
+
+        out.push_str("# HELP vtxorun_consolidations_triggered_total Automatic vTXO consolidation rounds triggered.\n");
+        out.push_str("# TYPE vtxorun_consolidations_triggered_total counter\n");
+        let _ = writeln!(
+            out,
+            "vtxorun_consolidations_triggered_total {}",
+            self.maintenance_consolidations.load(Ordering::Relaxed)
+        );
+
+        out.push_str("# HELP vtxorun_maintenance_recoveries_settled_total Closing sessions settled to CLOSED by background maintenance.\n");
+        out.push_str("# TYPE vtxorun_maintenance_recoveries_settled_total counter\n");
+        let _ = writeln!(
+            out,
+            "vtxorun_maintenance_recoveries_settled_total {}",
+            self.maintenance_recoveries_settled.load(Ordering::Relaxed)
+        );
+
+        out.push_str("# HELP vtxorun_maintenance_errors_total Background maintenance errors encountered.\n");
+        out.push_str("# TYPE vtxorun_maintenance_errors_total counter\n");
+        let _ = writeln!(
+            out,
+            "vtxorun_maintenance_errors_total {}",
+            self.maintenance_errors.load(Ordering::Relaxed)
+        );
 
         out
     }

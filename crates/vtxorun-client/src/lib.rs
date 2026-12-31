@@ -17,9 +17,9 @@ use vtxorun_core::{
     compute_lightning_address_pay_intent_digest, compute_lightning_pay_intent_digest,
     compute_recovery_intent_digest, compute_session_read_auth_digest, compute_spend_intent_digest,
     parse_and_verify_bolt11_ignoring_expiry, parse_and_verify_bolt12_offer_ignoring_expiry,
-    parse_and_verify_lightning_address, parse_www_authenticate, Destination, DustChangeWarning,
-    L402Scheme, LightningPaymentStatus, PendingRoundSummary, RecoveryMode, RecoveryStatus, Session,
-    SessionBalance, SessionId, WalletVtxoSummary,
+    parse_and_verify_lightning_address, parse_www_authenticate, ConsolidationReceipt, Destination,
+    DustChangeWarning, L402Scheme, LightningPaymentStatus, PendingRoundSummary, RecoveryMode,
+    RecoveryStatus, Session, SessionBalance, SessionId, WalletVtxoSummary,
 };
 
 #[derive(Debug, Error)]
@@ -402,6 +402,22 @@ impl VtxorunClient {
         let req = self
             .http
             .post(format!("{}/v1/sessions/{session_id}/resume", self.base_url));
+        let resp = self.attach_operator_auth(req).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn consolidate_session(
+        &self,
+        session_id: &str,
+        force: bool,
+    ) -> Result<ConsolidationReceipt, ClientError> {
+        let req = self
+            .http
+            .post(format!(
+                "{}/v1/sessions/{session_id}/consolidate",
+                self.base_url
+            ))
+            .json(&serde_json::json!({ "force": force }));
         let resp = self.attach_operator_auth(req).send().await?;
         Self::parse_response(resp).await
     }

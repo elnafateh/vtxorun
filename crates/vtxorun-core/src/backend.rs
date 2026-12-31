@@ -82,6 +82,27 @@ pub struct WalletMovementSummary {
     pub payment_hash_hex: Option<String>,
 }
 
+/// Receipt returned after evaluating or triggering a vTXO consolidation refresh on a session wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsolidationReceipt {
+    /// Whether a consolidation round/refresh was actually triggered.
+    pub triggered: bool,
+    /// Number of spendable vTXOs evaluated (or included in the consolidation).
+    pub vtxo_count: usize,
+    /// Total spendable satoshis across the evaluated vTXOs.
+    pub total_sats: u64,
+    /// Maximum `exit_depth` observed among the spendable vTXOs prior to consolidation.
+    pub max_exit_depth: u16,
+    /// Round identifier returned by the wallet when a round was scheduled/completed.
+    #[serde(default)]
+    pub round_id: Option<String>,
+    /// Consolidation mode executed (`delegated`, `self-signed`, `disabled`, or `noop`).
+    pub mode: String,
+    /// Human-readable reason when `triggered == false`.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// Dedicated per-session Ark wallet abstraction (backed 1:1 by a `bark::Wallet` in production
 /// or a per-session `MockSessionWallet` in tests).
 ///
@@ -190,6 +211,25 @@ pub trait SessionWallet: Send + Sync {
         &self,
         after_movement_id: Option<u64>,
     ) -> Result<Vec<WalletMovementSummary>, BackendError>;
+
+    /// Consolidates fragmented or deep `exit_depth` spendable vTXOs into a fresh shallow vTXO
+    /// via Bark's native delegated or self-signed round refresh (never mutating `spent_sats`).
+    async fn consolidate_vtxos(
+        &self,
+        _min_vtxo_count: usize,
+        _max_exit_depth: u16,
+        _force: bool,
+    ) -> Result<ConsolidationReceipt, BackendError> {
+        Ok(ConsolidationReceipt {
+            triggered: false,
+            vtxo_count: 0,
+            total_sats: 0,
+            max_exit_depth: 0,
+            round_id: None,
+            mode: "noop".to_string(),
+            reason: Some("consolidation not supported by backend".to_string()),
+        })
+    }
 
     /// Flushes scheduled refreshes (if any) and cleanly shuts down wallet background tasks.
     async fn shutdown(&self) -> Result<(), BackendError> {

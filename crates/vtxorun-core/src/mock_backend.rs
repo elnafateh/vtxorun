@@ -8,8 +8,8 @@ use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
 
 use crate::backend::{
-    ArkoorSendReceipt, ChainTip, LightningPayReceipt, RecoveryDrainReceipt, SessionRecoveryAuth,
-    SessionWallet, SessionWalletProvider, WalletMovementSummary,
+    ArkoorSendReceipt, ChainTip, ConsolidationReceipt, LightningPayReceipt, RecoveryDrainReceipt,
+    SessionRecoveryAuth, SessionWallet, SessionWalletProvider, WalletMovementSummary,
 };
 use crate::error::BackendError;
 use crate::kdf::{derive_session_bark_seed, validate_session_id_for_path};
@@ -303,6 +303,17 @@ impl MockWalletProvider {
         amount_sats: u64,
         expiry_height: u32,
     ) -> OutPoint {
+        self.fund_spendable_with_depth(session_id, amount_sats, expiry_height, 0)
+    }
+
+    /// Funds a confirmed, spendable vTXO with an explicit `exit_depth` (useful for consolidation tests).
+    pub fn fund_spendable_with_depth(
+        &self,
+        session_id: &SessionId,
+        amount_sats: u64,
+        expiry_height: u32,
+        exit_depth: u16,
+    ) -> OutPoint {
         let ws = self.ensure_wallet_state(session_id);
         let mut guard = ws.write().expect("wallet lock poisoned");
         let outpoint = guard.next_outpoint("fund");
@@ -311,7 +322,7 @@ impl MockWalletProvider {
             outpoint,
             amount_sats,
             expiry_height,
-            exit_depth: 0,
+            exit_depth,
             user_pubkey,
             bucket: MockVtxoBucket::Spendable,
         });
@@ -1447,6 +1458,125 @@ impl SessionWallet for MockSessionWallet {
             .filter(|m| m.movement_id > threshold)
             .cloned()
             .collect())
+    }
+
+    async fn consolidate_vtxos(
+        &self,
+        min_vtxo_count: usize,
+        max_exit_depth: u16,
+        force: bool,
+    ) -> Result<ConsolidationReceipt, BackendError> {
+        let tip_height = self
+            .global
+            .read()
+            .map_err(|_| BackendError::Internal("provider lock poisoned".into()))?
+            .tip
+            .height;
+        let mut guard = self
+            .wallet
+            .write()
+            .map_err(|_| BackendError::Internal("wallet lock poisoned".into()))?;
+
+        let pending_in_round: u64 = guard
+            .vtxos
+            .iter()
+            .filter(|v| v.bucket == MockVtxoBucket::PendingInRound)
+            .map(|v| v.amount_sats)
+            .sum();
+
+        let spendable_indices: Vec<usize> = guard
+            .vtxos
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.bucket == MockVtxoBucket::Spendable)
+            .map(|(idx, _)| idx)
+            .collect();
+        let vtxo_count = spendable_indices.len();
+        let total_sats: u64 = spendable_indices
+            .iter()
+            .map(|&idx| guard.vtxos[idx].amount_sats)
+            .sum();
+        let current_max_depth: u16 = spendable_indices
+            .iter()
+            .map(|&idx| guard.vtxos[idx].exit_depth)
+            .max()
+            .unwrap_or(0);
+
+        if vtxo_count == 0 {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count: 0,
+                total_sats: 0,
+                max_exit_depth: 0,
+                round_id: None,
+                mode: "noop".to_string(),
+                reason: Some("no spendable vTXOs to consolidate".to_string()),
+            });
+        }
+        if pending_in_round > 0 {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count,
+                total_sats,
+                max_exit_depth: current_max_depth,
+                round_id: None,
+                mode: "noop".to_string(),
+                reason: Some(format!(
+                    "round already in flight ({pending_in_round} sats locked)"
+                )),
+            });
+        }
+
+        let meets_threshold = (min_vtxo_count > 0 && vtxo_count >= min_vtxo_count)
+            || (max_exit_depth > 0 && current_max_depth >= max_exit_depth);
+        if !force && !meets_threshold {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count,
+                total_sats,
+                max_exit_depth: current_max_depth,
+                round_id: None,
+                mode: "noop".to_string(),
+                reason: Some("below consolidation thresholds".to_string()),
+            });
+        }
+        if force && vtxo_count == 1 && current_max_depth <= 2 {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count,
+                total_sats,
+                max_exit_depth: current_max_depth,
+                round_id: None,
+                mode: "noop".to_string(),
+                reason: Some("already consolidated into a single shallow vTXO".to_string()),
+            });
+        }
+
+        for idx in spendable_indices {
+            guard.vtxos[idx].bucket = MockVtxoBucket::Spent;
+        }
+        let fresh_outpoint = guard.next_outpoint("consolidate");
+        let rotated_pk = guard.next_pubkey();
+        guard.vtxos.push(MockVtxo {
+            outpoint: fresh_outpoint,
+            amount_sats: total_sats,
+            expiry_height: tip_height.saturating_add(144),
+            exit_depth: 2,
+            user_pubkey: rotated_pk,
+            bucket: MockVtxoBucket::Spendable,
+        });
+        guard.movement_counter += 1;
+        let mid = guard.movement_counter;
+        let round_id = format!("mock-consolidate-{mid}");
+        Ok(ConsolidationReceipt {
+            triggered: true,
+            vtxo_count,
+            total_sats,
+            max_exit_depth: current_max_depth,
+            round_id: Some(round_id),
+            mode: "delegated".to_string(),
+            reason: None,
+        })
     }
 }
 

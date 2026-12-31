@@ -31,6 +31,7 @@ COMMANDS:
   session sync --session <id>
   session pause --session <id>
   session resume --session <id>
+  session consolidate --session <id> [--if-needed]
   session close --session <id> [--reason <text>]
   session recover --session <id> [--mode auto|cooperative_offboard|unilateral_exit] [--fee-rate <sat_vb>] [--idem <key>]
   spend --session <id> --to <tark1...> --amount <sats> [--allow-dust-change] [--idem <key>]
@@ -142,7 +143,7 @@ async fn run() -> Result<(), String> {
         if args[i].starts_with("--") {
             let is_bool = matches!(
                 args[i].as_str(),
-                "--allow-dust-change" | "--no-wait" | "--help"
+                "--allow-dust-change" | "--no-wait" | "--if-needed" | "--help"
             );
             i += if is_bool { 1 } else { 2 };
         } else {
@@ -257,6 +258,16 @@ async fn run() -> Result<(), String> {
                         .await
                         .map_err(|e| e.to_string())?;
                     println!("{}", serde_json::to_string_pretty(&s).unwrap());
+                    Ok(())
+                }
+                "consolidate" => {
+                    let sid = require_opt(&args, "--session")?;
+                    let force = !has_flag(&args, "--if-needed");
+                    let receipt = client
+                        .consolidate_session(&sid, force)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
                     Ok(())
                 }
                 "close" => {

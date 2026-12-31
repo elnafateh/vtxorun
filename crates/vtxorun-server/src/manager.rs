@@ -12,8 +12,9 @@ use vtxorun_core::{
     compute_recovery_intent_digest_hex, compute_spend_intent_digest_hex, derive_treasury,
     parse_and_verify_bolt11_ignoring_expiry, parse_and_verify_bolt12_offer_ignoring_expiry,
     parse_and_verify_lightning_address, parse_www_authenticate, validate_macaroon,
-    validate_session_id_for_path, BackendError, DecisionId, DecisionOutcome, Destination,
-    DustChangeWarning, ExitFloorPolicy, InflightOpKind, L402Scheme, LightningPayTarget,
+    validate_session_id_for_path, BackendError, ConsolidationReceipt, DecisionId, DecisionOutcome,
+    Destination, DustChangeWarning, ExitFloorPolicy, InflightOpKind, L402Scheme,
+    LightningPayTarget,
     LightningPaymentStatus, OnchainCpfpInfo, ParsedBolt11Invoice, ParsedBolt12Offer,
     ParsedLightningAddress, PendingRoundSummary, PolicyAction, PolicyDecision, PolicyError,
     PolicyLock, PolicySigner, RecoveryMode, RecoveryStatus, Session, SessionBalance, SessionId,
@@ -254,6 +255,46 @@ pub struct RecoverSessionCommand {
     pub mode: RecoveryMode,
     pub fee_rate_sat_vb: Option<u64>,
     pub idempotency_key: String,
+}
+
+/// Thresholds governing automatic and threshold-checked vTXO consolidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsolidationPolicy {
+    /// Consolidate when a session has at least this many spendable vTXOs.
+    pub min_vtxo_count: usize,
+    /// Consolidate when any spendable vTXO has `exit_depth >= max_exit_depth`.
+    pub max_exit_depth: u16,
+}
+
+impl Default for ConsolidationPolicy {
+    fn default() -> Self {
+        Self {
+            min_vtxo_count: 8,
+            max_exit_depth: 12,
+        }
+    }
+}
+
+/// Summary produced by one pass of [`SessionManager::run_maintenance_tick`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceTickReport {
+    pub sessions_scanned: usize,
+    pub sessions_synced: usize,
+    pub sessions_skipped_busy: usize,
+    pub sessions_activated: usize,
+    pub consolidations_triggered: usize,
+    pub recoveries_settled: usize,
+    pub errors: usize,
+}
+
+#[derive(Debug, Default)]
+struct SingleMaintenanceOutcome {
+    synced: bool,
+    skipped_busy: bool,
+    activated: bool,
+    consolidated: bool,
+    recovery_settled: bool,
+    error: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1236,6 +1277,238 @@ impl SessionManager {
             .await?;
         self.maybe_unload_wallet(&session, &wallet_balance).await;
         Ok(details)
+    }
+
+    /// Consolidates fragmented or deep `exit_depth` spendable vTXOs for a session into a fresh
+    /// shallow vTXO via Bark's native refresh round (never mutating `spent_sats` or `reserved_sats`).
+    pub async fn consolidate_session(
+        &self,
+        session_id: &SessionId,
+        force: bool,
+        policy: ConsolidationPolicy,
+    ) -> Result<ConsolidationReceipt, VtxorunError> {
+        let lock = self.session_lock(session_id);
+        let _guard = lock.lock().await;
+        let session = self
+            .store
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| VtxorunError::SessionNotFound(session_id.0.clone()))?;
+
+        if matches!(
+            session.status,
+            SessionStatus::Closing | SessionStatus::Closed | SessionStatus::ExpiredRecovery
+        ) {
+            return Err(VtxorunError::InvalidRequest(format!(
+                "cannot consolidate session {} in status {}",
+                session_id.0,
+                session.status.as_str()
+            )));
+        }
+
+        if let Some(inflight) = self.store.get_inflight_operation(session_id).await? {
+            return Err(VtxorunError::InflightConflict(format!(
+                "cannot consolidate session {} while {} operation ({}) is in flight",
+                session_id.0,
+                inflight.op_kind.as_str(),
+                inflight.idempotency_key
+            )));
+        }
+
+        let wallet = self.wallet_provider.open_wallet(session_id).await?;
+        let receipt = wallet
+            .consolidate_vtxos(policy.min_vtxo_count, policy.max_exit_depth, force)
+            .await?;
+        Ok(receipt)
+    }
+
+    /// Executes one bounded-concurrency background maintenance pass across all non-closed sessions:
+    /// - Uses non-blocking `try_lock()` per session so live spends/payments are never stalled.
+    /// - Reconciles in-flight operations (pending HTLCs / interrupted spends).
+    /// - Syncs each wallet natively (advancing boards, delegated rounds, offboards, and exits).
+    /// - Pessimistically activates `PENDING_FUNDING -> ACTIVE` when spendable balance arrives.
+    /// - Triggers threshold-based vTXO consolidation on `ACTIVE`/`PAUSED` sessions.
+    /// - Settles `CLOSING -> CLOSED` and unloads wallets once drained to 0 sats.
+    pub async fn run_maintenance_tick(
+        self: &Arc<Self>,
+        policy: ConsolidationPolicy,
+        max_concurrency: usize,
+    ) -> Result<MaintenanceTickReport, VtxorunError> {
+        let sessions = self
+            .store
+            .list_sessions_by_status(&[
+                SessionStatus::PendingFunding,
+                SessionStatus::Active,
+                SessionStatus::Paused,
+                SessionStatus::Closing,
+                SessionStatus::ExpiredRecovery,
+            ])
+            .await?;
+
+        let mut report = MaintenanceTickReport {
+            sessions_scanned: sessions.len(),
+            ..MaintenanceTickReport::default()
+        };
+        if sessions.is_empty() {
+            return Ok(report);
+        }
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+        let mut handles = Vec::with_capacity(sessions.len());
+
+        for session in sessions {
+            let mgr = Arc::clone(self);
+            let sem = Arc::clone(&semaphore);
+            let sid = session.session_id.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                Some(mgr.maintain_single_session(&sid, policy).await)
+            }));
+        }
+
+        for handle in handles {
+            match handle.await {
+                Ok(Some(outcome)) => {
+                    report.sessions_synced += usize::from(outcome.synced);
+                    report.sessions_skipped_busy += usize::from(outcome.skipped_busy);
+                    report.sessions_activated += usize::from(outcome.activated);
+                    report.consolidations_triggered += usize::from(outcome.consolidated);
+                    report.recoveries_settled += usize::from(outcome.recovery_settled);
+                    report.errors += usize::from(outcome.error);
+                }
+                Ok(None) | Err(_) => {
+                    report.errors += 1;
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    async fn maintain_single_session(
+        &self,
+        session_id: &SessionId,
+        policy: ConsolidationPolicy,
+    ) -> SingleMaintenanceOutcome {
+        let lock = self.session_lock(session_id);
+        let Ok(_guard) = lock.try_lock() else {
+            return SingleMaintenanceOutcome {
+                skipped_busy: true,
+                ..Default::default()
+            };
+        };
+
+        let mut outcome = SingleMaintenanceOutcome::default();
+        let now = self.clock.now_unix_secs();
+
+        let Ok(Some(mut session)) = self.store.get_session(session_id).await else {
+            return outcome;
+        };
+
+        let wallet = match self.wallet_provider.open_wallet(session_id).await {
+            Ok(w) => w,
+            Err(_) => {
+                outcome.error = true;
+                return outcome;
+            }
+        };
+
+        if self
+            .reconcile_inflight_locked(session_id, wallet.as_ref(), now)
+            .await
+            .is_err()
+        {
+            outcome.error = true;
+        }
+
+        if wallet.sync().await.is_err() {
+            outcome.error = true;
+            return outcome;
+        }
+        outcome.synced = true;
+
+        let wallet_balance = match wallet.balance().await {
+            Ok(b) => b,
+            Err(_) => {
+                outcome.error = true;
+                return outcome;
+            }
+        };
+
+        // Pessimistic activation for newly funded PENDING_FUNDING sessions
+        if session.status == SessionStatus::PendingFunding
+            && !session.is_expired_at(now)
+            && wallet_balance.spendable_sats > 0
+        {
+            match self
+                .store
+                .update_session_status(
+                    session_id,
+                    SessionStatus::PendingFunding,
+                    SessionStatus::Active,
+                    now,
+                )
+                .await
+            {
+                Ok(updated) => {
+                    session = updated;
+                    outcome.activated = true;
+                }
+                Err(_) => {
+                    outcome.error = true;
+                }
+            }
+        } else if let Ok(Some(reloaded)) = self.store.get_session(session_id).await {
+            session = reloaded;
+        }
+
+        let has_inflight = self
+            .store
+            .get_inflight_operation(session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+
+        // Automatic threshold-based consolidation on idle ACTIVE/PAUSED sessions
+        if matches!(session.status, SessionStatus::Active | SessionStatus::Paused) && !has_inflight
+        {
+            match wallet
+                .consolidate_vtxos(policy.min_vtxo_count, policy.max_exit_depth, false)
+                .await
+            {
+                Ok(receipt) if receipt.triggered => {
+                    outcome.consolidated = true;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    outcome.error = true;
+                }
+            }
+        }
+
+        // Settle CLOSING sessions once a parked offboard or maturing exit has fully drained to 0
+        if session.status == SessionStatus::Closing && wallet_balance.total_sats() == 0 {
+            let exit_summary = wallet.exit_summary().await.unwrap_or_default();
+            if exit_summary.active_exits == 0 && exit_summary.claimable_exits == 0 {
+                if self
+                    .store
+                    .commit_session_recovery(session_id, true, None, now)
+                    .await
+                    .is_ok()
+                {
+                    outcome.recovery_settled = true;
+                    if let Ok(Some(reloaded)) = self.store.get_session(session_id).await {
+                        session = reloaded;
+                    }
+                } else {
+                    outcome.error = true;
+                }
+            }
+        }
+
+        self.maybe_unload_wallet(&session, &wallet_balance).await;
+        outcome
     }
 
     /// Pauses an `ACTIVE` session (prevents spending while preserving top-up isolation).

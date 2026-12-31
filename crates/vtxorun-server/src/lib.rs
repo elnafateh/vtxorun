@@ -1,6 +1,7 @@
 pub mod backend;
 #[cfg(all(feature = "grpc-uds", unix))]
 pub mod grpc_uds;
+pub mod maintenance;
 pub mod manager;
 pub mod observability;
 pub mod security;
@@ -30,9 +31,14 @@ pub use backend::BarkBackendConfig;
 pub use backend::{BackendConfig, MockBackendConfig};
 #[cfg(all(feature = "grpc-uds", unix))]
 pub use grpc_uds::{proto as grpc_proto, ControlPlaneClient, ControlPlaneServer, UdsServer};
+pub use maintenance::{
+    spawn_maintenance_worker, MaintenanceConfig, DEFAULT_MAINTENANCE_CONCURRENCY,
+    DEFAULT_MAINTENANCE_INTERVAL_SECS,
+};
 pub use manager::{
-    AuthorizeSpendCommand, Clock, CreateSessionCommand, LightningPaymentAuthorization,
-    PayLightningCommand, PolicyCoSignArtifact, RecoverSessionCommand, RecoverySweepAuthorization,
+    AuthorizeSpendCommand, Clock, ConsolidationPolicy, CreateSessionCommand,
+    LightningPaymentAuthorization, MaintenanceTickReport, PayLightningCommand,
+    PolicyCoSignArtifact, RecoverSessionCommand, RecoverySweepAuthorization,
     ResolvedLightningTarget, SessionDetails, SessionManager, SpendAuthorization, SystemClock,
 };
 pub use observability::ServerMetrics;
@@ -129,6 +135,18 @@ pub struct PayLightningRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloseSessionRequest {
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidateSessionRequest {
+    /// Defaults to `true` for manual operator consolidation calls.
+    #[serde(default)]
+    pub force: Option<bool>,
+    #[serde(default)]
+    pub min_vtxo_count: Option<usize>,
+    #[serde(default)]
+    pub max_exit_depth: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +285,24 @@ async fn resume_session(
 ) -> Result<Json<vtxorun_core::Session>, ApiError> {
     let session = mgr.resume_session(&SessionId(session_id)).await?;
     Ok(Json(session))
+}
+
+async fn consolidate_session(
+    State(mgr): State<Arc<SessionManager>>,
+    Path(session_id): Path<String>,
+    body: Option<Json<ConsolidateSessionRequest>>,
+) -> Result<Json<vtxorun_core::ConsolidationReceipt>, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let defaults = ConsolidationPolicy::default();
+    let force = req.force.unwrap_or(true);
+    let policy = ConsolidationPolicy {
+        min_vtxo_count: req.min_vtxo_count.unwrap_or(defaults.min_vtxo_count),
+        max_exit_depth: req.max_exit_depth.unwrap_or(defaults.max_exit_depth),
+    };
+    let receipt = mgr
+        .consolidate_session(&SessionId(session_id), force, policy)
+        .await?;
+    Ok(Json(receipt))
 }
 
 async fn create_session(
@@ -618,8 +654,17 @@ pub fn router(manager: Arc<SessionManager>) -> Router {
 /// agent-signed session read/sync auth, token-bucket rate limiting, body size limits,
 /// request timeouts, security headers, structured JSON logging, and Prometheus `/metrics`.
 pub fn router_with_config(manager: Arc<SessionManager>, config: ServerSecurityConfig) -> Router {
+    router_with_config_and_metrics(manager, config, Arc::new(ServerMetrics::new()))
+}
+
+/// Same as [`router_with_config`], sharing a caller-provided [`ServerMetrics`] instance
+/// (e.g. so the background maintenance worker and `/metrics` endpoint report to the same registry).
+pub fn router_with_config_and_metrics(
+    manager: Arc<SessionManager>,
+    config: ServerSecurityConfig,
+    metrics: Arc<ServerMetrics>,
+) -> Router {
     let max_body_bytes = config.max_body_bytes;
-    let metrics = Arc::new(ServerMetrics::new());
     let sec = SecurityState::new(manager.clone(), config, metrics);
 
     let public_routes = Router::new().route("/health", get(health));
@@ -641,6 +686,10 @@ pub fn router_with_config(manager: Arc<SessionManager>, config: ServerSecurityCo
         )
         .route("/v1/sessions/:session_id/pause", post(pause_session))
         .route("/v1/sessions/:session_id/resume", post(resume_session))
+        .route(
+            "/v1/sessions/:session_id/consolidate",
+            post(consolidate_session),
+        )
         .route("/v1/sessions/:session_id/close", post(close_session))
         .with_state(manager.clone())
         .route_layer(middleware::from_fn_with_state(
