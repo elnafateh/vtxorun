@@ -1421,11 +1421,17 @@ impl SessionManager {
             outcome.error = true;
         }
 
-        if wallet.sync().await.is_err() {
-            outcome.error = true;
-            return outcome;
+        // Bound background wallet sync so a slow ASP/Esplora call never holds the session lock
+        // past the HTTP request timeout (60s).
+        match tokio::time::timeout(std::time::Duration::from_secs(40), wallet.sync()).await {
+            Ok(Ok(())) => {
+                outcome.synced = true;
+            }
+            Ok(Err(_)) | Err(_) => {
+                outcome.error = true;
+                return outcome;
+            }
         }
-        outcome.synced = true;
 
         let wallet_balance = match wallet.balance().await {
             Ok(b) => b,

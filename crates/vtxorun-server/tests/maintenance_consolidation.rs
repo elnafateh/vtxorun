@@ -314,3 +314,118 @@ async fn background_maintenance_worker_activates_consolidates_by_count_and_depth
     assert!(metrics_text.contains("vtxorun_consolidations_triggered_total 2"));
     assert!(metrics_text.contains("vtxorun_maintenance_errors_total 0"));
 }
+
+#[tokio::test]
+async fn consolidation_skips_immediate_delegated_round_but_ignores_future_expiry_schedule() {
+    let secp = Secp256k1::new();
+    let policy_sk = SecretKey::from_slice(&[0x11; 32]).unwrap();
+    let recovery_sk = SecretKey::from_slice(&[0x22; 32]).unwrap();
+    let agent_sk = SecretKey::from_slice(&[0x35; 32]).unwrap();
+    let agent_rec_sk = SecretKey::from_slice(&[0x36; 32]).unwrap();
+
+    let signer = Arc::new(InProcessPolicySigner::new(policy_sk, recovery_sk));
+    let policy_pk = signer.policy_pubkey();
+    let recovery_pk = signer.recovery_pubkey();
+    let agent_pk = PublicKey::from_secret_key(&secp, &agent_sk);
+    let agent_rec_pk = PublicKey::from_secret_key(&secp, &agent_rec_sk);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let store = Arc::new(SqliteStore::in_memory().unwrap());
+    store.migrate().await.unwrap();
+    let provider = Arc::new(MockWalletProvider::new(850_000, now, 2));
+    let manager = Arc::new(SessionManager::new(store, signer, provider.clone()));
+
+    // 1. Session with an IMMEDIATE delegated round (scheduled_height = None, pending_in_round_sats = 0):
+    //    MUST NOT double-schedule/cancel on either maintenance tick or manual force=true!
+    let s_imm = SessionId("sess-imm-round".to_string());
+    manager
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock: PolicyLock {
+                    agent_pubkey: agent_pk,
+                    policy_pubkey: policy_pk,
+                    recovery_pubkey: recovery_pk,
+                    csv_delay_blocks: 144,
+                },
+                treasury_destination: Destination(String::new()),
+                cap_sats: 20_000,
+                allowlisted_destinations: vec![Destination("tark1-payee".to_string())],
+                expires_at: now + 3600,
+            },
+            Some(s_imm.clone()),
+            Some("create-imm-1".to_string()),
+            Some(agent_rec_pk),
+            Some(recovery_pk),
+            Some(144),
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        provider.fund_spendable_with_depth(&s_imm, 2_000, 900_000, 14);
+    }
+    manager.sync_session(&s_imm).await.unwrap();
+    provider.add_pending_round(&s_imm, "6", "delegated-pending", None);
+
+    let policy = ConsolidationPolicy {
+        min_vtxo_count: 3,
+        max_exit_depth: 12,
+    };
+    let manual_noop = manager
+        .consolidate_session(&s_imm, true, policy)
+        .await
+        .unwrap();
+    assert!(!manual_noop.triggered);
+    assert_eq!(manual_noop.mode, "noop");
+    assert_eq!(manual_noop.round_id.as_deref(), Some("6"));
+    assert!(manual_noop
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("already scheduled or in flight"));
+
+    let tick = manager.run_maintenance_tick(policy, 2).await.unwrap();
+    assert_eq!(tick.consolidations_triggered, 0);
+
+    // 2. Session with ONLY a future expiry-protection schedule (scheduled_height = Some(future)):
+    //    MUST NOT block immediate consolidation!
+    let s_fut = SessionId("sess-future-round".to_string());
+    manager
+        .create_session_idempotent_with_treasury(
+            CreateSessionCommand {
+                policy_lock: PolicyLock {
+                    agent_pubkey: agent_pk,
+                    policy_pubkey: policy_pk,
+                    recovery_pubkey: recovery_pk,
+                    csv_delay_blocks: 144,
+                },
+                treasury_destination: Destination(String::new()),
+                cap_sats: 20_000,
+                allowlisted_destinations: vec![Destination("tark1-payee".to_string())],
+                expires_at: now + 3600,
+            },
+            Some(s_fut.clone()),
+            Some("create-fut-1".to_string()),
+            Some(agent_rec_pk),
+            Some(recovery_pk),
+            Some(144),
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        provider.fund_spendable_with_depth(&s_fut, 2_000, 900_000, 14);
+    }
+    manager.sync_session(&s_fut).await.unwrap();
+    provider.add_pending_round(&s_fut, "1", "delegated-pending", Some(899_976));
+
+    let triggered = manager
+        .consolidate_session(&s_fut, false, policy)
+        .await
+        .unwrap();
+    assert!(triggered.triggered);
+    assert_eq!(triggered.vtxo_count, 3);
+    assert_eq!(triggered.total_sats, 6_000);
+}
+

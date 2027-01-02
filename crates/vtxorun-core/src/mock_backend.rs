@@ -329,6 +329,32 @@ impl MockWalletProvider {
         outpoint
     }
 
+    /// Registers a pending round summary on `session_id` without locking `Spendable` vTXOs
+    /// (mirrors Bark 0.9.1's `delegated-pending` window before ASP lock, or future expiry auto-refresh).
+    pub fn add_pending_round(
+        &self,
+        session_id: &SessionId,
+        round_id: impl Into<String>,
+        flow_kind: impl Into<String>,
+        scheduled_height: Option<u32>,
+    ) {
+        let ws = self.ensure_wallet_state(session_id);
+        let mut guard = ws.write().expect("wallet lock poisoned");
+        let inputs = guard
+            .vtxos
+            .iter()
+            .filter(|v| v.bucket == MockVtxoBucket::Spendable)
+            .map(|v| v.outpoint)
+            .collect();
+        guard.pending_rounds.push(MockPendingRound {
+            round_id: round_id.into(),
+            flow_kind: flow_kind.into(),
+            scheduled_height,
+            inputs,
+            fee_sats: 0,
+        });
+    }
+
     /// Funds an unconfirmed pending board (NOT spendable until confirmed).
     pub fn fund_pending_board(
         &self,
@@ -1523,6 +1549,24 @@ impl SessionWallet for MockSessionWallet {
                 mode: "noop".to_string(),
                 reason: Some(format!(
                     "round already in flight ({pending_in_round} sats locked)"
+                )),
+            });
+        }
+        if let Some(round) = guard
+            .pending_rounds
+            .iter()
+            .find(|r| r.scheduled_height.is_none())
+        {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count,
+                total_sats,
+                max_exit_depth: current_max_depth,
+                round_id: Some(round.round_id.clone()),
+                mode: "noop".to_string(),
+                reason: Some(format!(
+                    "delegated/active round {} ({}) already scheduled or in flight",
+                    round.round_id, round.flow_kind
                 )),
             });
         }

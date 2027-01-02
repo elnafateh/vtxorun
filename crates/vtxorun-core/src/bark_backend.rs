@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ark::lightning::{Bolt11Invoice, Offer, PaymentHash};
 use ark::Address as ArkAddress;
@@ -104,6 +104,16 @@ impl BarkWalletProviderConfig {
     }
 }
 
+const WALLET_META_CACHE_TTL: Duration = Duration::from_secs(30);
+const PASSIVE_META_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy)]
+struct CachedWalletMeta {
+    tip_height: Option<u32>,
+    max_exit_depth: Option<u16>,
+    updated_at: Instant,
+}
+
 /// Per-session [`SessionWallet`] backed by a dedicated, isolated `bark::Wallet`.
 pub struct BarkSessionWallet {
     wallet: Arc<Wallet>,
@@ -113,6 +123,9 @@ pub struct BarkSessionWallet {
     auto_refresh_mode: AutoRefreshMode,
     /// Cached primary funding address (index 0) once derived.
     cached_funding_address: Mutex<Option<String>>,
+    /// Short-lived cache of `(tip_height, max_exit_depth)` so passive `GET /v1/sessions/:id`
+    /// reads never stall on live Esplora/ASP network calls.
+    cached_meta: Mutex<Option<CachedWalletMeta>>,
 }
 
 impl BarkSessionWallet {
@@ -164,6 +177,7 @@ impl BarkSessionWallet {
             network,
             auto_refresh_mode,
             cached_funding_address: Mutex::new(None),
+            cached_meta: Mutex::new(None),
         })
     }
 
@@ -180,7 +194,8 @@ impl BarkSessionWallet {
     }
 
     async fn chain_height(&self, operation: &str) -> Result<u32, BackendError> {
-        self.wallet
+        let height = self
+            .wallet
             .chain()
             .tip()
             .await
@@ -189,7 +204,64 @@ impl BarkSessionWallet {
                 BackendError::Unavailable(format!(
                     "bark chain tip lookup failed while {operation}: {e:#}"
                 ))
-            })
+            })?;
+        let mut meta = self.cached_meta.lock().await;
+        let existing_depth = meta.and_then(|m| m.max_exit_depth);
+        *meta = Some(CachedWalletMeta {
+            tip_height: Some(height),
+            max_exit_depth: existing_depth,
+            updated_at: Instant::now(),
+        });
+        Ok(height)
+    }
+
+    /// Returns cached `(tip_height, max_exit_depth)` for passive reads, refreshing opportunistically
+    /// with a tight 2s timeout only when the 30s TTL has expired so `GET /v1/sessions/:id` never
+    /// stalls waiting on Esplora or ASP gRPC.
+    async fn cached_tip_and_max_depth(&self) -> (Option<u32>, Option<u16>) {
+        let snapshot = *self.cached_meta.lock().await;
+        if let Some(m) = snapshot {
+            if m.updated_at.elapsed() < WALLET_META_CACHE_TTL {
+                return (m.tip_height, m.max_exit_depth);
+            }
+        }
+
+        let tip_fut = tokio::time::timeout(PASSIVE_META_REFRESH_TIMEOUT, self.wallet.chain().tip());
+        let info_fut =
+            tokio::time::timeout(PASSIVE_META_REFRESH_TIMEOUT, self.wallet.ark_info());
+        let (tip_res, info_res) = tokio::join!(tip_fut, info_fut);
+
+        let tip_height = tip_res
+            .ok()
+            .and_then(|r| r.ok())
+            .map(|h| h.to_u32())
+            .or_else(|| snapshot.and_then(|m| m.tip_height));
+        let max_exit_depth = info_res
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .map(|info| info.max_vtxo_exit_depth)
+            .or_else(|| snapshot.and_then(|m| m.max_exit_depth));
+
+        let mut guard = self.cached_meta.lock().await;
+        *guard = Some(CachedWalletMeta {
+            tip_height,
+            max_exit_depth,
+            updated_at: Instant::now(),
+        });
+        (tip_height, max_exit_depth)
+    }
+
+    /// Returns the first pending round that is already actively locking inputs or scheduled
+    /// for the immediate next round (`scheduled_height.is_none()` or `movement_id.is_some()`).
+    ///
+    /// Bark's future expiry-protection rounds carry `scheduled_height: Some(future_block)` with
+    /// `movement_id: None` and therefore do NOT block immediate consolidation.
+    async fn active_or_immediate_round(&self) -> Result<Option<PendingRoundSummary>, BackendError> {
+        let rounds = self.list_pending_rounds().await?;
+        Ok(rounds
+            .into_iter()
+            .find(|r| r.scheduled_height.is_none() || r.movement_id.is_some()))
     }
 }
 
@@ -433,9 +505,19 @@ impl SessionWallet for BarkSessionWallet {
         // Native Bark sync: updates fees, mailbox, pending rounds, arkoor receives/sends,
         // boards, offboards, exits, and flushes scheduled delegated refreshes.
         self.wallet.sync().await;
+        // Refresh cached tip/ark_info opportunistically so passive reads stay fast.
+        let _ = self.cached_tip_and_max_depth().await;
         // When operating in Delegated mode without an interactive daemon, proactively trigger
-        // early delegated refresh for any vTXOs in the must-refresh window (e.g., max exit depth).
-        if self.auto_refresh_mode == AutoRefreshMode::Delegated {
+        // early delegated refresh for any vTXOs in the must-refresh window (e.g., max exit depth)
+        // ONLY if no immediate/active delegated round is already scheduled (avoiding cancel churn).
+        if self.auto_refresh_mode == AutoRefreshMode::Delegated
+            && self
+                .active_or_immediate_round()
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+        {
             if let Ok(due) = self.wallet.get_vtxos_to_refresh().await {
                 if !due.is_empty() {
                     let _ = self.wallet.maintenance_refresh().await;
@@ -460,19 +542,7 @@ impl SessionWallet for BarkSessionWallet {
             .vtxos()
             .await
             .map_err(|e| BackendError::Internal(format!("bark vtxo listing failed: {e:#}")))?;
-        let tip = self
-            .wallet
-            .chain()
-            .tip()
-            .await
-            .ok();
-        let max_exit_depth = self
-            .wallet
-            .ark_info()
-            .await
-            .ok()
-            .flatten()
-            .map(|info| info.max_vtxo_exit_depth);
+        let (tip, max_exit_depth) = self.cached_tip_and_max_depth().await;
 
         let mut out = Vec::with_capacity(vtxos.len());
         for vtxo in vtxos {
@@ -484,7 +554,8 @@ impl SessionWallet for BarkSessionWallet {
             };
             let needs_refresh = match tip {
                 Some(h) if vtxo.state.kind() == VtxoStateKind::Spendable => {
-                    vtxo.needs_refresh(h, max_exit_depth)
+                    vtxo.expiry_height().to_u32() <= h
+                        || max_exit_depth.is_some_and(|max| vtxo.exit_depth >= max)
                 }
                 _ => false,
             };
@@ -1211,7 +1282,9 @@ impl SessionWallet for BarkSessionWallet {
             });
         }
 
-        // Never double-schedule if a round is already actively locking funds.
+        // Never double-schedule if a round is already actively locking funds OR an immediate
+        // delegated consolidation/refresh round is already pending in Bark (where inputs stay
+        // Spendable for ~90s until the ASP locks them).
         let bal = self.balance().await?;
         if bal.pending_in_round_sats > 0 {
             return Ok(ConsolidationReceipt {
@@ -1224,6 +1297,20 @@ impl SessionWallet for BarkSessionWallet {
                 reason: Some(format!(
                     "round already in flight ({} sats locked)",
                     bal.pending_in_round_sats
+                )),
+            });
+        }
+        if let Some(round) = self.active_or_immediate_round().await? {
+            return Ok(ConsolidationReceipt {
+                triggered: false,
+                vtxo_count,
+                total_sats,
+                max_exit_depth: current_max_depth,
+                round_id: Some(round.round_id.clone()),
+                mode: "noop".to_string(),
+                reason: Some(format!(
+                    "delegated/active round {} ({}) already scheduled or in flight",
+                    round.round_id, round.flow_kind
                 )),
             });
         }
